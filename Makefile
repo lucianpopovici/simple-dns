@@ -130,7 +130,7 @@ VERSION_FLAGS := -DBUILD_VERSION='"$(GIT_SHA)"' -DBUILD_DATE='"$(BUILD_DATE)"'
 # Phony targets
 # =============================================================================
 .PHONY: all prod debug clean sign sign-openssl verify install uninstall \
-        check check-cds check-catalog check-scan-equivalence check-axfr-concurrency check-resolverd check-resolverd-cache check-resolverd-pog check-resolverd-cookie check-dnssec check-dnssec-live check-dnssec-validate check-ent check-tcp-plain check-resolverd-stress check-resolverd-tsan check-client-identity check-xfr-tsig-required check-qlog-escape check-sandbox-threads check-resolverd-acl check-apid-concurrency check-mdnsd-lookup check-dashboard-csrf check-sidecar-sandbox check-oob-reads check-dashboard-throttle check-notify-secondary check-reload-serial check-reload-tsan check-dnsd-serve-stale check-valkey-reconnect check-rrsig-signer check-axfr check-ixfr check-ixfr-wrap check-ixfr-client check-xfr-client check-xfr-refresh check-xfr-tsig check-dot-mtls check-ddns-acl check-ddns-sweeper check-notify check-ptr check-role check-sig0 check-update-auth check-srp check-forwarder check-lb check-lb-health check-wire check-conformance check-frag check-negttl check-svcb check-zonemd check-csync check-dnsxl check-rr-rotate check-enum check-enum-provision check-apid-auth check-classless-atomic check-rollover-txn check-txn-atomicity check-2317 check-zoneversion check-xot check-parent-notify check-error-reporting check-id-server check-ari check-acme-challenges check-caa check-star check-dns0x20 check-serve-stale check-aggressive-nsec check-ede check-ddr check-dns64 check-dp check-dso check-doq check-eppd fuzz-wire fuzz-response fuzz-dnsd fuzz-tlv fuzz-doq fuzz-eppd gen-signing-key help ossl-sanity doqd-ossl-sanity \
+        check check-cds check-catalog check-scan-equivalence check-axfr-concurrency check-resolverd check-resolverd-cache check-resolverd-pog check-resolverd-cookie check-dnssec check-dnssec-live check-dnssec-validate check-ent check-tcp-plain check-resolverd-stress check-resolverd-tsan check-client-identity check-xfr-tsig-required check-qlog-escape check-sandbox-threads check-resolverd-acl check-apid-concurrency check-mdnsd-lookup check-dashboard-csrf check-sidecar-sandbox check-oob-reads check-dashboard-throttle check-notify-secondary check-reload-serial check-reload-tsan check-dnsd-serve-stale check-valkey-reconnect check-rrsig-signer check-axfr check-ixfr check-ixfr-wrap check-ixfr-client check-xfr-client check-xfr-refresh check-xfr-tsig check-dot-mtls check-ddns-acl check-ddns-sweeper check-notify check-ptr check-role check-sig0 check-update-auth check-srp check-forwarder check-lb check-lb-health check-wire check-conformance check-frag check-negttl check-svcb check-zonemd check-csync check-dnsxl check-rr-rotate check-enum check-enum-provision check-apid-auth check-classless-atomic check-rollover-txn check-txn-atomicity check-2317 check-zoneversion check-xot check-parent-notify check-error-reporting check-id-server check-ari check-acme-challenges check-caa check-star check-dns0x20 check-serve-stale check-aggressive-nsec check-ede check-ddr check-dns64 check-dp check-dso check-doq check-doq-behaviour check-eppd fuzz-wire fuzz-response fuzz-dnsd fuzz-tlv fuzz-doq fuzz-eppd gen-signing-key help ossl-sanity doqd-ossl-sanity \
         certd certd_debug mdnsd mdnsd_debug apid apid_debug resolverd resolverd_debug doqd doqd_debug eppd eppd_debug
 
 # Fail fast, with an actionable message, if the OpenSSL paths are wrong —
@@ -147,20 +147,21 @@ ossl-sanity:
 	    exit 1; }
 
 # doqd needs the *server-side* QUIC API (SSL_new_listener/SSL_accept_connection/
-# SSL_accept_stream), which shipped in OpenSSL 3.5 — a higher floor than every
-# other binary here (3.0+). Scoped to doqd's own build targets only; do NOT
+# SSL_accept_stream, from 3.5) and SSL_get_peer_addr (from 4.0) — a higher floor
+# than every other binary here (3.0+). The check is a minimum, not a pin.
+# Scoped to doqd's own build targets only; do NOT
 # fold this into the base ossl-sanity check above.
 doqd-ossl-sanity: ossl-sanity
 	@test -f "$(OSSL_INC)/openssl/quic.h" || { \
-	    echo "error: doqd needs OpenSSL >= 3.5 for server-side QUIC (openssl/quic.h"; \
+	    echo "error: doqd needs OpenSSL >= 4.0 (openssl/quic.h"; \
 	    echo "       not found at $(OSSL_INC)). dnsd/apid/certd/resolverd still build"; \
 	    echo "       against OpenSSL 3.0+ — only doqd needs the newer version."; \
 	    exit 1; }
 	@T=$$(mktemp); printf '#include <openssl/opensslv.h>\n#include <stdio.h>\nint main(void){printf("%%ld\\n",(long)OPENSSL_VERSION_NUMBER);return 0;}\n' > $$T.c; \
 	 $(CC) -I"$(OSSL_INC)" $$T.c -o $$T 2>/dev/null && V=$$($$T) || V=0; \
 	 rm -f $$T $$T.c; \
-	 [ "$$V" -ge 810549248 ] 2>/dev/null || { \
-	    echo "error: doqd needs OpenSSL >= 3.5 (0x30500000) for server-side QUIC;"; \
+	 [ "$$V" -ge 1073741824 ] 2>/dev/null || { \
+	    echo "error: doqd needs OpenSSL >= 4.0 (0x40000000) for SSL_get_peer_addr;"; \
 	    echo "       found OPENSSL_VERSION_NUMBER=$$V at $(OSSL_INC). doqd is skipped on"; \
 	    echo "       older OpenSSL — the rest of the build (dnsd/apid/certd/resolverd/mdnsd)"; \
 	    echo "       is unaffected."; \
@@ -246,8 +247,8 @@ apid_debug: apid.c $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h | ossl-sanity
 	@echo "  Run as:  ASAN_OPTIONS=detect_leaks=1 ./$@"
 
 # =============================================================================
-# doqd — DNS-over-QUIC (RFC 9250) sidecar. Needs OpenSSL >= 3.5 (server-side
-# QUIC API) — a higher floor than every other binary; see doqd-ossl-sanity.
+# doqd — DNS-over-QUIC (RFC 9250) sidecar. Needs OpenSSL >= 4.0 (server-side
+# QUIC API + SSL_get_peer_addr) — a higher floor than every other binary; see doqd-ossl-sanity.
 # =============================================================================
 doqd: doqd.c $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h | doqd-ossl-sanity
 	@echo "  CC [PROD]  $@"
@@ -1132,7 +1133,7 @@ check-notify-secondary: $(BIN_DEBUG)
 # exists (CI), also starts apid and certd as root and checks they dropped to
 # an unprivileged uid, certd keeping only CAP_NET_BIND_SERVICE. mdnsd is
 # skipped without a multicast interface; certd when PKI is configured in this
-# Valkey (it would contact a CA). doqd needs OpenSSL >= 3.5 and goes through
+# Valkey (it would contact a CA). doqd needs OpenSSL >= 4.0 and goes through
 # the same code path; it is not run here. Needs Valkey + libseccomp.
 check-sidecar-sandbox: apid_debug mdnsd_debug certd_debug tests/test_sandbox_caps.c $(SANDBOX_SRC) $(WIRE_SRC) | ossl-sanity
 	@echo "  CHECK  apid/mdnsd/certd run sandboxed (CSA-SBX-002; Valkey + libseccomp)"
@@ -2149,7 +2150,7 @@ fuzz-tlv: fuzz/fuzz_tlv.c $(WIRE_SRC) dns_wire.h | ossl-sanity
 # the only structured parsing doqd does on client bytes — everything past a
 # valid frame is opaque and forwarded to dnsd untouched. #includes doqd.c
 # (same pattern as fuzz-response/resolverd.c) so -DUNIT_TEST drops doqd's own
-# main(). Needs the same OpenSSL >= 3.5 floor as doqd itself.
+# main(). Needs the same OpenSSL >= 4.0 floor as doqd itself.
 fuzz-doq: fuzz/fuzz_doq.c doqd.c $(WIRE_SRC) dns_wire.h | doqd-ossl-sanity
 	@echo "  CC [FUZZ]  fuzz_doq (doqd stream framing; clang, ASan+UBSan+libFuzzer)"
 	clang -g -O1 -fsanitize=fuzzer,address,undefined -DUNIT_TEST -I. -I$(OSSL_INC) \
@@ -3733,6 +3734,9 @@ check-dso: mdnsd_debug
 	 echo "$$REFUSED" | grep -q "SUBSCRIBE_RCODE 5" || { echo "  FAIL  SUBSCRIBE for an unconfigured subdomain was not REFUSED"; exit 1; }; \
 	 echo "  OK  SUBSCRIBE accepted + correct initial PUSH, REMOVE pushed on disappearance, unconfigured subdomain REFUSED"
 
+# CHECK_STRICT=1 (used by CI) turns every SKIP in the DoQ checks into a failure.
+DOQ_SKIP_RC = $(if $(filter 1,$(CHECK_STRICT)),1,0)
+
 # RFC 9250 DNS-over-QUIC: doqd sidecar. Three parts:
 #   (1) KAT for doq_frame_next's accept/reject boundary (no network — see
 #       tests/test_doq.c; memory-safety of the same function is covered
@@ -3746,15 +3750,16 @@ check-dso: mdnsd_debug
 check-doq: $(BIN_DEBUG) doqd_debug
 	@echo "  CC [TEST]  tests/test_doq"
 	@clang -std=c99 -D_GNU_SOURCE -g -fsanitize=address,undefined -DUNIT_TEST -I. \
-	      -Wno-unused-function -o tests/test_doq tests/test_doq.c dns_wire.c \
-	      -lssl -lcrypto -lpthread
+	      -Wno-unused-function -I$(OSSL_INC) -o tests/test_doq tests/test_doq.c dns_wire.c \
+	      -L$(OSSL_LIB) -lssl -lcrypto -lpthread -Wl,-rpath,$(OSSL_LIB)
 	./tests/test_doq
 	@echo "  CHECK  RFC 9250 DNS-over-QUIC (requires Valkey + kdig +quic + openssl)"
 	@VC=$$(command -v valkey-cli || command -v redis-cli);                             \
-	 test -n "$$VC" || { echo "  SKIP  no valkey-cli/redis-cli on PATH"; exit 0; };    \
-	 command -v kdig >/dev/null 2>&1 || { echo "  SKIP  no kdig on PATH"; exit 0; };   \
-	 kdig -h 2>&1 | grep -q -- '+\[no\]quic ' || { echo "  SKIP  kdig has no +quic support"; exit 0; }; \
-	 command -v openssl >/dev/null 2>&1 || { echo "  SKIP  no openssl on PATH"; exit 0; }; \
+	 test -n "$$VC" || { echo "  SKIP  no valkey-cli/redis-cli on PATH"; exit $(DOQ_SKIP_RC); };    \
+	 command -v kdig >/dev/null 2>&1 || { echo "  SKIP  no kdig on PATH"; exit $(DOQ_SKIP_RC); };   \
+	 kdig -h 2>&1 | grep -q -- '+\[no\]quic ' || { echo "  SKIP  kdig has no +quic support"; exit $(DOQ_SKIP_RC); }; \
+	 command -v dig >/dev/null 2>&1 || { echo "  SKIP  no dig on PATH"; exit $(DOQ_SKIP_RC); }; \
+	 command -v openssl >/dev/null 2>&1 || { echo "  SKIP  no openssl on PATH"; exit $(DOQ_SKIP_RC); }; \
 	 D=$$(mktemp -d); \
 	 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
 	   -keyout $$D/srv.key -out $$D/srv.pem -days 2 -subj "/CN=doq.test" \
@@ -3798,6 +3803,43 @@ check-doq: $(BIN_DEBUG) doqd_debug
 	 test "$$DOQRC" -ne 0 || { echo "  FAIL  doqd started despite config:doq_enabled=0"; exit 1; }; \
 	 test "$$NOTBOUND" = "0" || { echo "  FAIL  doqd bound :18853/udp while disabled"; exit 1; }; \
 	 echo "  OK  DoQ resolves correctly, _853._udp TLSA published, doqd refuses to start/bind when disabled"
+
+# End-to-end DoQ behaviour with a scriptable QUIC client (aioquic, pinned in
+# tests/requirements-doq.txt). dnsd must judge the DoQ client's own address:
+# an unsigned UPDATE from 127.1.0.1 is accepted when that address is listed and
+# REFUSED when only 127.0.0.1 (doqd's own relay address) is.
+check-doq-behaviour: $(BIN_DEBUG) doqd_debug
+	@echo "  CHECK  DoQ client identity end to end (Valkey + openssl + python3 aioquic)"
+	@VC=$$(command -v valkey-cli || command -v redis-cli);                             \
+	 test -n "$$VC" || { echo "  SKIP  no valkey-cli/redis-cli on PATH"; exit $(DOQ_SKIP_RC); }; \
+	 python3 -c 'import aioquic, dns.update' 2>/dev/null || { echo "  SKIP  python3 aioquic/dnspython not installed"; exit $(DOQ_SKIP_RC); }; \
+	 command -v openssl >/dev/null 2>&1 || { echo "  SKIP  no openssl on PATH"; exit $(DOQ_SKIP_RC); }; \
+	 Z=example.local; P="python3 tests/doq_probe.py"; QP=18854;                        \
+	 KEYS="config:update_unsigned_allow config:tsig_secret_b64 config:doq_enabled config:doq_port config:doq_dns_port cert:current"; \
+	 D=$$(mktemp -d); for k in $$KEYS; do $$VC --raw get $$k > $$D/$$k; done;          \
+	 $$VC del $$KEYS >/dev/null;                                                       \
+	 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes         \
+	   -keyout $$D/srv.key -out $$D/srv.pem -days 2 -subj "/CN=doq.test" \
+	   -addext "subjectAltName=DNS:doq.test" >/dev/null 2>&1;                          \
+	 $$VC set cert:current "$$(cat $$D/srv.pem $$D/srv.key)" >/dev/null;               \
+	 $$VC set config:doq_enabled 1 >/dev/null; $$VC set config:doq_port $$QP >/dev/null; \
+	 $$VC set config:doq_dns_port $(TPORT) >/dev/null;                                 \
+	 ASAN_OPTIONS=detect_leaks=0 LISTEN_PORT=$(TPORT) ./$(BIN_DEBUG) > /tmp/dnsd_doqb.log 2>&1 & DNS=$$!; \
+	 ASAN_OPTIONS=detect_leaks=0 ./doqd_debug > /tmp/doqd_behaviour.log 2>&1 & DOQ=$$!; \
+	 sleep 2;                                                                          \
+	 $$VC set config:update_unsigned_allow 127.1.0.1 >/dev/null; sleep 0.7;            \
+	 A=$$($$P update 127.0.0.1 $$QP $$Z cid-doq1 --src 127.1.0.1);                     \
+	 $$VC set config:update_unsigned_allow 127.0.0.1 >/dev/null; sleep 0.7;            \
+	 R=$$($$P update 127.0.0.1 $$QP $$Z cid-doq2 --src 127.1.0.1);                     \
+	 kill $$DNS $$DOQ 2>/dev/null || true; wait $$DNS $$DOQ 2>/dev/null || true;       \
+	 SAN=$$(cat /tmp/dnsd_doqb.log /tmp/doqd_behaviour.log | grep -c 'AddressSanitizer\|runtime error'); \
+	 for l in cid-doq1 cid-doq2; do $$VC del zone:$$Z:TXT:$$l.$$Z >/dev/null; done;    \
+	 for k in $$KEYS; do if [ -s $$D/$$k ]; then $$VC set $$k "$$(cat $$D/$$k)" >/dev/null; else $$VC del $$k >/dev/null; fi; done; \
+	 rm -rf $$D;                                                                       \
+	 echo "  UPDATE over DoQ from 127.1.0.1: allow 127.1.0.1 -> [$$A]  allow 127.0.0.1 -> [$$R]"; \
+	 test "$$A" = "RCODE 0" -a "$$R" = "RCODE 5" || { echo "  FAIL  dnsd did not judge the DoQ client's own address"; cat /tmp/doqd_behaviour.log; exit 1; }; \
+	 test "$$SAN" -eq 0 || { echo "  FAIL  sanitizer report"; exit 1; };               \
+	 echo "  OK  DoQ clients keep their own identity"
 
 # eppd Phase 1 (RFC 5730/5734/5731/5732/5733) + Phase 2 (RFC 3915 RGP, RFC
 # 5910 DS mapping, RFC 5731 §3.2.4 transfer, RFC 9154 secure authInfo):

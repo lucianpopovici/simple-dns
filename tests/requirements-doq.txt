@@ -1,0 +1,3 @@
+# Test-only QUIC client for `make check-doq-behaviour`.
+aioquic==1.10.0
+dnspython==2.9.2

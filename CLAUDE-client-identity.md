@@ -23,8 +23,8 @@ fails every case against the pre-change dnsd/apid (IPv6 allow-list
 ignored, PROXY header rejected as FORMERR, DoH from 127.1.0.1 accepted via a
 127.0.0.1 allow-list, 40/40 random-name NXDOMAINs answered) and passes after
 (5/40 answered in full, the rest TC or dropped; another client unaffected).
-Not covered end to end: DoQ (needs a QUIC client in CI) — doqd uses the
-same relay and `SSL_get_peer_addr`.
+DoQ is covered end to end by `make check-doq-behaviour` (CI job `doq`,
+aioquic client).
 
 ---
 

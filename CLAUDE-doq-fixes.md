@@ -6,8 +6,8 @@ Fix spec for `doqd` (RFC 9250). Anchors are against `main` @ `0460878`
 
 | Fix | Problem | Severity | Evidence | Status |
 |----:|---------|----------|----------|--------|
-| 1 | `doqd` does not build on OpenSSL 3.5 / 3.6, the documented floor | High (feature unusable) | Reproduced on 3.5.7 | Specced (D1 = A) |
-| 2 | No CI job builds or tests `doqd`; `check-doq` cannot compile out of tree | High (hid Fix 1) | Reproduced | Specced |
+| 1 | `doqd` does not build on OpenSSL 3.5 / 3.6, the documented floor | High (feature unusable) | Reproduced on 3.5.7 | **Done** |
+| 2 | No CI job builds or tests `doqd`; `check-doq` cannot compile out of tree | High (hid Fix 1) | Reproduced | **Done** |
 | 3 | IPv4 only: IPv6 clients cannot reach DoQ | Medium | By reading | Specced |
 | 4 | CA chain grows on every certificate reload; live `SSL_CTX` mutated | Medium | Growth reproduced; race by reading | Specced, prototyped |
 | 5 | One unfinished stream blocks every later stream on the connection | Medium | Reproduced | Specced, prototyped |
@@ -128,6 +128,9 @@ problems of its own:
 ### Acceptance
 
 - Reverting Fix 1's change makes the `doq` job red.
+  (Does not hold as written: the job runs on 4.0, where the pre-fix code
+  also builds and relays correctly. What the job does catch is a build break
+  or a lost client address.)
 - With `kdig` removed from `PATH`, `make check-doq CHECK_STRICT=1` exits
   non-zero.
 
