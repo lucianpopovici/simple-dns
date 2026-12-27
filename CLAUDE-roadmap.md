@@ -21,6 +21,7 @@ The backlog files are not all the same kind of work. Sort before sequencing:
 | **Live code vulnerabilities (2026-11-15 audit)** | `SECURITY_AUDIT.md` (2026-11-15 section) → fix specs `CLAUDE-update-auth.md`, `CLAUDE-dnssec-denial.md`, `CLAUDE-tcp-transport.md`, `CLAUDE-resolverd-cache.md` | Phase 0b — first, ahead of all remaining Phase 2 work |
 | **System decisions (no/low code)** | `CLAUDE-architecture.md` (ADR-003…007) | Phase 1 — before new record types |
 | **Feature specs** | `CLAUDE-rfc-additions-batch3.md`, `CLAUDE-ENUM.md`, `CLAUDE-libdnswire.md`, `CLAUDE-eppd.md` | Phase 2 |
+| **Encrypted transports + client policy (2026-12-27)** | `CLAUDE-doq-fixes.md`, `CLAUDE-DoH3.md`, `CLAUDE-apid-http2.md`, `CLAUDE-policy.md` | Phase 3 |
 | **Feature specs — done, archived untracked** | `specs/CLAUDE-rfc-additions.md`, `specs/CLAUDE-rfc-additions-batch4.md`, `specs/CLAUDE-discovery.md`, `specs/CLAUDE-hidden-master.md`, `specs/CLAUDE-loadbalance.md`, `specs/CLAUDE-mdnsd.md`, `specs/CLAUDE-resolverd.md`, `specs/CLAUDE-DoQ.md`, `specs/CLAUDE-certd.md` | Done — see below |
 | **Skill edits (not codebase)** | `c-security-audit-improvements.md`, `c-security-audit.patch.md` | Out-of-band — Settings → Capabilities |
 | **Research playbook (not code)** | `CLAUDE-sec.md` | Background, parallel |
@@ -500,9 +501,71 @@ record formats here use the Phase-1 schema decision.
      name" check on the first attempt. In CI. The remaining resolverd items
      (8198 aggressive NSEC, 8914 EDE, 9462/9463 DDR/DNR, 6147 DNS64) and the
      mdnsd Discovery Proxy remain.
-5. **DoQ** (`CLAUDE-DoQ.md`) — new transport, larger effort.
+5. **DoQ** (`CLAUDE-DoQ.md`) — new transport, larger effort. **Landed
+   2026-07-03; does not build on its documented OpenSSL floor since 2026-11-15
+   — see Phase 3, step 1.**
 6. **eppd** (`CLAUDE-eppd.md`) — separate program. Gate on the
    public-vs-private-registry decision before starting phase 1 (core EPP).
+
+---
+
+## Phase 3 — Encrypted transports and client policy (specced 2026-12-27)
+
+Goal: DoH that ordinary clients can use, in front of the resolver as well as the
+authoritative server, with answers that depend on who is asking. Four specs,
+interleaved here because each needs parts of the others. All of it is behind the
+security-sensitive change gate.
+
+Ordering rule: repair what is broken, then make every daemon see the real client,
+then add transports, then add rules that depend on the client.
+
+| Step | Work | Spec | Needs |
+|-----:|------|------|-------|
+| 1 | `doqd` builds again (OpenSSL 4.0 floor); DoQ job in CI | doq-fixes, Fixes 1 + 2 | — |
+| 2 | resolverd accepts PROXY v2 | DoH3, Add 1 | — |
+| 3 | `relay_pool` and `dns_relay_loopback_to` only | DoH3, Add 2 (relay half) | — |
+| 4 | apid: split I/O, HTTP/2, one protocol per port, existing callers | apid-http2, Adds 1–3, 5, 6 | 3 |
+| 5 | apid: public DoH port, `doh_backend` | apid-http2, Add 4 | 2, 4 |
+| 6 | Policy engine, storage, tools | policy, Adds 1 + 2 | — |
+| 7 | Policy in dnsd, then resolverd | policy, Adds 3 + 4 | 6; 2 for relayed clients |
+| 8 | People and devices: bindings, tokens, certificates | policy, Add 6 | 5, 7 |
+| 9 | Remaining DoQ fixes: IPv6, certificate reload, streams, protocol errors | doq-fixes, Fixes 3–6 | 1 |
+| 10 | QUIC helpers, `doh3d` | DoH3, Add 2 (QUIC half) + Add 3 | 1–3, 9 |
+| 11 | `dohpath`, DDR for HTTP/2 and HTTP/3 | DoH3, Adds 4 + 5 | 5, 10 |
+| 12 | ASN and location | policy, Add 5 | 7 |
+| 13 | EDNS Client Subnet — **optional**, only if location rules in dnsd prove too coarse | policy, Add 7 | 12 |
+
+Steps 1, 2, 3 and 6 are independent and can run in parallel. Step 9 may move
+earlier; nothing before step 10 waits for it.
+
+**Milestones**
+
+- **After 5:** recursive DoH over HTTP/2 for clients inside `RESOLVERD_ALLOW`.
+- **After 7:** different answers for different networks.
+- **After 8:** phones and laptops identified by token, from any network. Until
+  then, clients on public addresses are refused by `RESOLVERD_ALLOW`. Do not open
+  that list as a stopgap: it would create an open resolver.
+- **After 11:** HTTP/3, and automatic discovery.
+
+**Release notes these steps require** (breaking for operators):
+
+- `doqd` needs OpenSSL 4.0 (step 1).
+- HTTP/1.0 is off by default in `apid`: DDNS clients, Prometheus and health
+  probes on port 8053 stop working until `config:http1_port` is set, for example
+  to 8053 (step 4). HTTPS is HTTP/2 only.
+- All name servers of a zone need the same policy, and a daemon from before step 7
+  ignores policy and answers everyone (step 7).
+
+**Dated item:** OpenSSL 4.0 support ends **2027-05-14**. Move `doqd` and `doh3d`
+(CI pin and deployments) to 4.2 LTS when it is released, planned for April 2027.
+
+**Decision (sequencing):** Phase 3 does not block, and is not blocked by, the
+remaining Phase 2 items. Step 1 goes first regardless: a shipped daemon does not
+build. Open owner decisions: none.
+
+**Evidence so far:** prototypes covered DoQ Fixes 4–6, PROXY v2 in resolverd,
+HTTP/3 to resolverd, and address filtering in dnsd with valid DNSSEC. HTTP/2, the
+policy language and client identity are design only. Prototype code was not kept.
 
 ---
 
@@ -518,7 +581,7 @@ record formats here use the Phase-1 schema decision.
 
 ## Definition of Done (applies to every Phase 0/2 item)
 
-From `CLAUDE.md`:
+From `CLAUDE.md` (Phase 3 items included):
 - Tests added/updated (unit + fuzz-corpus entry for any parser change).
 - `make debug` (ASan/UBSan) and `make` build clean with `-Werror`.
 - The relevant `make check-*` runs and its output is shown, not asserted.
