@@ -461,6 +461,13 @@ jobs:
           DNS_VALKEY_PORT: 6379
         run: make check-resolverd-acl OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
+      - name: resolverd PROXY v2 (ACL judges the relayed client)
+        if: ${{ !cancelled() }}
+        env:
+          DNS_VALKEY_HOST: 127.0.0.1
+          DNS_VALKEY_PORT: 6379
+        run: make check-resolverd-proxy OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
       - name: apid serves connections concurrently (CSA-DOS-003)
         if: ${{ !cancelled() }}
         env:

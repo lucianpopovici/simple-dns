@@ -261,6 +261,77 @@ int main(void) {
               "proxy v2: LOCAL command carries no client address");
     }
 
+    /* ── PROXY v2 receiving side (dnsd + resolverd) ─────────────────────────── */
+    {
+        struct sockaddr_in lo, far, claimed;
+        memset(&lo, 0, sizeof(lo));
+        lo.sin_family = AF_INET;
+        inet_pton(AF_INET, "127.0.0.1", &lo.sin_addr);
+        far = lo;
+        inet_pton(AF_INET, "192.0.2.1", &far.sin_addr);
+        claimed = lo;
+        inet_pton(AF_INET, "203.0.113.9", &claimed.sin_addr);
+        const uint8_t dns[12] = {0x12, 0x34, 0x01, 0x00, 0, 0, 0, 0, 0, 0, 0, 0};
+        uint8_t m[64];
+        int hl = proxy_v2_build(m, sizeof(m), (struct sockaddr *) &claimed, 1);
+        memcpy(m + hl, dns, sizeof(dns));
+        const uint8_t *p = m;
+        int n = hl + 12;
+        client_addr_t c;
+        check(proxy_v2_resolve_dgram(&p, &n, (struct sockaddr *) &lo, &c, 1) == 0 && p == m + hl &&
+                  n == 12 && c.u.v4.s_addr == claimed.sin_addr.s_addr,
+              "proxy v2 dgram: loopback header honoured and stripped");
+        p = m;
+        n = hl + 12;
+        check(proxy_v2_resolve_dgram(&p, &n, (struct sockaddr *) &far, &c, 1) == 0 && p == m &&
+                  n == hl + 12 && c.u.v4.s_addr == far.sin_addr.s_addr,
+              "proxy v2 dgram: header from a non-loopback source ignored");
+        p = m;
+        n = hl - 1;
+        check(proxy_v2_resolve_dgram(&p, &n, (struct sockaddr *) &lo, &c, 1) == -1,
+              "proxy v2 dgram: malformed header from loopback dropped");
+        m[12] = 0x20; /* LOCAL */
+        p = m;
+        n = hl + 12;
+        check(proxy_v2_resolve_dgram(&p, &n, (struct sockaddr *) &lo, &c, 1) == 0 && c.family == 0,
+              "proxy v2 dgram: unnamed client is unknown (resolverd)");
+        p = m;
+        n = hl + 12;
+        check(proxy_v2_resolve_dgram(&p, &n, (struct sockaddr *) &lo, &c, 0) == 0 && n == 12 &&
+                  client_is_loopback(&c),
+              "proxy v2 dgram: unnamed client keeps the source (dnsd)");
+
+        /* Stream side over a socketpair: header consumed, message left intact;
+         * a 14-octet plain message is not held back; a short one is closed. */
+        int sv[2];
+        uint8_t in[64];
+        hl = proxy_v2_build(m, sizeof(m), (struct sockaddr *) &claimed, 0);
+        m[hl] = 0;
+        m[hl + 1] = 12;
+        memcpy(m + hl + 2, dns, sizeof(dns));
+        check(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "proxy v2 stream: socketpair");
+        client_from_sockaddr(&c, (struct sockaddr *) &lo);
+        check(write(sv[0], m, (size_t) hl + 14) == hl + 14 &&
+                  proxy_v2_resolve_stream(sv[1], &c, 1) == 0 &&
+                  c.u.v4.s_addr == claimed.sin_addr.s_addr && read(sv[1], in, sizeof(in)) == 14 &&
+                  memcmp(in, m + hl, 14) == 0,
+              "proxy v2 stream: header consumed, message intact");
+        client_from_sockaddr(&c, (struct sockaddr *) &lo);
+        check(write(sv[0], m + hl, 14) == 14 && proxy_v2_resolve_stream(sv[1], &c, 1) == 0 &&
+                  client_is_loopback(&c) && read(sv[1], in, sizeof(in)) == 14,
+              "proxy v2 stream: shortest plain message passes untouched");
+        client_from_sockaddr(&c, (struct sockaddr *) &far);
+        check(write(sv[0], m, (size_t) hl + 14) == hl + 14 &&
+                  proxy_v2_resolve_stream(sv[1], &c, 1) == 0 &&
+                  c.u.v4.s_addr == far.sin_addr.s_addr && read(sv[1], in, sizeof(in)) == hl + 14,
+              "proxy v2 stream: header from a non-loopback source not consumed");
+        client_from_sockaddr(&c, (struct sockaddr *) &lo);
+        check(write(sv[0], m, 5) == 5 && close(sv[0]) == 0 &&
+                  proxy_v2_resolve_stream(sv[1], &c, 1) == -1,
+              "proxy v2 stream: connection that ends early is closed");
+        close(sv[1]);
+    }
+
     /* ── DDNS suffix ACL (dns_name_in_suffix, CSA-AUTH-004) ──────────────────── */
     {
         check(dns_name_in_suffix("h1.dyn.example.local", "dyn.example.local") == 1,

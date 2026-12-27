@@ -525,7 +525,8 @@ int acl_entry_parse(char *tok, int *fam, uint8_t net[16], int *bits);
 int acl_allows(const char *list, const client_addr_t *c);
 
 /* PROXY protocol v2 (HAProxy, §2.2) on the loopback hop from apid/doqd to dnsd,
- * so dnsd sees the real DoH/DoQ client instead of 127.0.0.1.
+ * so dnsd sees the real DoH/DoQ client instead of 127.0.0.1. resolverd accepts
+ * it on its loopback UDP and TCP listeners too.
  * proxy_v2_build: header for `src` (dst = loopback, ports kept), UDP or TCP.
  *   Returns its length or -1.
  * proxy_v2_parse: if buf starts with the v2 signature, fills *src (family 0
@@ -536,6 +537,23 @@ int acl_allows(const char *list, const client_addr_t *c);
 #define PROXY_V2_MAX_HDR 536 /* 16 + addresses + TLVs we are willing to skip */
 int proxy_v2_build(uint8_t *out, int cap, const struct sockaddr *src, int dgram);
 int proxy_v2_parse(const uint8_t *buf, int len, client_addr_t *src);
+
+/* The receiving side, shared by dnsd and resolverd. The header is honoured only
+ * from a loopback source. unnamed_is_unknown decides what a header that names no
+ * address (LOCAL, AF_UNSPEC) means: 0 = keep the socket source (dnsd), 1 =
+ * family 0, which no ACL entry matches (resolverd, so a relay that hides its
+ * client cannot borrow loopback's access).
+ *
+ * proxy_v2_resolve_dgram: sets *out to who sent the datagram and, if a header
+ *   was honoured, advances pkt and len past it. 0, or -1 to drop (malformed).
+ *   The reply still goes to the socket source.
+ * proxy_v2_resolve_stream: call before reading the first length prefix, with a
+ *   receive timeout set and *client holding the socket peer. Consumes a header
+ *   if there is one. 0, or -1 to close the connection (malformed, or fewer than
+ *   PROXY_V2_SIG_LEN octets arrived). */
+int proxy_v2_resolve_dgram(const uint8_t **pkt, int *len, const struct sockaddr *src,
+                           client_addr_t *out, int unnamed_is_unknown);
+int proxy_v2_resolve_stream(int fd, client_addr_t *client, int unnamed_is_unknown);
 
 /* Relay one DNS message to dnsd on 127.0.0.1:<port> — UDP first, TCP retry
  * on TC — prefixing a PROXY v2 header for `client` (NULL = none). Never

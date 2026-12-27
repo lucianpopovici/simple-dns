@@ -1466,6 +1466,47 @@ int proxy_v2_parse(const uint8_t *buf, int len, client_addr_t *src) {
     return total; /* TLVs after the addresses are skipped */
 }
 
+int proxy_v2_resolve_dgram(const uint8_t **pkt, int *len, const struct sockaddr *src,
+                           client_addr_t *out, int unnamed_is_unknown) {
+    client_from_sockaddr(out, src);
+    if (!client_is_loopback(out))
+        return 0;
+    client_addr_t pc;
+    int hl = proxy_v2_parse(*pkt, *len, &pc);
+    if (hl < 0)
+        return -1;
+    if (hl > 0) {
+        *pkt += hl;
+        *len -= hl;
+        if (pc.family || unnamed_is_unknown)
+            *out = pc;
+    }
+    return 0;
+}
+
+int proxy_v2_resolve_stream(int fd, client_addr_t *client, int unnamed_is_unknown) {
+    if (!client_is_loopback(client))
+        return 0;
+    uint8_t ph[PROXY_V2_MAX_HDR];
+    /* Peek only the signature: the shortest DNS-over-TCP message (2 + 12) is
+     * longer than it, so plain DNS never stalls here. */
+    if (recv(fd, ph, PROXY_V2_SIG_LEN, MSG_PEEK | MSG_WAITALL) != PROXY_V2_SIG_LEN)
+        return -1;
+    client_addr_t pc;
+    if (proxy_v2_parse(ph, PROXY_V2_SIG_LEN, &pc) == 0)
+        return 0; /* no signature */
+    if (recv(fd, ph, 16, MSG_WAITALL) != 16)
+        return -1;
+    int total = 16 + ((ph[14] << 8) | ph[15]);
+    if (total > (int) sizeof(ph) ||
+        (total > 16 && recv(fd, ph + 16, (size_t) (total - 16), MSG_WAITALL) != total - 16) ||
+        proxy_v2_parse(ph, total, &pc) != total)
+        return -1;
+    if (pc.family || unnamed_is_unknown)
+        *client = pc;
+    return 0;
+}
+
 int dns_relay_loopback(int port, const struct sockaddr *client, const uint8_t *q, int qlen,
                        uint8_t *resp, int rmax) {
     if (qlen < 12 || qlen > 65535)
