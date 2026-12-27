@@ -37,7 +37,7 @@ reference-only RFCs. Keep this in sync when adding or promoting items.
 | `specs/CLAUDE-resolverd.md` | resolverd | Forwarding/validating cache, Option A — **done** (Add 1 skipped, Adds 2–7 done), archived untracked |
 | `specs/CLAUDE-DoQ.md` | doqd | RFC 9250 DNS-over-QUIC sidecar — **done** (Gaps 1–3; Gap 4, resolverd outbound DoQ client, deferred by the plan itself), archived untracked |
 | `CLAUDE-rfc-skipped.md` | (triage) | Exclusion record with reasons |
-| `CLAUDE-roadmap.md` | all | Execution order (Phase 0 security → 1 ADRs → 2 features) |
+| `CLAUDE-roadmap.md` | all | Execution order (Phase 0 security → 1 ADRs → 2 features → 3 encrypted transports + client policy) |
 | `CLAUDE-update-auth.md` | dnsd | Audit fixes: UPDATE fails closed, TSIG time/key/algorithm, transfers require TSIG — **specced 2026-11-15** |
 | `CLAUDE-dnssec-denial.md` | dnsd (+libdnswire, resolverd check) | Audit fixes: KSK key tag, NODATA vs NXDOMAIN, RFC 9824 compact denial (promotes Add 11) — **specced 2026-11-15** |
 | `CLAUDE-tcp-transport.md` | dnsd | Audit fixes: plain TCP vs DoT per listener; stream-listener bounds — **specced 2026-11-15** |
@@ -47,6 +47,10 @@ reference-only RFCs. Keep this in sync when adding or promoting items.
 | `CLAUDE-medium-fixes.md` | dnsd, resolverd, apid, mdnsd, certd, doqd, dashboard, libsandbox | Audit fixes: Phase 0b step 7, the remaining Medium findings — **done 2026-11-15** |
 | `CLAUDE-low-fixes.md` | certd, dnsd, resolverd, dashboard, eppd | Audit fixes: Phase 0b step 8, the Low findings — **done 2026-11-16** |
 | `CLAUDE-perf.md` | libdnswire, dnsd, resolverd (+ sidecars' Valkey wrappers) | PERF-001..007 + the `vkc_` repoint of dnsd/resolverd — **done 2026-11-16** (PERF-004 decided against) |
+| `CLAUDE-doq-fixes.md` | doqd (+Makefile, CI) | OpenSSL 4.0 floor, DoQ in CI, IPv6, certificate reload, stream handling, protocol errors — **specced 2026-12-27** |
+| `CLAUDE-DoH3.md` | doh3d (new), resolverd, libdnswire, libquicsrv + relay_pool (new) | PROXY v2 in resolverd, DoH over HTTP/3 to resolverd, `dohpath`, DDR — **specced 2026-12-27** |
+| `CLAUDE-apid-http2.md` | apid (+dashboard) | HTTP/2 by default, HTTP/1.0 on its own port, public DoH port with `doh_backend` — **specced 2026-12-27** |
+| `CLAUDE-policy.md` | libpolicy (new), dnsd, resolverd, apid, doh3d, dashboard | Answers filtered by network, ASN, location, person or device — **specced 2026-12-27** |
 | `SECURITY_AUDIT.md` | all | Finding ledger (stable `CSA-*` IDs); latest section 2026-11-15 @ `b0a6b32` |
 | `CLAUDE-index.md` | (this file) | The map |
 
@@ -221,14 +225,70 @@ References: 8882, 7558, 8552/8553.
 
 | Gap | RFC | Feature | Status |
 |----:|-----|---------|--------|
-| 1 + 2 | 9250 | `doqd` binary + QUIC↔loopback bridge (relays framed messages to dnsd's loopback DNS port, same pattern as apid's DoH) | **Done** (`make check-doq`; framing parser fuzzed via `make fuzz-doq`) |
+| 1 + 2 | 9250 | `doqd` binary + QUIC↔loopback bridge (relays framed messages to dnsd's loopback DNS port, same pattern as apid's DoH) | **Done**, but **does not build on OpenSSL 3.5/3.6** since `59d2ad2` (2026-11-15) and is not in CI — `CLAUDE-doq-fixes.md`, Fixes 1 + 2 |
 | 3 | 9250 | `_853._udp` TLSA on dnsd's side (cert_publish_tlsa sibling to DoT's `_853._tcp`) | **Done** |
 | 4 | 9250 | resolverd outbound DoQ client | Roadmap (ship when an actual DoQ upstream is needed) |
 
-Needs OpenSSL ≥ 3.5 for the server-side QUIC API (`SSL_new_listener` /
-`SSL_accept_connection` / `SSL_accept_stream`) — isolated to this one binary
-via the `doqd-ossl-sanity` Makefile gate; the rest of the fleet stays on the
-3.0+ floor.
+Needs OpenSSL ≥ 4.0 in practice: the server-side QUIC API (`SSL_new_listener` /
+`SSL_accept_connection` / `SSL_accept_stream`) exists from 3.5, but
+`SSL_get_peer_addr` only from 4.0. The `doqd-ossl-sanity` Makefile gate still
+accepts 3.5 until Fix 1 lands. The rest of the fleet stays on the 3.0+ floor.
+
+| Fix | Problem | Status |
+|----:|---------|--------|
+| 1 | Build broken on 3.5/3.6; raise the floor to 4.0 (D1 decided) | Specced |
+| 2 | Not in CI; `check-doq` cannot build out of tree and skips silently | Specced |
+| 3 | IPv4 only | Specced |
+| 4 | Certificate chain grows on each reload | Specced |
+| 5 | One unfinished stream blocks the connection | Specced |
+| 6 | Non-zero message ID accepted | Specced |
+
+Full detail: `CLAUDE-doq-fixes.md`.
+
+---
+
+## doh3d — DNS-over-HTTP/3 sidecar for resolverd (new)
+
+| Add | RFC | Feature | Component | Status |
+|----:|-----|---------|-----------|--------|
+| 1 | — | PROXY v2 on loopback listeners | resolverd | Specced |
+| 2 | — | Shared QUIC helpers and relay pool | libquicsrv, relay_pool | Specced |
+| 3 | 9114, 9204, 8484 | HTTP/3 listener relaying to resolverd | doh3d | Specced |
+| 4 | 9461 | `dohpath` SvcParamKey | libdnswire | Specced |
+| 5 | 9462 | DoH over HTTP/2 and HTTP/3 in DDR | resolverd | Specced |
+
+Full detail: `CLAUDE-DoH3.md`.
+
+---
+
+## apid — HTTP/2 and public DoH
+
+| Add | RFC | Feature | Status |
+|----:|-----|---------|--------|
+| 1 | — | Separate request handling from HTTP/1.0 I/O | Specced |
+| 2 | 9113 | HTTP/2 front end (nghttp2) | Specced |
+| 3 | 9113 | One protocol per port; `config:http1_port` | Specced |
+| 4 | 8484 | `config:doh_tls_port`, `config:doh_backend` | Specced |
+| 5 | 8484 | DoH request-handling fixes | Specced |
+| 6 | — | Existing HTTP/1.x callers | Specced |
+
+Full detail: `CLAUDE-apid-http2.md`.
+
+---
+
+## Client policy — dnsd and resolverd
+
+| Add | Feature | Component | Status |
+|----:|---------|-----------|--------|
+| 1 | Policy engine | libpolicy | Specced |
+| 2 | Storage, activation, rollback, test tool | Valkey, apid, dashboard | Specced |
+| 3 | Enforcement in dnsd | dnsd | Specced |
+| 4 | Enforcement in resolverd | resolverd | Specced |
+| 5 | ASN and location (MMDB) | libpolicy | Specced |
+| 6 | People and devices: bindings, tokens, certificates | apid, doh3d, dnsd, libdnswire | Specced |
+| 7 | EDNS Client Subnet (7871) | dnsd | Optional |
+
+Full detail: `CLAUDE-policy.md`.
 
 ---
 
@@ -261,6 +321,7 @@ validation never diverge.
 | ENUM EPP federation | 4114, 5076 | ENUM / eppd |
 | resolverd iterative (Option B) | 8109, 8806, 5011 | resolverd |
 | resolverd outbound DoQ client | 9250 | resolverd / doqd |
+| OpenSSL 4.2 LTS for doqd + doh3d (4.0 support ends 2027-05-14) | — | roadmap, Phase 3 |
 | certd STAR certs | 8739 | certd |
 | dnsd compact denial | 9824, 4470 | batch3 (follow-on) |
 | eppd public-registry obligations | 9082/9083, 8909/9022 | eppd |
