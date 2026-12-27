@@ -225,19 +225,19 @@ References: 8882, 7558, 8552/8553.
 
 | Gap | RFC | Feature | Status |
 |----:|-----|---------|--------|
-| 1 + 2 | 9250 | `doqd` binary + QUIC↔loopback bridge (relays framed messages to dnsd's loopback DNS port, same pattern as apid's DoH) | **Done**, but **does not build on OpenSSL 3.5/3.6** since `59d2ad2` (2026-11-15) and is not in CI — `CLAUDE-doq-fixes.md`, Fixes 1 + 2 |
+| 1 + 2 | 9250 | `doqd` binary + QUIC↔loopback bridge (relays framed messages to dnsd's loopback DNS port, same pattern as apid's DoH) | **Done** (needs OpenSSL ≥ 4.0; CI job `doq`) |
 | 3 | 9250 | `_853._udp` TLSA on dnsd's side (cert_publish_tlsa sibling to DoT's `_853._tcp`) | **Done** |
 | 4 | 9250 | resolverd outbound DoQ client | Roadmap (ship when an actual DoQ upstream is needed) |
 
 Needs OpenSSL ≥ 4.0 in practice: the server-side QUIC API (`SSL_new_listener` /
 `SSL_accept_connection` / `SSL_accept_stream`) exists from 3.5, but
-`SSL_get_peer_addr` only from 4.0. The `doqd-ossl-sanity` Makefile gate still
-accepts 3.5 until Fix 1 lands. The rest of the fleet stays on the 3.0+ floor.
+`SSL_get_peer_addr` only from 4.0, which is what the `doqd-ossl-sanity`
+Makefile gate requires. The rest of the fleet stays on the 3.0+ floor.
 
 | Fix | Problem | Status |
 |----:|---------|--------|
-| 1 | Build broken on 3.5/3.6; raise the floor to 4.0 (D1 decided) | Specced |
-| 2 | Not in CI; `check-doq` cannot build out of tree and skips silently | Specced |
+| 1 | Build broken on 3.5/3.6; raise the floor to 4.0 (D1 decided) | **Done** |
+| 2 | Not in CI; `check-doq` cannot build out of tree and skips silently | **Done** |
 | 3 | IPv4 only | Specced |
 | 4 | Certificate chain grows on each reload | Specced |
 | 5 | One unfinished stream blocks the connection | Specced |

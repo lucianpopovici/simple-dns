@@ -14,8 +14,9 @@
  * forwards opaque bytes over loopback, so it can at worst DoS the DoQ
  * transport, never forge an answer or touch a key.
  *
- * OpenSSL version: doqd needs OpenSSL >= 3.5 for the *server-side* QUIC API
- * (SSL_new_listener/SSL_accept_connection/SSL_accept_stream). This raises
+ * OpenSSL version: doqd needs OpenSSL >= 4.0. The server-side QUIC API
+ * (SSL_new_listener/SSL_accept_connection/SSL_accept_stream) exists from 3.5,
+ * SSL_get_peer_addr (the client's address, for dnsd) only from 4.0. This raises
  * the floor for *this one binary only* — dnsd/apid/certd/resolverd still
  * build against OpenSSL 3.0+. See the doqd-ossl-sanity Makefile check.
  *
@@ -443,12 +444,19 @@ static void *doq_conn_thread(void *arg) {
     SSL *conn = arg;
     SSL_set_incoming_stream_policy(conn, SSL_INCOMING_STREAM_POLICY_ACCEPT, 0);
     struct sockaddr_storage peer;
+    /* Fail closed: without the peer address the relay would send no PROXY v2
+     * header, and dnsd would judge the client as 127.0.0.1. */
     int have_peer = doq_peer_sockaddr(conn, &peer);
-    for (;;) {
+    if (!have_peer) {
+        SSL_SHUTDOWN_EX_ARGS args = {.quic_error_code = DOQ_INTERNAL_ERROR,
+                                     .quic_reason = "peer address unavailable"};
+        SSL_shutdown_ex(conn, SSL_SHUTDOWN_FLAG_RAPID, &args, sizeof(args));
+    }
+    while (have_peer) {
         SSL *stream = SSL_accept_stream(conn, 0);
         if (!stream)
             break; /* connection closed/terminated */
-        doq_handle_stream(stream, have_peer ? (struct sockaddr *) &peer : NULL);
+        doq_handle_stream(stream, (struct sockaddr *) &peer);
     }
     SSL_free(conn);
     pthread_mutex_lock(&g_conn_count_mutex);

@@ -409,7 +409,8 @@ DNSSEC signing keys and the TSIG secret and must stay the small trusted core;
 a QUIC/TLS state machine is a large untrusted-input surface that must not be
 able to touch those keys even if it has a bug. Also a build-floor concern:
 server-side QUIC (`SSL_new_listener`/`SSL_accept_connection`/
-`SSL_accept_stream`) needs OpenSSL ≥ 3.5, which the rest of the fleet
+`SSL_accept_stream`) exists from OpenSSL 3.5 and `SSL_get_peer_addr` from
+4.0, so `doqd` needs ≥ 4.0, which the rest of the fleet
 (`dnsd`/`apid`/`certd`/`resolverd`, OpenSSL 3.0+) should not be forced onto —
 isolating the newer floor to one binary (`doqd-ossl-sanity` in the Makefile)
 keeps the others building on older distros.

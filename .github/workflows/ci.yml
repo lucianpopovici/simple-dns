@@ -577,6 +577,71 @@ jobs:
           ps -ef | grep -E 'dns_server|resolverd|apid|mdnsd|certd|eppd|python3' | grep -v grep || true
           for f in /tmp/*.log; do echo "===== $f"; tail -n 40 "$f"; done
 
+  # doqd needs OpenSSL >= 4.0, newer than the runner's distro copy, so it has its
+  # own job. build-test stays on the distro OpenSSL to prove the 3.0+ floor.
+  # 4.0 support ends 2027-05-14: move this pin to 4.2 LTS when it is released.
+  doq:
+    name: DoQ (doqd on OpenSSL 4.0)
+    runs-on: ubuntu-latest
+    services:
+      valkey:
+        image: valkey/valkey:8
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      OPENSSL_PIN: "4.0.4"
+      OPENSSL_SHA256: "88224ea8adb1e1802465e2c9095decc7ab8b44b55b9bcf734745bfc2acfa4cd2"
+      DNS_VALKEY_HOST: 127.0.0.1
+      DNS_VALKEY_PORT: 6379
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang libssl-dev libseccomp-dev redis-tools dnsutils knot-dnsutils openssl python3-venv
+          redis-cli -h 127.0.0.1 ping
+          python3 -m venv /tmp/doqvenv
+          /tmp/doqvenv/bin/pip install -q -r tests/requirements-doq.txt
+          echo /tmp/doqvenv/bin >> "$GITHUB_PATH"
+          echo "PREFIX=$RUNNER_TEMP/openssl" >> "$GITHUB_ENV"
+
+      - name: Cache OpenSSL
+        id: ossl
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/openssl
+          key: openssl-${{ env.OPENSSL_PIN }}-${{ env.ImageOS }}-${{ runner.arch }}-v1
+
+      - name: Build OpenSSL from the release tarball
+        if: steps.ossl.outputs.cache-hit != 'true'
+        run: |
+          cd "$RUNNER_TEMP"
+          T=openssl-$OPENSSL_PIN.tar.gz
+          curl -sSfLO https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_PIN/$T
+          echo "$OPENSSL_SHA256  $T" | sha256sum -c -
+          tar xzf $T
+          cd openssl-$OPENSSL_PIN
+          ./config --prefix="$PREFIX" --libdir=lib no-tests no-docs
+          make -j"$(nproc)"
+          make install_sw install_ssldirs
+
+      - name: RFC 9250 DoQ (framing KAT + live query + disabled-by-default)
+        run: make check-doq CHECK_STRICT=1 OSSL_INC=$PREFIX/include OSSL_LIB=$PREFIX/lib
+
+      - name: DoQ client identity end to end
+        if: ${{ !cancelled() }}
+        run: make check-doq-behaviour CHECK_STRICT=1 OSSL_INC=$PREFIX/include OSSL_LIB=$PREFIX/lib
+
+      - name: Fuzz smoke (DoQ stream framing)
+        if: ${{ !cancelled() }}
+        run: make fuzz-doq OSSL_INC=$PREFIX/include OSSL_LIB=$PREFIX/lib
+
   warnings:
     name: Warnings as errors
     runs-on: ubuntu-latest

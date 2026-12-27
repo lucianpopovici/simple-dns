@@ -64,7 +64,7 @@ linked by every binary.
 | `certd.c` | `certd`, the ACME/EST certificate sidecar. |
 | `mdnsd.c` | `mdnsd`, the mDNS/DNS-SD responder. |
 | `apid.c` | `apid`, the HTTP/HTTPS front for DoH + management. |
-| `doqd.c` | `doqd`, the DNS-over-QUIC (RFC 9250) sidecar. Needs OpenSSL ≥ 3.5 (server-side QUIC API) — only this one binary; the rest of the build stays on the 3.0+ floor. |
+| `doqd.c` | `doqd`, the DNS-over-QUIC (RFC 9250) sidecar. Needs OpenSSL ≥ 4.0 — only this one binary; the rest of the build stays on the 3.0+ floor. |
 | `eppd.c` | `eppd`, the EPP registry front-end (RFC 5730/5734/5731/5732/5733 + RFC 8543 org). Registrar mTLS sessions; publishes domain delegations (NS/A/AAAA/DS) into `zone:*`. All phases done — see `CLAUDE-eppd.md`. |
 | `dns_wire.{c,h}` | `libdnswire`, the shared wire-format library — also the shared Valkey RESP client + keyspace-watch loop (`vkc_*`/`keyspace_watch_loop`), hoisted out of per-daemon copies. Every daemon uses it (dnsd and resolverd since 2026-11-16, `CLAUDE-perf.md`). |
 | `sandbox.{c,h}` | `libsandbox`, the shared privilege-drop / chroot+mountns / seccomp sandbox, linked by `dnsd`, `resolverd`, `eppd`, and (seccomp in audit mode by default) `apid`, `certd`, `mdnsd`, `doqd`. |
@@ -93,7 +93,7 @@ valkey-server &
 ./apid                               # DoH + management on 8053/8443
 ./certd --once                       # one ACME/EST renewal check (or run as a daemon)
 ./mdnsd                              # needs config:mdns_enabled=1 + config:mdns_interfaces
-./doqd                               # needs config:doq_enabled=1; OpenSSL >= 3.5 to build
+./doqd                               # needs config:doq_enabled=1; OpenSSL >= 4.0 to build
 ./eppd                                # needs config:eppd_enabled=1 + config:eppd_mtls_ca_pem
 ```
 
@@ -180,7 +180,7 @@ glance:
   the CA if the zone's CAA policy doesn't authorize it.
 - **DNS-over-QUIC** (`doqd`, RFC 9250): a separate sidecar terminating
   QUIC/UDP 853 and relaying framed messages to `dnsd`'s loopback DNS port —
-  the same pattern `apid` uses for DoH. Needs OpenSSL ≥ 3.5 to build (only
+  the same pattern `apid` uses for DoH. Needs OpenSSL ≥ 4.0 to build (only
   this binary; the rest of the fleet stays on 3.0+). `dnsd` publishes TLSA
   `3 1 1` for `_853._udp.<name>` on cert change, alongside DoT's `_853._tcp`.
 - **SIG(0) + SRP**: RFC 2931 transaction-signature verification for UPDATE

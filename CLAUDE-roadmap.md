@@ -503,7 +503,7 @@ record formats here use the Phase-1 schema decision.
      mdnsd Discovery Proxy remain.
 5. **DoQ** (`CLAUDE-DoQ.md`) — new transport, larger effort. **Landed
    2026-07-03; does not build on its documented OpenSSL floor since 2026-11-15
-   — see Phase 3, step 1.**
+   — fixed by Phase 3, step 1.**
 6. **eppd** (`CLAUDE-eppd.md`) — separate program. Gate on the
    public-vs-private-registry decision before starting phase 1 (core EPP).
 
@@ -521,7 +521,7 @@ then add transports, then add rules that depend on the client.
 
 | Step | Work | Spec | Needs |
 |-----:|------|------|-------|
-| 1 | `doqd` builds again (OpenSSL 4.0 floor); DoQ job in CI | doq-fixes, Fixes 1 + 2 | — |
+| 1 | **Done** — `doqd` builds again (OpenSSL 4.0 floor); DoQ job in CI | doq-fixes, Fixes 1 + 2 | — |
 | 2 | resolverd accepts PROXY v2 | DoH3, Add 1 | — |
 | 3 | `relay_pool` and `dns_relay_loopback_to` only | DoH3, Add 2 (relay half) | — |
 | 4 | apid: split I/O, HTTP/2, one protocol per port, existing callers | apid-http2, Adds 1–3, 5, 6 | 3 |
@@ -561,7 +561,7 @@ earlier; nothing before step 10 waits for it.
 
 **Decision (sequencing):** Phase 3 does not block, and is not blocked by, the
 remaining Phase 2 items. Step 1 goes first regardless: a shipped daemon does not
-build. Open owner decisions: none.
+build (step 1 has since landed). Open owner decisions: none.
 
 **Evidence so far:** prototypes covered DoQ Fixes 4–6, PROXY v2 in resolverd,
 HTTP/3 to resolverd, and address filtering in dnsd with valid DNSSEC. HTTP/2, the
