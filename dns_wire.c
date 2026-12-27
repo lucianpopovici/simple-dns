@@ -1509,7 +1509,12 @@ int proxy_v2_resolve_stream(int fd, client_addr_t *client, int unnamed_is_unknow
 
 int dns_relay_loopback(int port, const struct sockaddr *client, const uint8_t *q, int qlen,
                        uint8_t *resp, int rmax) {
-    if (qlen < 12 || qlen > 65535)
+    return dns_relay_loopback_to(port, client, q, qlen, resp, rmax, DNS_RELAY_TIMEOUT_MS);
+}
+
+int dns_relay_loopback_to(int port, const struct sockaddr *client, const uint8_t *q, int qlen,
+                          uint8_t *resp, int rmax, int timeout_ms) {
+    if (qlen < 12 || qlen > 65535 || timeout_ms <= 0)
         return -1;
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof(sa));
@@ -1530,7 +1535,7 @@ int dns_relay_loopback(int port, const struct sockaddr *client, const uint8_t *q
         free(dg);
         return -1;
     }
-    struct timeval tv = {.tv_sec = 3};
+    struct timeval tv = {.tv_sec = timeout_ms / 1000, .tv_usec = (timeout_ms % 1000) * 1000};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     int rlen = -1;
     if (sendto(fd, dg, (size_t) (hl + qlen), 0, (struct sockaddr *) &sa, sizeof(sa)) == hl + qlen) {

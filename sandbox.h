@@ -39,8 +39,9 @@ typedef enum {
  * <seccomp.h>. */
 #define SANDBOX_SYS_GETADDRINFO 0x1u /* recvmmsg/sendmmsg — glibc stub resolver */
 #define SANDBOX_SYS_FILEWRITE                                                                      \
-    0x2u /* durable file-store I/O (fsync/rename/…) —                                          \
-          * resolverd's embedded objectdb cache */
+    0x2u                         /* durable file-store I/O (fsync/rename/…) —                  \
+                                  * resolverd's embedded objectdb cache */
+#define SANDBOX_SYS_EVENTFD 0x4u /* eventfd2 — relay_pool completion queues */
 
 typedef struct {
     /* All resolved by the caller before sandbox_apply(). Empty string = unset. */

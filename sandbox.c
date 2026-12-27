@@ -448,6 +448,12 @@ static void seccomp_install(const sandbox_config_t *cfg) {
                 skipped++;
         }
     }
+    if (cfg->extra_syscall_groups & SANDBOX_SYS_EVENTFD) {
+        if (seccomp_rule_add(ctx, SCMP_ACT_ALLOW, SCMP_SYS(eventfd2), 0) == 0)
+            allowed++;
+        else
+            skipped++;
+    }
     if (cfg->extra_syscall_groups & SANDBOX_SYS_FILEWRITE) {
         for (int i = 0; i < (int) (sizeof(filewrite_extra) / sizeof(filewrite_extra[0])); i++) {
             if (seccomp_rule_add(ctx, SCMP_ACT_ALLOW, filewrite_extra[i], 0) == 0)

@@ -44,6 +44,7 @@ tests/test_eppd
 tests/test_csync
 tests/test_certd_challenges
 fuzz/fuzz_name_from_wire
+tests/test_relay_pool
 fuzz/fuzz_response
 fuzz/fuzz_tlv
 fuzz/fuzz_doq

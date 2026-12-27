@@ -7,7 +7,7 @@ recursive resolver. Anchors are against `main` @ `0460878` (2026-11-16).
 | Add | RFC | Feature | Component | Status |
 |----:|-----|---------|-----------|--------|
 | 1 | — | PROXY v2 on resolverd's loopback listeners | resolverd | **Done** |
-| 2 | — | Shared QUIC server helpers and relay pool | libquicsrv, relay_pool (new) | Specced |
+| 2 | — | Shared QUIC server helpers and relay pool | libquicsrv, relay_pool (new) | Relay half **done** (`relay_pool`, `dns_relay_loopback_to`); QUIC half specced |
 | 3 | 9114, 9204, 8484 | `doh3d`: HTTP/3 listener relaying to resolverd | doh3d (new) | Specced, design prototyped |
 | 4 | 9461 | `dohpath` SvcParamKey | libdnswire | Specced |
 | 5 | 9462 | Advertise DoH3 through DDR | resolverd | Specced |

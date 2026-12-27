@@ -561,6 +561,11 @@ int proxy_v2_resolve_stream(int fd, client_addr_t *client, int unnamed_is_unknow
  * (DoH) and doqd (DoQ), which each carried a copy. */
 int dns_relay_loopback(int port, const struct sockaddr *client, const uint8_t *q, int qlen,
                        uint8_t *resp, int rmax);
+/* The same with the backend's time limit given: resolverd recurses, and can
+ * take longer than DNS_RELAY_TIMEOUT_MS to say SERVFAIL. */
+#define DNS_RELAY_TIMEOUT_MS 3000
+int dns_relay_loopback_to(int port, const struct sockaddr *client, const uint8_t *q, int qlen,
+                          uint8_t *resp, int rmax, int timeout_ms);
 
 /* ── TLS server helpers (DNS-over-TLS, RFC 7858) ─────────────────────────────
  * Shared by dnsd (authoritative DoT/XoT listener) and resolverd (stub-facing

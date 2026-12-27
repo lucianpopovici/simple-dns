@@ -70,6 +70,7 @@ jobs:
         run: |
           make check-dnssec           OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
           make check-wire             OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+          make check-relay-pool       OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
           make check-conformance      OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
           make check-svcb             OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
           make check-aggressive-nsec  OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB

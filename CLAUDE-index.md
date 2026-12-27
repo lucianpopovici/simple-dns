@@ -252,7 +252,7 @@ Full detail: `CLAUDE-doq-fixes.md`.
 | Add | RFC | Feature | Component | Status |
 |----:|-----|---------|-----------|--------|
 | 1 | — | PROXY v2 on loopback listeners | resolverd | **Done** |
-| 2 | — | Shared QUIC helpers and relay pool | libquicsrv, relay_pool | Specced |
+| 2 | — | Shared QUIC helpers and relay pool | libquicsrv, relay_pool | Relay half **done**; QUIC half specced |
 | 3 | 9114, 9204, 8484 | HTTP/3 listener relaying to resolverd | doh3d | Specced |
 | 4 | 9461 | `dohpath` SvcParamKey | libdnswire | Specced |
 | 5 | 9462 | DoH over HTTP/2 and HTTP/3 in DDR | resolverd | Specced |
