@@ -6,7 +6,7 @@ Run:
     python3 app.py [--host 0.0.0.0] [--port 5000]
                    [--valkey-host 127.0.0.1] [--valkey-port 6379]
                    [--valkey-pass ""]
-                   [--dns-host 127.0.0.1] [--dns-metrics-port 8053]
+                   [--dns-host 127.0.0.1] [--dns-metrics-port 8054]
                    [--secret-key "change-me"]
 
 Environment overrides:
@@ -44,7 +44,7 @@ app.secret_key = os.getenv("FLASK_SECRET_KEY", "")
 # ── Globals (set by parse_args) ───────────────────────────────────────────
 vk: ValkeyClient = None
 DNS_HOST = "127.0.0.1"
-DNS_METRICS_PORT = 8053
+DNS_METRICS_PORT = 8054
 
 # ── Authentication (migration Step 5) ─────────────────────────────────────
 # Single admin account. The password hash is provisioned out-of-band; the app
@@ -2297,7 +2297,7 @@ def main():
     parser.add_argument("--valkey-port", type=int, default=int(os.getenv("VALKEY_PORT","6379")))
     parser.add_argument("--valkey-pass",      default=os.getenv("VALKEY_PASS",""))
     parser.add_argument("--dns-host",         default=os.getenv("DNS_HOST","127.0.0.1"))
-    parser.add_argument("--dns-metrics-port", type=int, default=int(os.getenv("DNS_METRICS_PORT","8053")))
+    parser.add_argument("--dns-metrics-port", type=int, default=int(os.getenv("DNS_METRICS_PORT","8054")))
     parser.add_argument("--secret-key",       default=os.getenv("FLASK_SECRET_KEY","change-in-production"))
     parser.add_argument("--gen-password-hash", metavar="PASSWORD",
                         help="print a password hash for DASHBOARD_PASSWORD_HASH / "

@@ -524,7 +524,7 @@ then add transports, then add rules that depend on the client.
 | 1 | **Done** — `doqd` builds again (OpenSSL 4.0 floor); DoQ job in CI | doq-fixes, Fixes 1 + 2 | — |
 | 2 | **Done** — resolverd accepts PROXY v2 | DoH3, Add 1 | — |
 | 3 | **Done** — `relay_pool` and `dns_relay_loopback_to` only | DoH3, Add 2 (relay half) | — |
-| 4 | apid: split I/O, HTTP/2, one protocol per port, existing callers | apid-http2, Adds 1–3, 5, 6 | 3 |
+| 4 | **Done** — apid: split I/O, HTTP/2, one protocol per port, existing callers | apid-http2, Adds 1–3, 5, 6 | 3 |
 | 5 | apid: public DoH port, `doh_backend` | apid-http2, Add 4 | 2, 4 |
 | 6 | Policy engine, storage, tools | policy, Adds 1 + 2 | — |
 | 7 | Policy in dnsd, then resolverd | policy, Adds 3 + 4 | 6; 2 for relayed clients |

@@ -2,16 +2,16 @@
 
 Feature spec for HTTP/2 (RFC 9113) in `apid`, for DoH and the management API.
 Anchors are against `main` @ `0460878` (2026-11-16). **Status: specced; D1, D2
-and D3 decided 2026-12-27. Nothing is implemented or prototyped.**
+and D3 decided 2026-12-27. Adds 1–3, 5 and 6 are implemented.**
 
 | Add | Feature | Status |
 |----:|---------|--------|
-| 1 | Separate request handling from HTTP/1.0 I/O | Specced |
-| 2 | HTTP/2 front end (nghttp2) | Specced |
-| 3 | One protocol per port; `config:http1_port` | Specced |
+| 1 | Separate request handling from HTTP/1.0 I/O | **Done** |
+| 2 | HTTP/2 front end (nghttp2) | **Done** |
+| 3 | One protocol per port; `config:http1_port` | **Done** |
 | 4 | Public DoH port; `config:doh_tls_port`, `config:doh_backend` | Specced |
-| 5 | DoH request-handling fixes | Specced |
-| 6 | Move existing HTTP/1.x callers | Specced |
+| 5 | DoH request-handling fixes | **Done** |
+| 6 | Move existing HTTP/1.x callers | **Done** |
 
 Adds 1–3 and 6 land together: Add 3 breaks callers that Add 6 fixes.
 
@@ -333,6 +333,19 @@ request and does not change.
 - Run the authorisation matrix from `check-apid-auth` on **all four** ports.
 - `make fuzz-apid-h2`: request assembly and `doh_extract`. nghttp2 is fuzzed
   upstream.
+
+## Notes from the implementation
+
+- nghttp2 1.59.0 has no `*2` functions, so `apid_h2.c` uses
+  `nghttp2_session_mem_recv`/`_send` and `nghttp2_submit_response`.
+- `h2spec` 2.6.0: 143 pass, 1 skipped, 2 listed exceptions
+  (`tests/h2_probe.py`): an invalid preface on the cleartext port gets the `505`
+  of Add 3 step 6 rather than GOAWAY, and HEADERS for an already-passed stream
+  id are treated as nghttp2 treats them.
+- Added limits: 30 s to answer a request and to make progress writing; 1 MiB of
+  request data per connection; 100 relays in flight per connection (503).
+- A query above 65,479 octets cannot be relayed (502): the relay's UDP leg
+  carries the PROXY header in the same datagram.
 
 ## Out of scope
 

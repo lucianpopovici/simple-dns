@@ -17,11 +17,13 @@
  *   - /health (apid itself) and /metrics (proxied from dnsd's localhost-only
  *     read-only endpoint).
  *
- * Listeners (same ports the monolith used):
- *   config:http_port   (8053) plain HTTP  — is_mgmt=0: DoH, health, metrics,
- *                      DDNS /update + /delete gated by config:ddns_secret
- *                      and config:ddns_allow_suffix
- *   config:https_port  (8443) HTTPS       — is_mgmt=1 when mTLS verifies the
+ * Listeners, one protocol each (CLAUDE-apid-http2.md Add 3); 0 turns one off:
+ *   config:http_port   (8053) HTTP/2 cleartext, prior knowledge — is_mgmt=0:
+ *                      DoH, health, metrics, DDNS /update + /delete gated by
+ *                      config:ddns_secret and config:ddns_allow_suffix
+ *   config:http1_port  (0)    HTTP/1.0 cleartext, the same endpoints. Equal to
+ *                      http_port, that port serves HTTP/1.0 only.
+ *   config:https_port  (8443) HTTP/2 over TLS — is_mgmt=1 when mTLS verifies the
  *                      client against config:mtls_ca_pem; required for
  *                      /list, /zone, /config, /zone/{list,add,del},
  *                      /reverse/classless, /enum/provision
@@ -38,6 +40,7 @@
 #include <stdarg.h>
 #include <stdint.h>
 #include <ctype.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <time.h>
@@ -56,12 +59,18 @@
 #include <openssl/pem.h>
 #include <openssl/x509.h>
 
+#include "apid_h2.h"
+#include "apid_req.h"
 #include "dns_wire.h"
+#include "relay_pool.h"
 #include "sandbox.h"
 
 #define HTTP_BUF 16384
 #define MAX_PEM 65536
 #define DNS_BUF 65535
+#define RELAY_WORKERS 64
+#define RELAY_QUEUE 1024
+#define HTTP1_BUF (APID_MAX_TARGET + HTTP_BUF) /* a full-size DoH GET or POST */
 #define DEFAULT_TTL 60
 #define MAX_ZONES_LIST 64  /* cap on zones scanned for longest-suffix resolution */
 #define LIST_KEYS_MAX 1024 /* cap on keys collected per prefix by /list and /zone/list */
@@ -88,6 +97,8 @@ static int g_valkey_port = 6379;
 static char g_valkey_pass[256] = "";
 static int g_http_port = 8053;
 static int g_https_port = 8443;
+static int g_http1_port = 0; /* HTTP/1.0 cleartext; off unless configured */
+static relay_pool_t *g_relay_pool = NULL;
 static int g_dns_port = 5353; /* dnsd's UDP/TCP port on loopback */
 static char g_tls_cert_pem[MAX_PEM] = "";
 static char g_tls_key_pem[MAX_PEM] = "";
@@ -333,6 +344,32 @@ static SSL_CTX *tls_ctx_from_pem(const char *cert_pem, const char *key_pem, cons
 /* cert_current_split lives in libdnswire (dns_wire.c) — shared with dnsd and
  * mdnsd so the cert:current parsing exists once. */
 
+/* HTTPS is HTTP/2 only (RFC 9113 §3.2). A client that offers ALPN without h2
+ * gets no_application_protocol; one that offers none never reaches the
+ * callback and is closed after the handshake. */
+static int alpn_select_h2(SSL *ssl, const unsigned char **out, unsigned char *outlen,
+                          const unsigned char *in, unsigned int inlen, void *arg) {
+    (void) ssl;
+    (void) arg;
+    for (unsigned int i = 0; i < inlen && i + 1 + in[i] <= inlen; i += 1u + in[i]) {
+        if (in[i] == 2 && !memcmp(in + i + 1, "h2", 2)) {
+            *out = in + i + 1;
+            *outlen = 2;
+            return SSL_TLSEXT_ERR_OK;
+        }
+    }
+    return SSL_TLSEXT_ERR_ALERT_FATAL;
+}
+
+/* RFC 9113 §9.2: TLS 1.2 only with ephemeral AEAD suites, no renegotiation, no
+ * compression. TLS 1.3 needs nothing extra. */
+static void tls_ctx_require_h2(SSL_CTX *ctx) {
+    SSL_CTX_set_alpn_select_cb(ctx, alpn_select_h2, NULL);
+    if (SSL_CTX_set_cipher_list(ctx, "ECDHE+AESGCM:ECDHE+CHACHA20") != 1)
+        dns_log(LOG_ERR, "[TLS] cannot restrict the TLS 1.2 cipher list\n");
+    SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION);
+}
+
 static void tls_reload(void) {
     pthread_mutex_lock(&g_tls_mutex);
     if (g_https_ctx) {
@@ -342,8 +379,7 @@ static void tls_reload(void) {
     g_https_ctx =
         tls_ctx_from_pem(g_tls_cert_pem, g_tls_key_pem, g_mtls_ca_pem, g_mtls_ca_pem[0] ? 1 : 0);
     if (g_https_ctx) {
-        static const uint8_t h2_alpn[] = {2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
-        SSL_CTX_set_alpn_protos(g_https_ctx, h2_alpn, sizeof(h2_alpn));
+        tls_ctx_require_h2(g_https_ctx);
     }
     pthread_mutex_unlock(&g_tls_mutex);
     dns_log(LOG_INFO, "[TLS] HTTPS context %s (mTLS %s)\n",
@@ -412,48 +448,6 @@ static void apid_keyspace_on_key(const char *key, void *ctx) {
 }
 
 /* ── HTTP plumbing ───────────────────────────────────────────────────────── */
-static void url_decode(char *s) {
-    char *r = s, *w = s;
-    while (*r) {
-        if (*r == '%' && isxdigit((unsigned char) r[1]) && isxdigit((unsigned char) r[2])) {
-            char h[3] = {r[1], r[2], 0};
-            *w++ = (char) strtol(h, NULL, 16);
-            r += 3;
-        } else if (*r == '+') {
-            *w++ = ' ';
-            r++;
-        } else {
-            *w++ = *r++;
-        }
-    }
-    *w = 0;
-}
-/* Find `key` in an application/x-www-form-urlencoded string. A key matches
- * only at the start of the string or right after '&' — a plain strstr let
- * "xkey=" or a value containing "key=" satisfy a lookup for "key"
- * (CSA-AUTH-004). */
-static int qs_get(const char *qs, const char *key, char *out, int olen) {
-    size_t kl = strlen(key);
-    const char *p = qs;
-    while (p && *p) {
-        if (strncmp(p, key, kl) == 0 && p[kl] == '=')
-            break;
-        p = strchr(p, '&');
-        if (p)
-            p++;
-    }
-    if (!p || !*p)
-        return 0;
-    p += kl + 1;
-    int i = 0;
-    while (p[i] && p[i] != '&' && i < olen - 1) {
-        out[i] = p[i];
-        i++;
-    }
-    out[i] = 0;
-    url_decode(out);
-    return 1;
-}
 /* Owner-name check for anything that becomes part of a Valkey key
  * (zone:<zone>:<type>:<name>, ddns:<zone>:<type>:<name>). Strips one trailing
  * dot in place, then requires labels of [a-z0-9_-] (the caller lowercases
@@ -507,84 +501,9 @@ static int api_digits_ok(const char *v) {
     return strlen(v) <= 10;
 }
 
-/* One request and one response, independent of the HTTP version that carried
- * them (CLAUDE-apid-http2.md Add 1). A front end fills api_req_t, calls
- * api_handle and writes api_resp_t out; every authorisation test stays in
- * api_handle. path carries no query string. body is NUL-terminated at
- * body[blen], or NULL when the request had no body section. */
-typedef struct {
-    const char *method;
-    const char *path;
-    const char *qs;
-    const char *ctype;
-    const uint8_t *body;
-    int blen;
-    int is_mgmt;
-    int have_peer;
-    struct sockaddr_storage peer;
-} api_req_t;
-
-typedef struct {
-    int code;
-    char ctype[96];
-    uint8_t *body; /* owned; free with api_resp_free */
-    int blen;
-} api_resp_t;
-
-static void api_resp_free(api_resp_t *rs) {
-    free(rs->body);
-    rs->body = NULL;
-    rs->blen = 0;
-}
-
-static void api_reply(api_resp_t *rs, int code, const char *ctype, const void *body, int blen) {
-    api_resp_free(rs);
-    rs->code = code;
-    safe_strcpy(rs->ctype, ctype, sizeof(rs->ctype));
-    rs->body = malloc((size_t) blen + 1);
-    if (!rs->body) {
-        rs->code = 500;
-        return;
-    }
-    memcpy(rs->body, body, (size_t) blen);
-    rs->body[blen] = 0;
-    rs->blen = blen;
-}
-
-static void api_send(api_resp_t *rs, int code, const char *body) {
-    api_reply(rs, code, "text/plain", body, (int) strlen(body));
-}
-
 /* ── DNS forwarding to dnsd over loopback ────────────────────────────────── */
 /* UDP first; if the response has TC set, retry over TCP (RFC 7766 framing).
  * Returns response length or -1. */
-
-/* The DNS message a DoH request carries (RFC 8484). Returns its length, or
- * -1 with `rs` filled with the refusal. Each front end then relays it its own
- * way. */
-static int doh_extract(const api_req_t *rq, uint8_t *out, int cap, api_resp_t *rs) {
-    if (!strcasecmp(rq->method, "POST")) {
-        if (!rq->body) {
-            api_send(rs, 400, "no body\n");
-            return -1;
-        }
-        if (rq->blen > cap) {
-            api_send(rs, 400, "bad dns message\n");
-            return -1;
-        }
-        memcpy(out, rq->body, (size_t) rq->blen);
-        return rq->blen;
-    }
-    /* GET with dns= parameter */
-    char dns_b64[4096] = {0};
-    qs_get(rq->qs, "dns", dns_b64, sizeof(dns_b64));
-    int plen = b64url_dec(dns_b64, out, cap);
-    if (plen < 12) {
-        api_send(rs, 400, "bad dns parameter\n");
-        return -1;
-    }
-    return plen;
-}
 
 /* DoH relayed on the calling thread: forward and answer as
  * application/dns-message. The relay prefixes a PROXY v2 header carrying this
@@ -600,7 +519,7 @@ static void handle_doh(const api_req_t *rq, api_resp_t *rs) {
         dns_relay_loopback(g_dns_port, rq->have_peer ? (const struct sockaddr *) &rq->peer : NULL,
                            pkt, plen, resp, sizeof(resp));
     if (rlen < 0) {
-        api_send(rs, 400, "bad dns message\n");
+        api_send(rs, 502, "dns relay failed\n");
         return;
     }
     api_reply(rs, 200, "application/dns-message", resp, rlen);
@@ -615,7 +534,7 @@ static void handle_metrics(api_resp_t *rs) {
     if (vk_get("config:metrics_port", port_s, sizeof(port_s)) && port_s[0])
         dport = atoi(port_s);
     if (dport <= 0)
-        dport = g_http_port + 1; /* dnsd default: http_port+1 */
+        dport = 8054; /* dnsd's fixed default */
     int tfd = socket(AF_INET, SOCK_STREAM, 0);
     if (tfd < 0) {
         api_send(rs, 502, "metrics unavailable\n");
@@ -721,7 +640,7 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
     int is_mgmt = rq->is_mgmt;
 
     /* DoH endpoint (RFC 8484) */
-    if (!strcasecmp(path, "/dns-query")) {
+    if (api_doh_path(path)) {
         handle_doh(rq, rs);
         return;
     }
@@ -1011,7 +930,11 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
         snprintf(fullkey, sizeof(fullkey), "config:%s", cfgkey);
         vk_set(fullkey, cfgval, 0);
         char rb[320];
-        snprintf(rb, sizeof(rb), "ok: config:%s updated (dnsd applies it live)\n", cfgkey);
+        /* apid's own ports are bound before it drops privileges */
+        int restart = !strcmp(cfgkey, "http_port") || !strcmp(cfgkey, "https_port") ||
+                      !strcmp(cfgkey, "http1_port") || !strcmp(cfgkey, "doh_tls_port");
+        snprintf(rb, sizeof(rb), "ok: config:%s updated (%s)\n", cfgkey,
+                 restart ? "restart apid" : "dnsd applies it live");
         api_send(rs, 200, rb);
         return;
     }
@@ -1340,6 +1263,11 @@ static const char *http_reason(int code) {
            : code == 400 ? "Bad Request"
            : code == 403 ? "Forbidden"
            : code == 404 ? "Not Found"
+           : code == 405 ? "Method Not Allowed"
+           : code == 413 ? "Content Too Large"
+           : code == 414 ? "URI Too Long"
+           : code == 415 ? "Unsupported Media Type"
+           : code == 503 ? "Service Unavailable"
            : code == 502 ? "Bad Gateway"
            : code == 507 ? "Insufficient Storage"
                          : "Internal Server Error";
@@ -1357,10 +1285,13 @@ static void conn_write_all(int fd, SSL *ssl, const uint8_t *p, int len) {
 
 static void http1_write(int fd, SSL *ssl, const api_resp_t *rs) {
     char hdr[256];
+    const char *cache = !strcmp(rs->ctype, "application/dns-message")
+                            ? "Cache-Control: max-age=0\r\n" /* RFC 8484 §5.1 */
+                            : "";
     int hl = snprintf(
         hdr, sizeof(hdr),
-        "HTTP/1.0 %d %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
-        rs->code, http_reason(rs->code), rs->ctype, rs->blen);
+        "HTTP/1.0 %d %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n%sConnection: close\r\n\r\n",
+        rs->code, http_reason(rs->code), rs->ctype, rs->blen, cache);
     if (hl <= 0 || hl >= (int) sizeof(hdr))
         return;
     uint8_t *out = malloc((size_t) hl + (size_t) rs->blen);
@@ -1373,38 +1304,136 @@ static void http1_write(int fd, SSL *ssl, const api_resp_t *rs) {
     free(out);
 }
 
+/* Close without losing the reply just written: an unread request body would
+ * otherwise turn the close into a reset. */
+static void drain_before_close(int fd) {
+    char sink[4096];
+    struct timeval tv = {.tv_sec = 1};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    shutdown(fd, SHUT_WR);
+    for (int i = 0; i < 32; i++)
+        if (recv(fd, sink, sizeof(sink), 0) <= 0)
+            break;
+}
+
+/* The value of header `name` within the header section, or "". */
+static void http1_header(const char *head, const char *end, const char *name, char *out,
+                         size_t outsz) {
+    size_t nl = strlen(name);
+    out[0] = 0;
+    for (const char *p = strstr(head, "\r\n"); p && p < end; p = strstr(p + 2, "\r\n")) {
+        const char *l = p + 2;
+        if (strncasecmp(l, name, nl) != 0 || l[nl] != ':')
+            continue;
+        l += nl + 1;
+        while (*l == ' ' || *l == '\t')
+            l++;
+        size_t n = strcspn(l, "\r\n");
+        if (n >= outsz)
+            n = outsz - 1;
+        memcpy(out, l, n);
+        out[n] = 0;
+        return;
+    }
+}
+
 /* One HTTP/1.0 request on an accepted connection. */
 static void http1_serve(int fd, SSL *ssl, int is_mgmt) {
-    char buf[HTTP_BUF];
-    int n = http_read_request(fd, ssl, buf, sizeof(buf));
-    if (n <= 0)
+    char *buf = malloc(HTTP1_BUF);
+    if (!buf)
         return;
+    int n = http_read_request(fd, ssl, buf, HTTP1_BUF);
+    if (n <= 0) {
+        free(buf);
+        return;
+    }
     buf[n] = 0;
     api_req_t rq = {.is_mgmt = is_mgmt};
     api_resp_t rs = {0};
-    char method[8], path[512];
-    if (sscanf(buf, "%7s %511s", method, path) != 2) {
+    char method[8] = "";
+    char ctype[96] = "";
+    int consumed = 0;
+    char *target = NULL;
+    char *bdy = strstr(buf, "\r\n\r\n");
+    if (bdy)
+        http1_header(buf, bdy + 2, "content-type", ctype, sizeof(ctype));
+    if (sscanf(buf, "%7s %n", method, &consumed) == 1 && consumed > 0) {
+        target = buf + consumed;
+        size_t tl = strcspn(target, " \r\n");
+        if (tl == 0)
+            target = NULL;
+        else if (tl > APID_MAX_TARGET || (!target[tl] && n >= HTTP1_BUF - 1))
+            api_send(&rs, 414, "request target too long\n");
+    }
+    if (!rs.code && !target)
         api_send(&rs, 400, "bad request\n");
-    } else {
-        char *qs = strchr(path, '?');
+    if (!rs.code && target) {
+        char *body = bdy ? bdy + 4 : NULL;
+        target[strcspn(target, " \r\n")] = 0;
+        char *qs = strchr(target, '?');
         if (qs)
             *qs++ = 0;
         rq.method = method;
-        rq.path = path;
+        rq.path = target;
         rq.qs = qs ? qs : "";
-        rq.ctype = "";
-        char *bdy = strstr(buf, "\r\n\r\n");
-        if (bdy) {
-            rq.body = (const uint8_t *) bdy + 4;
-            rq.blen = n - (int) (bdy + 4 - buf);
+        rq.ctype = ctype;
+        if (body) {
+            rq.body = (const uint8_t *) body;
+            rq.blen = n - (int) (body - buf);
         }
         socklen_t pl = sizeof(rq.peer);
         rq.have_peer = getpeername(fd, (struct sockaddr *) &rq.peer, &pl) == 0;
-        api_handle(&rq, &rs);
+        if (!api_doh_path(rq.path) && rq.blen > APID_MAX_MGMT_BODY)
+            api_send(&rs, 413, "request body too large\n");
+        else
+            api_handle(&rq, &rs);
     }
     if (rs.code)
         http1_write(fd, ssl, &rs);
+    if (rs.code == 413 || rs.code == 414)
+        drain_before_close(fd);
     api_resp_free(&rs);
+    free(buf);
+}
+
+/* ── Cleartext HTTP/2 (prior knowledge) ──────────────────────────────────── */
+static const char H2_PREFACE[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+/* Is this an HTTP/2 client? Peeks, so nghttp2 still reads the preface. Anything
+ * else is told where HTTP/1.0 lives without its request being parsed. */
+static int expect_h2_preface(int fd) {
+    char got[sizeof(H2_PREFACE) - 1];
+    time_t deadline = time(NULL) + 10;
+    for (;;) {
+        ssize_t n = recv(fd, got, sizeof(got), MSG_PEEK);
+        if (n <= 0)
+            return 0;
+        if (memcmp(got, H2_PREFACE, (size_t) n) != 0)
+            break;
+        if (n == (ssize_t) sizeof(got))
+            return 1;
+        if (time(NULL) >= deadline)
+            return 0;
+        poll(NULL, 0, 10); /* the rest is on its way */
+    }
+    static const char body[] = "this port speaks HTTP/2 (prior knowledge) only; for HTTP/1.0 set "
+                               "config:http1_port and restart apid\n";
+    char resp[320];
+    int len = snprintf(resp, sizeof(resp),
+                       "HTTP/1.0 505 HTTP Version Not Supported\r\nContent-Type: text/plain\r\n"
+                       "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                       sizeof(body) - 1, body);
+    conn_write_all(fd, NULL, (const uint8_t *) resp, len);
+    drain_before_close(fd);
+    return 0;
+}
+
+static void h2_cfg(apid_h2_cfg_t *cfg) {
+    cfg->handle = api_handle;
+    cfg->pool = g_relay_pool;
+    cfg->dns_port = g_dns_port;
+    cfg->relay_timeout_ms = DNS_RELAY_TIMEOUT_MS;
+    cfg->max_dns = APID_MAX_DNS;
 }
 
 /* ── Listeners ───────────────────────────────────────────────────────────── */
@@ -1436,9 +1465,16 @@ static int listen_on(int port) {
 static atomic_int g_apid_conns = 0;
 static int g_apid_max_conns = 128;
 
+typedef enum {
+    LISTEN_H2C,   /* config:http_port */
+    LISTEN_HTTP1, /* config:http1_port */
+    LISTEN_HTTPS, /* config:https_port */
+    LISTEN_COUNT
+} listener_t;
+
 typedef struct {
     int fd;
-    int tls;
+    listener_t kind;
 } apid_conn_t;
 
 static void apid_serve_https(int cfd) {
@@ -1461,7 +1497,15 @@ static void apid_serve_https(int cfd) {
         X509_free(peer);
         is_mgmt = (SSL_get_verify_result(ssl) == X509_V_OK);
     }
-    http1_serve(cfd, ssl, is_mgmt);
+    /* No ALPN at all: not an HTTP/2 client (RFC 9113 §3.2). */
+    const unsigned char *alpn = NULL;
+    unsigned int alen = 0;
+    SSL_get0_alpn_selected(ssl, &alpn, &alen);
+    if (alen == 2) {
+        apid_h2_cfg_t cfg;
+        h2_cfg(&cfg);
+        apid_h2_serve(cfd, ssl, is_mgmt, &cfg);
+    }
     SSL_shutdown(ssl);
     SSL_free(ssl);
 }
@@ -1469,16 +1513,21 @@ static void apid_serve_https(int cfd) {
 static void *apid_conn_thread(void *arg) {
     apid_conn_t c = *(apid_conn_t *) arg;
     free(arg);
-    if (c.tls)
+    if (c.kind == LISTEN_HTTPS) {
         apid_serve_https(c.fd);
-    else
+    } else if (c.kind == LISTEN_HTTP1) {
         http1_serve(c.fd, NULL, 0);
+    } else if (expect_h2_preface(c.fd)) {
+        apid_h2_cfg_t cfg;
+        h2_cfg(&cfg);
+        apid_h2_serve(c.fd, NULL, 0, &cfg);
+    }
     close(c.fd);
     atomic_fetch_sub(&g_apid_conns, 1);
     return NULL;
 }
 
-static void apid_dispatch(int cfd, int tls) {
+static void apid_dispatch(int cfd, listener_t kind) {
     if (atomic_fetch_add(&g_apid_conns, 1) >= g_apid_max_conns) {
         atomic_fetch_sub(&g_apid_conns, 1);
         close(cfd); /* over the cap: shed load rather than queue */
@@ -1494,7 +1543,7 @@ static void apid_dispatch(int cfd, int tls) {
         return;
     }
     c->fd = cfd;
-    c->tls = tls;
+    c->kind = kind;
     pthread_t tid;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
@@ -1509,33 +1558,14 @@ static void apid_dispatch(int cfd, int tls) {
 
 /* Listener sockets are bound in main() before sandbox_apply() (a port < 1024
  * needs root); the accept loops only serve them. */
-static int g_http_fd = -1;
-static int g_https_fd = -1;
+static int g_listen_fd[LISTEN_COUNT] = {-1, -1, -1};
 
-static void *http_thread(void *arg) {
-    (void) arg;
-    int srv = g_http_fd;
-    if (srv < 0)
-        return NULL;
-    dns_log(LOG_NOTICE, "[apid] HTTP (DoH + DDNS) on :%d\n", g_http_port);
+static void *accept_thread(void *arg) {
+    listener_t kind = (listener_t) (intptr_t) arg;
     for (;;) {
-        int cfd = accept(srv, NULL, NULL);
+        int cfd = accept(g_listen_fd[kind], NULL, NULL);
         if (cfd >= 0)
-            apid_dispatch(cfd, 0);
-    }
-    return NULL;
-}
-
-static void *https_thread(void *arg) {
-    (void) arg;
-    int srv = g_https_fd;
-    if (srv < 0)
-        return NULL;
-    dns_log(LOG_NOTICE, "[apid] HTTPS (DoH + mgmt) on :%d\n", g_https_port);
-    for (;;) {
-        int cfd = accept(srv, NULL, NULL);
-        if (cfd >= 0)
-            apid_dispatch(cfd, 1);
+            apid_dispatch(cfd, kind);
     }
     return NULL;
 }
@@ -1553,28 +1583,68 @@ static void apply_apid_sandbox(void) {
     sandbox_config_t sb;
     sandbox_config_load(&sb, "apid", "APID", vk_get);
     sb.seccomp_default = SANDBOX_SECCOMP_AUDIT;
-    sb.extra_syscall_groups = SANDBOX_SYS_GETADDRINFO;
+    sb.extra_syscall_groups = SANDBOX_SYS_GETADDRINFO | SANDBOX_SYS_EVENTFD;
     sb.log = dns_log;
     sb.tag = "apid";
     sandbox_apply(&sb);
 }
 
 /* ── Config + main ──────────────────────────────────────────────────────── */
-static void load_config(void) {
+/* "0" or 1-65535, nothing else: atoi would turn a typo into 0 and silently
+ * disable the port. An unset key keeps the default. */
+static int load_port(const char *key, int *port) {
+    char val[64];
+    if (!vk_get(key, val, sizeof(val)) || !val[0])
+        return 0;
+    long v = 0;
+    for (const char *p = val; *p; p++) {
+        if (*p < '0' || *p > '9' || (v = v * 10 + (*p - '0')) > 65535) {
+            dns_log(LOG_ERR, "[apid] FATAL: %s '%s' is not 0 or a port number\n", key, val);
+            return -1;
+        }
+    }
+    *port = (int) v;
+    return 0;
+}
+
+/* Each port speaks one protocol, so no two may share a number, except that
+ * http1_port == http_port means "HTTP/1.0 only there". */
+static int check_ports(void) {
+    const struct {
+        const char *key;
+        int port;
+    } p[] = {{"config:http_port", g_http_port},
+             {"config:http1_port", g_http1_port},
+             {"config:https_port", g_https_port}};
+    for (size_t i = 0; i < sizeof(p) / sizeof(p[0]); i++)
+        for (size_t j = i + 1; j < sizeof(p) / sizeof(p[0]); j++) {
+            if (!p[i].port || p[i].port != p[j].port)
+                continue;
+            if (!strcmp(p[i].key, "config:http_port") && !strcmp(p[j].key, "config:http1_port"))
+                continue;
+            dns_log(LOG_ERR, "[apid] FATAL: %s and %s are both %d\n", p[i].key, p[j].key,
+                    p[i].port);
+            return -1;
+        }
+    return 0;
+}
+
+static int load_config(void) {
     safe_strcpy(g_valkey_host, cfgenv("DNS_VALKEY_HOST", "127.0.0.1"), sizeof(g_valkey_host));
     g_valkey_port = atoi(cfgenv("DNS_VALKEY_PORT", "6379"));
     safe_strcpy(g_valkey_pass, cfgenv("DNS_VALKEY_PASSWORD", ""), sizeof(g_valkey_pass));
     char val[64];
-    if (vk_get("config:http_port", val, sizeof(val)) && val[0])
-        g_http_port = atoi(val);
-    if (vk_get("config:https_port", val, sizeof(val)) && val[0])
-        g_https_port = atoi(val);
+    if (load_port("config:http_port", &g_http_port) != 0 ||
+        load_port("config:http1_port", &g_http1_port) != 0 ||
+        load_port("config:https_port", &g_https_port) != 0 || check_ports() != 0)
+        return -1;
     if (vk_get("config:dns_port", val, sizeof(val)) && val[0])
         g_dns_port = atoi(val);
     if (vk_get("config:apid_max_conns", val, sizeof(val)) && val[0] && atoi(val) > 0)
         g_apid_max_conns = atoi(val);
     vk_get("config:mtls_ca_pem", g_mtls_ca_pem, sizeof(g_mtls_ca_pem));
     tls_material_load();
+    return 0;
 }
 
 /* ADR-003 schema-version gate. apid is part of the control plane but NOT the
@@ -1612,21 +1682,45 @@ int main(int argc, char **argv) {
     OpenSSL_add_all_algorithms();
     SSL_load_error_strings();
     signal(SIGPIPE, SIG_IGN);
-    load_config();
-    if (schema_gate() != 0)
+    if (load_config() != 0 || schema_gate() != 0)
         return 1;
     tls_reload();
-    dns_log(LOG_NOTICE, "[apid] Starting: HTTP :%d, HTTPS :%d, dnsd at 127.0.0.1:%d\n", g_http_port,
-            g_https_port, g_dns_port);
-    g_http_fd = listen_on(g_http_port);
-    g_https_fd = listen_on(g_https_port);
-    if (g_http_fd < 0 && g_https_fd < 0) {
+    int ports[LISTEN_COUNT];
+    ports[LISTEN_H2C] = g_http_port == g_http1_port ? 0 : g_http_port;
+    ports[LISTEN_HTTP1] = g_http1_port;
+    ports[LISTEN_HTTPS] = g_https_port;
+    static const char *what[LISTEN_COUNT] = {"HTTP/2 cleartext (DoH + DDNS)",
+                                             "HTTP/1.0 cleartext (DoH + DDNS)",
+                                             "HTTP/2 over TLS (DoH + mgmt)"};
+    dns_log(LOG_NOTICE, "[apid] Starting: dnsd at 127.0.0.1:%d\n", g_dns_port);
+    int bound = 0;
+    for (int i = 0; i < LISTEN_COUNT; i++) {
+        if (!ports[i]) {
+            dns_log(LOG_NOTICE, "[apid] %s: off\n", what[i]);
+            continue;
+        }
+        g_listen_fd[i] = listen_on(ports[i]);
+        if (g_listen_fd[i] >= 0) {
+            dns_log(LOG_NOTICE, "[apid] %s on :%d\n", what[i], ports[i]);
+            bound++;
+        } else if (i == LISTEN_HTTP1) {
+            /* a silently missing port is worse than a failed start */
+            dns_log(LOG_ERR, "[apid] FATAL: config:http1_port %d cannot be bound\n", ports[i]);
+            return 1;
+        }
+    }
+    if (!bound) {
         dns_log(LOG_ERR, "[apid] FATAL: no listener could be bound\n");
         return 1;
     }
     /* Every thread starts after this, so all of them run confined. */
     apply_apid_sandbox();
-    pthread_t t1, t2, t3;
+    g_relay_pool = relay_pool_new(RELAY_WORKERS, RELAY_QUEUE);
+    if (!g_relay_pool) {
+        dns_log(LOG_ERR, "[apid] FATAL: cannot start the relay workers\n");
+        return 1;
+    }
+    pthread_t t3;
     static keyspace_watch_config_t kcfg;
     memset(&kcfg, 0, sizeof(kcfg));
     kcfg.host = g_valkey_host;
@@ -1642,13 +1736,17 @@ int main(int argc, char **argv) {
     kcfg.tag = "apid";
     if (pthread_create(&t3, NULL, keyspace_watch_loop, &kcfg) == 0)
         pthread_detach(t3);
-    if (pthread_create(&t2, NULL, https_thread, NULL) == 0)
-        pthread_detach(t2);
-    if (g_http_fd >= 0)
-        http_thread(NULL); /* plain-HTTP accept loop runs in main */
-    else
-        for (;;)
-            pause(); /* HTTPS-only: keep the process (and its threads) alive */
-    (void) t1;
+    for (int i = 0; i < LISTEN_COUNT; i++) {
+        pthread_t tid;
+        if (g_listen_fd[i] < 0)
+            continue;
+        if (pthread_create(&tid, NULL, accept_thread, (void *) (intptr_t) i) != 0) {
+            dns_log(LOG_ERR, "[apid] FATAL: cannot start a listener thread\n");
+            return 1;
+        }
+        pthread_detach(tid);
+    }
+    for (;;)
+        pause(); /* the accept and watcher threads do the work */
     return 0;
 }

@@ -49,7 +49,7 @@ reference-only RFCs. Keep this in sync when adding or promoting items.
 | `CLAUDE-perf.md` | libdnswire, dnsd, resolverd (+ sidecars' Valkey wrappers) | PERF-001..007 + the `vkc_` repoint of dnsd/resolverd — **done 2026-11-16** (PERF-004 decided against) |
 | `CLAUDE-doq-fixes.md` | doqd (+Makefile, CI) | OpenSSL 4.0 floor, DoQ in CI, IPv6, certificate reload, stream handling, protocol errors — **specced 2026-12-27** |
 | `CLAUDE-DoH3.md` | doh3d (new), resolverd, libdnswire, libquicsrv + relay_pool (new) | PROXY v2 in resolverd, DoH over HTTP/3 to resolverd, `dohpath`, DDR — **specced 2026-12-27** |
-| `CLAUDE-apid-http2.md` | apid (+dashboard) | HTTP/2 by default, HTTP/1.0 on its own port, public DoH port with `doh_backend` — **specced 2026-12-27** |
+| `CLAUDE-apid-http2.md` | apid (+dashboard) | HTTP/2 by default, HTTP/1.0 on its own port, public DoH port with `doh_backend` — Adds 1–3, 5, 6 **done**, Add 4 specced |
 | `CLAUDE-policy.md` | libpolicy (new), dnsd, resolverd, apid, doh3d, dashboard | Answers filtered by network, ASN, location, person or device — **specced 2026-12-27** |
 | `SECURITY_AUDIT.md` | all | Finding ledger (stable `CSA-*` IDs); latest section 2026-11-15 @ `b0a6b32` |
 | `CLAUDE-index.md` | (this file) | The map |
@@ -265,12 +265,12 @@ Full detail: `CLAUDE-DoH3.md`.
 
 | Add | RFC | Feature | Status |
 |----:|-----|---------|--------|
-| 1 | — | Separate request handling from HTTP/1.0 I/O | Specced |
-| 2 | 9113 | HTTP/2 front end (nghttp2) | Specced |
-| 3 | 9113 | One protocol per port; `config:http1_port` | Specced |
+| 1 | — | Separate request handling from HTTP/1.0 I/O | **Done** |
+| 2 | 9113 | HTTP/2 front end (nghttp2) | **Done** |
+| 3 | 9113 | One protocol per port; `config:http1_port` | **Done** |
 | 4 | 8484 | `config:doh_tls_port`, `config:doh_backend` | Specced |
-| 5 | 8484 | DoH request-handling fixes | Specced |
-| 6 | — | Existing HTTP/1.x callers | Specced |
+| 5 | 8484 | DoH request-handling fixes | **Done** |
+| 6 | — | Existing HTTP/1.x callers | **Done** |
 
 Full detail: `CLAUDE-apid-http2.md`.
 

@@ -33,6 +33,12 @@ WIRE_SRC   := dns_wire.c
 # Shared privilege-drop / chroot / seccomp sandbox (sandbox.c/h); linked by the
 # daemons that confine themselves after binding (dnsd, resolverd).
 SANDBOX_SRC := sandbox.c
+# apid: HTTP front end; nghttp2 (HTTP/2) is its only extra dependency.
+APID_SRC   := apid.c apid_req.c apid_h2.c relay_pool.c $(WIRE_SRC) $(SANDBOX_SRC)
+APID_HDR   := apid_req.h apid_h2.h relay_pool.h dns_wire.h sandbox.h
+NGHTTP2_MIN := 1.59.0
+NGHTTP2_CFLAGS = $(shell pkg-config --cflags libnghttp2 2>/dev/null)
+NGHTTP2_LIBS   = $(shell pkg-config --libs libnghttp2 2>/dev/null || echo -lnghttp2)
 SRC        := dns_server.c $(WIRE_SRC) $(SANDBOX_SRC)
 BIN        := dns_server
 BIN_DEBUG  := dns_server_debug
@@ -130,7 +136,7 @@ VERSION_FLAGS := -DBUILD_VERSION='"$(GIT_SHA)"' -DBUILD_DATE='"$(BUILD_DATE)"'
 # Phony targets
 # =============================================================================
 .PHONY: all prod debug clean sign sign-openssl verify install uninstall \
-        check check-cds check-catalog check-scan-equivalence check-axfr-concurrency check-resolverd check-resolverd-cache check-resolverd-pog check-resolverd-cookie check-dnssec check-dnssec-live check-dnssec-validate check-ent check-tcp-plain check-resolverd-stress check-resolverd-tsan check-client-identity check-xfr-tsig-required check-qlog-escape check-sandbox-threads check-resolverd-acl check-resolverd-proxy check-relay-pool check-apid-concurrency check-mdnsd-lookup check-dashboard-csrf check-sidecar-sandbox check-oob-reads check-dashboard-throttle check-notify-secondary check-reload-serial check-reload-tsan check-dnsd-serve-stale check-valkey-reconnect check-rrsig-signer check-axfr check-ixfr check-ixfr-wrap check-ixfr-client check-xfr-client check-xfr-refresh check-xfr-tsig check-dot-mtls check-ddns-acl check-ddns-sweeper check-notify check-ptr check-role check-sig0 check-update-auth check-srp check-forwarder check-lb check-lb-health check-wire check-conformance check-frag check-negttl check-svcb check-zonemd check-csync check-dnsxl check-rr-rotate check-enum check-enum-provision check-apid-auth check-classless-atomic check-rollover-txn check-txn-atomicity check-2317 check-zoneversion check-xot check-parent-notify check-error-reporting check-id-server check-ari check-acme-challenges check-caa check-star check-dns0x20 check-serve-stale check-aggressive-nsec check-ede check-ddr check-dns64 check-dp check-dso check-doq check-doq-behaviour check-eppd fuzz-wire fuzz-response fuzz-dnsd fuzz-tlv fuzz-doq fuzz-eppd gen-signing-key help ossl-sanity doqd-ossl-sanity \
+        check check-cds check-catalog check-scan-equivalence check-axfr-concurrency check-resolverd check-resolverd-cache check-resolverd-pog check-resolverd-cookie check-dnssec check-dnssec-live check-dnssec-validate check-ent check-tcp-plain check-resolverd-stress check-resolverd-tsan check-client-identity check-xfr-tsig-required check-qlog-escape check-sandbox-threads check-resolverd-acl check-resolverd-proxy check-relay-pool check-apid-concurrency check-mdnsd-lookup check-dashboard-csrf check-sidecar-sandbox check-oob-reads check-dashboard-throttle check-notify-secondary check-reload-serial check-reload-tsan check-dnsd-serve-stale check-valkey-reconnect check-rrsig-signer check-axfr check-ixfr check-ixfr-wrap check-ixfr-client check-xfr-client check-xfr-refresh check-xfr-tsig check-dot-mtls check-ddns-acl check-ddns-sweeper check-notify check-ptr check-role check-sig0 check-update-auth check-srp check-forwarder check-lb check-lb-health check-wire check-conformance check-frag check-negttl check-svcb check-zonemd check-csync check-dnsxl check-rr-rotate check-enum check-enum-provision check-apid-auth check-classless-atomic check-rollover-txn check-txn-atomicity check-2317 check-zoneversion check-xot check-parent-notify check-error-reporting check-id-server check-ari check-acme-challenges check-caa check-star check-dns0x20 check-serve-stale check-aggressive-nsec check-ede check-ddr check-dns64 check-dp check-dso check-doq check-doq-behaviour check-eppd fuzz-wire fuzz-response fuzz-dnsd fuzz-tlv fuzz-doq fuzz-eppd gen-signing-key help ossl-sanity doqd-ossl-sanity apid-deps-sanity check-apid-http2 fuzz-apid-h2 \
         certd certd_debug mdnsd mdnsd_debug apid apid_debug resolverd resolverd_debug doqd doqd_debug eppd eppd_debug
 
 # Fail fast, with an actionable message, if the OpenSSL paths are wrong —
@@ -151,6 +157,12 @@ ossl-sanity:
 # than every other binary here (3.0+). The check is a minimum, not a pin.
 # Scoped to doqd's own build targets only; do NOT
 # fold this into the base ossl-sanity check above.
+apid-deps-sanity:
+	@pkg-config --atleast-version=$(NGHTTP2_MIN) libnghttp2 || { \
+	    echo "error: apid needs nghttp2 >= $(NGHTTP2_MIN) (libnghttp2-dev /"; \
+	    echo "       libnghttp2-devel) and pkg-config. Only apid needs it."; \
+	    exit 1; }
+
 doqd-ossl-sanity: ossl-sanity
 	@test -f "$(OSSL_INC)/openssl/quic.h" || { \
 	    echo "error: doqd needs OpenSSL >= 4.0 (openssl/quic.h"; \
@@ -232,16 +244,16 @@ mdnsd_debug: mdnsd.c $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h | ossl-sani
 # =============================================================================
 # apid — HTTP/HTTPS front for DoH + management (migration Step 4)
 # =============================================================================
-apid: apid.c $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h | ossl-sanity
+apid: $(APID_SRC) $(APID_HDR) | ossl-sanity apid-deps-sanity
 	@echo "  CC [PROD]  $@"
 	$(CC) $(CSTD) $(WARN) $(PROD_FLAGS) $(VERSION_FLAGS) $(SECCOMP_CFLAGS) \
-	      $(INCLUDES) -o $@ $(filter %.c,$^) $(LIBS) $(SECCOMP_LIBS)
+	      $(INCLUDES) $(NGHTTP2_CFLAGS) -o $@ $(filter %.c,$^) $(LIBS) $(SECCOMP_LIBS) $(NGHTTP2_LIBS)
 	strip --strip-unneeded $@
 
-apid_debug: apid.c $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h | ossl-sanity
+apid_debug: $(APID_SRC) $(APID_HDR) | ossl-sanity apid-deps-sanity
 	@echo "  CC [DEBUG] $@"
 	$(CC) $(CSTD) $(WARN) $(DEBUG_FLAGS) $(VERSION_FLAGS) $(SECCOMP_CFLAGS) \
-	      $(INCLUDES) -o $@ $(filter %.c,$^) $(LIBS) $(SECCOMP_LIBS)
+	      $(INCLUDES) $(NGHTTP2_CFLAGS) -o $@ $(filter %.c,$^) $(LIBS) $(SECCOMP_LIBS) $(NGHTTP2_LIBS)
 	@echo ""
 	@echo "  Debug binary: $@  (ASan/UBSan enabled — do NOT use in production)"
 	@echo "  Run as:  ASAN_OPTIONS=detect_leaks=1 ./$@"
@@ -750,10 +762,10 @@ check-client-identity: $(BIN_DEBUG) apid_debug
 	 test -n "$$VC" || { echo "  SKIP  no valkey-cli/redis-cli on PATH"; exit 0; };    \
 	 python3 -c 'import dns.update' 2>/dev/null || { echo "  SKIP  python3 dnspython not installed"; exit 0; }; \
 	 Z=example.local; P="python3 tests/client_probe.py"; HP=18064;                     \
-	 KEYS="config:update_unsigned_allow config:tsig_secret_b64 config:ddns_allow_suffix config:rrl_enabled config:rrl_rate config:rrl_window config:rrl_slip config:http_port config:https_port config:dns_port"; \
+	 KEYS="config:update_unsigned_allow config:tsig_secret_b64 config:ddns_allow_suffix config:rrl_enabled config:rrl_rate config:rrl_window config:rrl_slip config:http_port config:http1_port config:https_port config:dns_port"; \
 	 D=$$(mktemp -d); for k in $$KEYS; do $$VC --raw get $$k > $$D/$$k; done;          \
 	 $$VC del $$KEYS >/dev/null;                                                       \
-	 $$VC set config:http_port $$HP >/dev/null; $$VC set config:https_port 18455 >/dev/null; \
+	 $$VC set config:http_port $$HP >/dev/null; $$VC set config:http1_port $$HP >/dev/null; $$VC set config:https_port 18455 >/dev/null; \
 	 $$VC set config:dns_port $(TPORT) >/dev/null;                                     \
 	 ASAN_OPTIONS=detect_leaks=0 LISTEN_PORT=$(TPORT) ./$(BIN_DEBUG) > /tmp/dnsd_cid.log 2>&1 & DNS=$$!; \
 	 ASAN_OPTIONS=detect_leaks=0 ./apid_debug > /tmp/apid_cid.log 2>&1 & API=$$!;      \
@@ -927,6 +939,27 @@ check-relay-pool: tests/test_relay_pool.c relay_pool.c relay_pool.h $(WIRE_SRC) 
 	      tests/test_relay_pool.c relay_pool.c $(WIRE_SRC) $(LIBS)
 	./tests/test_relay_pool
 
+# CLAUDE-apid-http2.md: apid's HTTP/2 and HTTP/1.0 ports against a stub DNS
+# backend. CHECK_STRICT=1 turns a missing prerequisite into a failure.
+H2_SKIP_RC = $(if $(filter 1,$(CHECK_STRICT)),1,0)
+check-apid-http2: apid_debug tests/h2_probe.py
+	@echo "  CHECK  apid HTTP/2 + HTTP/1.0 ports (Valkey + openssl + python3 h2)"
+	@command -v valkey-cli >/dev/null || command -v redis-cli >/dev/null ||            \
+	 { echo "  SKIP  no valkey-cli/redis-cli on PATH"; exit $(H2_SKIP_RC); };          \
+	 python3 -c 'import h2' 2>/dev/null || { echo "  SKIP  python3 h2 not installed"; exit $(H2_SKIP_RC); }; \
+	 command -v openssl >/dev/null || { echo "  SKIP  no openssl on PATH"; exit $(H2_SKIP_RC); }; \
+	 python3 tests/h2_probe.py ./apid_debug
+
+# libFuzzer over apid's HTTP/2 request assembly and the DoH request rules
+# (nghttp2 itself is fuzzed upstream).
+fuzz-apid-h2: fuzz/fuzz_apid_h2.c apid_req.c apid_req.h $(WIRE_SRC) dns_wire.h | ossl-sanity
+	@echo "  CC [FUZZ]  fuzz_apid_h2 (request assembly + doh_extract; clang, ASan+UBSan+libFuzzer)"
+	clang -g -O1 -fsanitize=fuzzer,address,undefined -D_GNU_SOURCE -I. -I$(OSSL_INC) \
+	      -o fuzz/fuzz_apid_h2 fuzz/fuzz_apid_h2.c apid_req.c $(WIRE_SRC) \
+	      -L$(OSSL_LIB) -lssl -lcrypto -lpthread -Wl,-rpath,$(OSSL_LIB)
+	mkdir -p fuzz/corpus_apid_h2
+	./fuzz/fuzz_apid_h2 -max_total_time=60 -max_len=131072 fuzz/corpus_apid_h2
+
 # CSA-DOS-003 (CLAUDE-medium-fixes.md 7e): apid serves connections
 # concurrently. With three clients connected and silent, /health from a
 # fourth client must answer at once (it used to wait out the 10 s read
@@ -937,6 +970,7 @@ check-apid-concurrency: apid_debug
 	 test -n "$$VC" || { echo "  SKIP  no valkey-cli/redis-cli on PATH"; exit 0; };    \
 	 command -v curl >/dev/null || { echo "  SKIP  no curl on PATH"; exit 0; };        \
 	 HP=18066; SAVE_P=$$($$VC get config:http_port); SAVE_S=$$($$VC get config:https_port); \
+	 SAVE_1=$$($$VC get config:http1_port); $$VC set config:http1_port $$HP >/dev/null;   \
 	 $$VC set config:http_port $$HP >/dev/null; $$VC set config:https_port 18456 >/dev/null; \
 	 ASAN_OPTIONS=detect_leaks=0 ./apid_debug > /tmp/apid_conc.log 2>&1 & API=$$!;     \
 	 sleep 1.5;                                                                        \
@@ -946,6 +980,7 @@ check-apid-concurrency: apid_debug
 	 kill $$FL $$API 2>/dev/null || true; wait $$FL 2>/dev/null; sleep 0.3;            \
 	 if [ -n "$$SAVE_P" ]; then $$VC set config:http_port "$$SAVE_P" >/dev/null; else $$VC del config:http_port >/dev/null; fi; \
 	 if [ -n "$$SAVE_S" ]; then $$VC set config:https_port "$$SAVE_S" >/dev/null; else $$VC del config:https_port >/dev/null; fi; \
+	 if [ -n "$$SAVE_1" ]; then $$VC set config:http1_port "$$SAVE_1" >/dev/null; else $$VC del config:http1_port >/dev/null; fi; \
 	 SECS=$$(echo $$T | cut -d' ' -f1); CODE=$$(echo $$T | cut -d' ' -f2);             \
 	 echo "  /health with 3 idle connections open: $${SECS}s HTTP $$CODE";            \
 	 test "$$CODE" = 200 || { echo "  FAIL  /health did not answer"; exit 1; };        \
@@ -1579,6 +1614,7 @@ check-apid-auth: apid_debug | ossl-sanity
 	 $$VC set config:mtls_ca_pem "$$(cat $$D/ca.pem)" >/dev/null;                                   \
 	 $$VC set config:https_port "$$SP" >/dev/null;                                                  \
 	 $$VC set config:http_port "$$HP" >/dev/null;                                                   \
+	 SAVE_1=$$($$VC get config:http1_port); $$VC set config:http1_port "$$HP" >/dev/null;           \
 	 $$VC set config:zone_name "$$Z" >/dev/null;                                                    \
 	 $$VC set config:ddns_secret "$$S" >/dev/null;                                                  \
 	 $$VC set config:ddns_allow_suffix "dyn.$$Z" >/dev/null;                                         \
@@ -1613,6 +1649,7 @@ check-apid-auth: apid_debug | ossl-sanity
 	 if [ -n "$$SAVE_A" ]; then $$VC set config:mtls_ca_pem "$$SAVE_A" >/dev/null; else $$VC del config:mtls_ca_pem >/dev/null; fi; \
 	 if [ -n "$$SAVE_HP" ]; then $$VC set config:https_port "$$SAVE_HP" >/dev/null; else $$VC del config:https_port >/dev/null; fi; \
 	 if [ -n "$$SAVE_P" ]; then $$VC set config:http_port "$$SAVE_P" >/dev/null; else $$VC del config:http_port >/dev/null; fi; \
+	 if [ -n "$$SAVE_1" ]; then $$VC set config:http1_port "$$SAVE_1" >/dev/null; else $$VC del config:http1_port >/dev/null; fi; \
 	 if [ -n "$$SAVE_ZN" ]; then $$VC set config:zone_name "$$SAVE_ZN" >/dev/null; else $$VC del config:zone_name >/dev/null; fi; \
 	 if [ -n "$$SAVE_DS" ]; then $$VC set config:ddns_secret "$$SAVE_DS" >/dev/null; else $$VC del config:ddns_secret >/dev/null; fi; \
 	 if [ -n "$$SAVE_SX" ]; then $$VC set config:ddns_allow_suffix "$$SAVE_SX" >/dev/null; else $$VC del config:ddns_allow_suffix >/dev/null; fi; \

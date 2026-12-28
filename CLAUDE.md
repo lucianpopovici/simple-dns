@@ -85,7 +85,8 @@ unreachable the server opens a config portal on `CONFIG_PORT` (default 8080).
 | `dns_server.c` | **`dnsd`** — the authoritative core (~3600 lines). ACME/EST extracted in Step 2, mDNS in Step 3, the HTTP/DoH/portal surface in Step 4. Now: DNS/DoT + localhost `/health`+`/metrics` only. |
 | `certd.c` | **`certd`** — ACME + EST certificate sidecar (migration Step 2, done). Talks only to Valkey and the CA. |
 | `mdnsd.c` | **`mdnsd`** — mDNS/DNS-SD responder (migration Step 3, done). Link-local only; explicit interface allowlist via `config:mdns_interfaces`. |
-| `apid.c` | **`apid`** — HTTP/HTTPS front for DoH + management (migration Step 4, done). Forwards DoH to `dnsd`; all writes go to Valkey. |
+| `relay_pool.{c,h}` | Worker threads that run loopback DNS relays for an event loop (bounded queue, eventfd completion). |
+| `apid.c` (+ `apid_req.{c,h}`, `apid_h2.{c,h}`) | **`apid`** — HTTP/2 front for DoH + management (migration Step 4, done). Forwards DoH to `dnsd`; all writes go to Valkey. |
 | `resolverd.c` | **`resolverd`** — recursive/forwarding resolver + cache + DNSSEC **validation** (the recursive role; formerly `dns_client.c`). Distinct daemon from `dnsd`; own `make resolverd` target + `make check-resolverd`. |
 | `doqd.c` | **`doqd`** — DNS-over-QUIC sidecar (RFC 9250, done). Relays framed messages to `dnsd`'s loopback DNS port; writes nothing. |
 | `eppd.c` | **`eppd`** — EPP registry front-end (RFC 5730/5734/5731/5732/5733, Phase 1+2 done; Phase 3 extensions open). Registrar mTLS sessions; writes `epp:*` + delegation `zone:*` (NS/A/AAAA/DS) records; RFC 3915 RGP lifecycle + RFC 5731 transfer. Own `make eppd`/`make check-eppd`/`make fuzz-eppd`. |
@@ -371,7 +372,11 @@ authoritative zone.
 
 - **Done (migration Step 4):** `apid.c`. Instead of nginx/envoy the project
   uses a small in-house front (decision recorded in `specs/CLAUDE-migration.md`).
-  `apid` terminates HTTP/HTTPS, serves DoH by forwarding the DNS message to
+  `apid` terminates HTTP/2 (and, on `config:http1_port` only, HTTP/1.0;
+  `CLAUDE-apid-http2.md`): `apid.c` holds the endpoints and their
+  authorisation once, `apid_req.c` the version-independent request rules
+  (fuzzed, `make fuzz-apid-h2`), `apid_h2.c` the nghttp2 loop, `relay_pool.c`
+  the DoH relays off that loop. `apid` serves DoH by forwarding the DNS message to
   `dnsd`'s loopback DNS port (UDP, TCP retry on truncation — it never parses
   DNS payloads; it prefixes a PROXY v2 header with the HTTP client's address,
   shared relay `dns_relay_loopback` in libdnswire, so dnsd's RRL/cookies/ACLs

@@ -142,9 +142,14 @@ int b64std_dec(const char *in, uint8_t *out, int olen) {
 /* RFC 8484 §4.1.1: DoH GET uses base64url (RFC 4648 §5): chars -_ instead of
  * +/, no padding. Translate to standard base64 then call b64std_dec. */
 int b64url_dec(const char *in, uint8_t *out, int olen) {
-    char tmp[4096];
-    int n = (int) strlen(in);
-    if (n >= (int) sizeof(tmp) - 4)
+    char stack[4096];
+    size_t len = strlen(in);
+    if (len > 1024 * 1024)
+        return -1;
+    int n = (int) len;
+    /* a full-size DoH GET is far past the stack buffer */
+    char *tmp = n < (int) sizeof(stack) - 4 ? stack : malloc(len + 4);
+    if (!tmp)
         return -1;
     for (int i = 0; i < n; i++) {
         char c = in[i];
@@ -158,7 +163,10 @@ int b64url_dec(const char *in, uint8_t *out, int olen) {
     while (n % 4 != 0)
         tmp[n++] = '=';
     tmp[n] = 0;
-    return b64std_dec(tmp, out, olen);
+    int r = b64std_dec(tmp, out, olen);
+    if (tmp != stack)
+        free(tmp);
+    return r;
 }
 
 static const char B64U[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
