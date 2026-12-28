@@ -9,6 +9,7 @@ Valkey already holds policy:* keys; restores what it changes.
 """
 import itertools
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -307,6 +308,25 @@ def daemon(binary, policy_test, directory):
             print("\n".join(out.splitlines()[-40:]))
 
 
+def sites(policy_test, directory, asn_db):
+    """Two instances with their own live file and one online file (Add 9)."""
+    other = os.path.join(directory, "rome")
+    os.mkdir(other)
+    mmdb_make.write(os.path.join(other, "live.mmdb"), [("185.0.0.0/16", route([(9999, None)]))],
+                    "BGP-ASN", int(time.time()) - 60)
+    shutil.copy(os.path.join(directory, "online.mmdb"), other)
+    for source_name, same in (("live", False), ("online", True)):
+        answers = []
+        for site in (directory, other):
+            ev = Eval(policy_test, site, asn_db)
+            got, _ = ev("asn=3257,1111", "185.0.8.1", priority="live,online",
+                        extra="asn-source %s" % source_name)
+            answers.append(got)
+        check((answers[0] == answers[1]) == same,
+              "two sites, asn-source %s: %s result" % (source_name,
+                                                       "the same" if same else "a different"))
+
+
 def main():
     resolverd, policy_test = (os.path.abspath(a) for a in sys.argv[1:3])
     if vk("keys", "policy:*").strip():
@@ -326,6 +346,7 @@ def main():
         conditions(ev)
         priority(ev, work.name)
         activation(policy_test, work.name, asn_db)
+        sites(policy_test, work.name, asn_db)
         for k in KEYS:
             vk("del", k)
         rd.upstream()

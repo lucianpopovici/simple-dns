@@ -637,6 +637,33 @@ active text differs, so it is safe to run again. A rollback is copied the same
 way. The source is `DNS_VALKEY_HOST`/`_PORT`; one `DNS_VALKEY_PASSWORD` serves
 source and peers.
 
+**Instances that differ.** One text can serve them all:
+
+    instances paris,bucharest
+
+    policy paris-peers
+      only-on     paris
+      identify    upstream=64496
+      filter      name=www.example.com  keep=192.0.2.0/24
+
+    policy everyone                  # no only-on: applies everywhere
+      identify    any
+      refuse      zone=corp.example.com
+
+Set `config:policy_instance` on each instance (it is never copied). `instances`
+lists every valid name; a policy whose `only-on` does not name this instance is
+left out entirely. With no name, or one not listed, only the policies without
+`only-on` apply, the daemons log it every minute and `dnsd` sets
+`policy_instance_unknown`. Activation checks the text once for each instance and
+prefixes each warning with its name. `tools/policy-test check --instance NAME`
+and `eval --instance NAME` answer as that instance would; `eval --all-instances`
+compares them. Upgrade every daemon first: an older one rejects the text.
+
+ASN data is local, so the same client can differ between sites: use
+`asn-source live` to follow each site's own peerings, or one `online.mmdb` built
+once and copied everywhere for the same result. For `dnsd`, where a resolver may
+ask any of your servers, differ only where every answer is acceptable.
+
 It then checks that each peer enforces the policy, and prints a `PROBLEM` line
 if:
 
@@ -644,6 +671,8 @@ if:
 - the default for `dnsd` or `resolverd` differs from the one here;
 - a daemon runs another version, or refused this one;
 - a location database that the policy uses is not open;
+- the text has an `instances` line and the peer's `config:policy_instance` is
+  unset, not listed, or the same as another instance's;
 - neither `dnsd` nor `resolverd` reports there.
 
 It exits non-zero if any peer failed or has a problem, and carries on with the
@@ -665,7 +694,7 @@ tunnel (`ssh -N -L 6381:127.0.0.1:6379 ns2`, then sync to `127.0.0.1:6381`).
 Only the policy version is copied. Set these up on each instance:
 
 - `config:policy_enabled`, `config:policy_default`, the `dnsd_`/`resolverd_`
-  overrides and the logging keys;
+  overrides, `config:policy_instance` and the logging keys;
 - the location databases and their `config:policy_geo_*` paths;
 - `config:policy_token_key`, if token URLs are used. It may differ between
   instances; `apid`, `doh3d` and the daemons they forward to share one Valkey;

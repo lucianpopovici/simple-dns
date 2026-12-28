@@ -95,6 +95,8 @@ typedef struct {
     int has_any;
     pol_srclist_t sources; /* asn-source; n 0 = the priority list */
     uint32_t sources_line;
+    uint32_t only_mask; /* only-on: bit per instance */
+    uint32_t only_line; /* 0: applies everywhere */
 } pol_t;
 
 typedef struct {
@@ -117,6 +119,11 @@ struct policy {
     int nprefixes;
     int uses_geo; /* POL_GEO_* */
     int uses_bindings;
+    char inst[POL_MAX_INSTANCES][POL_INSTANCE_LEN + 1];
+    int ninst;
+    int only_on;
+    char (*skipped)[ID_NAME_LEN + 1];
+    int nskipped;
 };
 
 typedef struct {
@@ -727,6 +734,43 @@ static int parse_rule(parser_t *ps, pol_action_t action, char *rest) {
     return 0;
 }
 
+static int instance_index(const policy_t *p, const char *name) {
+    for (int i = 0; i < p->ninst; i++)
+        if (!strcmp(p->inst[i], name))
+            return i;
+    return -1;
+}
+
+/* The one word of an instances or only-on line, each name handed to add. */
+static int instance_names(parser_t *ps, const char *key, char *rest, uint32_t *mask) {
+    char *v = word(&rest);
+    if (!v || word(&rest))
+        return fail(ps, "%s takes a comma-separated list of names", key);
+    char *sp = NULL;
+    int n = 0;
+    if (v[0] == ',' || v[strlen(v) - 1] == ',' || strstr(v, ",,"))
+        return fail(ps, "%s: an empty name", key);
+    for (char *name = strtok_r(v, ",", &sp); name; name = strtok_r(NULL, ",", &sp), n++) {
+        size_t len = strlen(name);
+        if (len > POL_INSTANCE_LEN || strspn(name, "abcdefghijklmnopqrstuvwxyz0123456789-") != len)
+            return fail(ps, "%s: names are 1 to %d of a-z, 0-9 and '-'", key, POL_INSTANCE_LEN);
+        policy_t *p = ps->p;
+        int i = instance_index(p, name);
+        if (mask) {
+            if (i < 0)
+                return fail(ps, "only-on names '%s', which instances does not list", name);
+            *mask |= (uint32_t) 1 << i;
+        } else {
+            if (i >= 0)
+                return fail(ps, "instance '%s' is listed twice", name);
+            if (p->ninst >= POL_MAX_INSTANCES)
+                return fail(ps, "more than %d instances", POL_MAX_INSTANCES);
+            safe_strcpy(p->inst[p->ninst++], name, sizeof(p->inst[0]));
+        }
+    }
+    return n ? 0 : fail(ps, "%s takes a comma-separated list of names", key);
+}
+
 static int parse_line(parser_t *ps, char *line) {
     char *rest = line;
     char *w = word(&rest);
@@ -734,6 +778,13 @@ static int parse_line(parser_t *ps, char *line) {
         return 0;
     if (!strcmp(w, "policy"))
         return parse_policy_line(ps, rest);
+    if (!strcmp(w, "instances")) {
+        if (ps->p->npol)
+            return fail(ps, "instances belongs before the first policy");
+        if (ps->p->ninst)
+            return fail(ps, "instances given twice");
+        return instance_names(ps, "instances", rest, NULL);
+    }
     if (ps->p->npol == 0)
         return fail(ps, "'%.40s' before the first policy line", w);
     if (!strcmp(w, "identify"))
@@ -748,6 +799,15 @@ static int parse_line(parser_t *ps, char *line) {
         pol->def = !strcmp(v, "allow");
         pol->def_line = ps->line;
         return 0;
+    }
+    if (!strcmp(w, "only-on")) {
+        if (pol->only_line)
+            return fail(ps, "only-on given twice");
+        if (!ps->p->ninst)
+            return fail(ps, "only-on needs an instances line before the first policy");
+        pol->only_line = ps->line;
+        ps->p->only_on = 1;
+        return instance_names(ps, "only-on", rest, &pol->only_mask);
     }
     if (!strcmp(w, "asn-source")) {
         char *v = word(&rest);
@@ -1028,11 +1088,12 @@ void policy_free(policy_t *p) {
     free(p->pol);
     free(p->plain);
     free(p->table);
+    free(p->skipped);
     free(p);
 }
 
-int policy_compile(const char *text, const pol_opts_t *opts, policy_t **out, char *err,
-                   size_t errlen) {
+static int compile_text(const char *text, const pol_opts_t *opts, policy_t **out, char *err,
+                        size_t errlen) {
     *out = NULL;
     if (err && errlen)
         err[0] = 0;
@@ -1089,6 +1150,88 @@ int policy_compile(const char *text, const pol_opts_t *opts, policy_t **out, cha
     check_reach(&ps);
     *out = ps.p;
     return 0;
+}
+
+/* Turn the lines [from, to) into blanks, so that the rest keeps its numbers. */
+static void blank_lines(char *text, uint32_t from, uint32_t to) {
+    uint32_t line = 1;
+    for (char *s = text; *s && line < to; s++) {
+        if (*s == '\n')
+            line++;
+        else if (line >= from)
+            *s = ' ';
+    }
+}
+
+/* With only-on, the text is read twice: once whole, for its syntax and to see
+ * which policies are for this instance, then without the others, so that they
+ * play no part in any further check, warning or decision. */
+int policy_compile(const char *text, const pol_opts_t *opts, policy_t **out, char *err,
+                   size_t errlen) {
+    if (!strstr(text, "only-on"))
+        return compile_text(text, opts, out, err, errlen);
+    *out = NULL;
+    pol_opts_t syntax = {.have_geo = 1};
+    if (opts) {
+        syntax.list = opts->list;
+        syntax.ctx = opts->ctx;
+    }
+    policy_t *all = NULL;
+    if (compile_text(text, &syntax, &all, err, errlen) != 0)
+        return -1;
+    int here = opts && opts->instance ? instance_index(all, opts->instance) : -1;
+    char *mine = strdup(text);
+    char (*skipped)[ID_NAME_LEN + 1] = calloc((size_t) all->npol + 1, sizeof(*skipped));
+    int nskipped = 0;
+    int rc = -1;
+    if (!mine || !skipped) {
+        if (err && errlen)
+            safe_strcpy(err, "out of memory", errlen);
+        goto out;
+    }
+    for (int i = 0; i < all->npol; i++) {
+        const pol_t *pol = &all->pol[i];
+        if (!pol->only_line || (here >= 0 && (pol->only_mask & ((uint32_t) 1 << here))))
+            continue;
+        blank_lines(mine, pol->line, i + 1 < all->npol ? all->pol[i + 1].line : UINT32_MAX);
+        safe_strcpy(skipped[nskipped++], pol->name, sizeof(skipped[0]));
+    }
+    rc = compile_text(mine, opts, out, err, errlen);
+    if (rc == 0) {
+        (*out)->only_on = all->only_on;
+        (*out)->skipped = skipped;
+        (*out)->nskipped = nskipped;
+        skipped = NULL;
+    }
+out:
+    free(mine);
+    free(skipped);
+    policy_free(all);
+    return rc;
+}
+
+int policy_instance_count(const policy_t *p) {
+    return p->ninst;
+}
+
+const char *policy_instance_name(const policy_t *p, int index) {
+    return index >= 0 && index < p->ninst ? p->inst[index] : NULL;
+}
+
+int policy_instance_listed(const policy_t *p, const char *name) {
+    return name && instance_index(p, name) >= 0;
+}
+
+int policy_uses_only_on(const policy_t *p) {
+    return p->only_on;
+}
+
+int policy_skipped_count(const policy_t *p) {
+    return p->nskipped;
+}
+
+const char *policy_skipped_name(const policy_t *p, int index) {
+    return index >= 0 && index < p->nskipped ? p->skipped[index] : NULL;
 }
 
 /* ── Evaluation ──────────────────────────────────────────────────────────── */

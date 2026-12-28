@@ -626,7 +626,7 @@ HTTP front-ends. Define and enforce this.
 | `cache:*` | resolverd | resolverd | Persisted resolver cache. ADR-008 pilot: with `RESOLVERD_CACHE_BACKEND=objectdb` this namespace moves out of Valkey into resolverd's embedded objectdb store (`object_graph.{c,h}`, vendored+pinned) — same single-owner contract, no bus change |
 | `epp:*` | eppd | eppd | RFC 5731/5732/5733 domain/host/contact object store (TLV-encoded, ADR-003; hex-encoded before storing) |
 | `metrics:*` (or live `/metrics`) | each daemon | dashboard | Observability |
-| `stats:policy:<daemon>` | dnsd, resolverd (each its own, 15 s TTL, renewed every 5 s) | `tools/policy-test status`, `tools/sync-policy.sh` | What the daemon enforces: `version=;refused=;enabled=;default=;missing=;source=`. Readers ignore unknown fields |
+| `stats:policy:<daemon>` | dnsd, resolverd (each its own, 15 s TTL, renewed every 5 s) | `tools/policy-test status`, `tools/sync-policy.sh` | What the daemon enforces: `version=;refused=;enabled=;default=;missing=;source=;instance=;known=`. Readers ignore unknown fields |
 | `stats:asnfeed:<source>:*` | asnfeedd (its only writes; 7 day TTL) | dashboard | `build_epoch`, `built`, `checked`, `error`, and for `live` `session` |
 | `schema:version` | dnsd (seeds on absent; raises an older minor) | dnsd, mdnsd, resolverd, certd, apid, doqd, eppd | ADR-003 schema-version contract (`major.minor`) |
 | `zidx:*` | dnsd (from zone:/ddns:/srp: keyspace events; reconciled on reconnect) | dnsd | Zone name index (schema 1.1): empty non-terminals answered NODATA (RFC 8020), wildcard never applied to an existing name (RFC 4592). Other writers do **not** maintain it — dnsd derives it from their writes |

@@ -30,6 +30,7 @@ struct pol_snapshot {
     atomic_int refs;
     policy_t *p;
     long version;
+    char instance[POL_INSTANCE_LEN + 2]; /* it was compiled for */
     /* by rule or default line; policy[line] names the policy it is in */
     uint32_t nlines;
     atomic_ulong *hits;
@@ -52,10 +53,11 @@ static struct {
     int started_once;
     long refused_version; /* the last one that did not load, to log it once */
     time_t unloaded_logged;
+    time_t instance_logged;
     uint8_t token_key[PROXY_ID_KEY_MAX]; /* under lock */
     int token_keylen;
     int key_complained;
-    char state[160]; /* as last reported */
+    char state[224]; /* as last reported */
     long long state_ms;
 } g = {.reload_mtx = PTHREAD_MUTEX_INITIALIZER,
        .lock = PTHREAD_RWLOCK_INITIALIZER,
@@ -195,10 +197,15 @@ static void reload_version(void) {
     if (get_setting("policy:active", val, sizeof(val)) != 1)
         return; /* keep what is loaded */
     long ver = strtol(val, NULL, 10);
+    char instance[64] = "";
+    if (get_setting("config:policy_instance", instance, sizeof(instance)) < 0)
+        return;
+    instance[POL_INSTANCE_LEN + 1] = 0; /* longer than any name: stays unlisted */
     struct pol_snapshot *cur = snapshot_get();
     long have = cur ? cur->version : 0;
+    int same = cur && !strcmp(cur->instance, instance);
     snapshot_put(cur);
-    if (ver <= 0 || ver == have)
+    if (ver <= 0 || (ver == have && same))
         return;
     pol_store_t st = {&g.conn, g.cfg.host, g.cfg.port, g.cfg.pass};
     pol_served_t *served = malloc(sizeof(*served));
@@ -214,10 +221,13 @@ static void reload_version(void) {
                          .have_geo = g.cfg.lookup_only || pol_geo_configured(),
                          .warnings = warnings,
                          .warnlen = 4096};
+        safe_strcpy(env.instance, instance, sizeof(env.instance));
         if (pol_store_load(&st, ver, &env, &p, err, sizeof(err)) == 0)
             s = snapshot_new(p, ver);
     }
     if (s) {
+        safe_strcpy(s->instance, instance, sizeof(s->instance));
+        g.instance_logged = 0;
         pthread_rwlock_wrlock(&g.lock);
         struct pol_snapshot *old = g.snap;
         g.snap = s;
@@ -446,19 +456,34 @@ static int lookup_binding(const client_addr_t *a, pol_binding_t *out) {
 /* What this daemon enforces, for tools/policy-test status and the scripts that
  * use it: the settings alone do not say whether a version was refused or a
  * database could not be opened. It expires when the daemon stops. */
+/* 1 if the policy uses only-on and this instance has no name it lists. */
+static int instance_unknown(const struct pol_snapshot *s) {
+    return s && policy_uses_only_on(s->p) && !policy_instance_listed(s->p, s->instance);
+}
+
 static void report_state(void) {
     struct pol_snapshot *s = snapshot_get();
     int lacks = s ? policy_uses_geo(s->p) & ~pol_geo_open() : 0;
     char now[sizeof(g.state)];
     int src = pol_geo_source();
-    snprintf(now, sizeof(now), "version=%ld;refused=%ld;enabled=%d;default=%s;missing=%s;source=%s",
+    /* only a name that could be listed is repeated */
+    const char *name = s ? s->instance : "";
+    size_t len = strlen(name);
+    if (!len)
+        name = "-";
+    else if (len > POL_INSTANCE_LEN || strspn(name, "abcdefghijklmnopqrstuvwxyz0123456789-") != len)
+        name = "?";
+    snprintf(now, sizeof(now),
+             "version=%ld;refused=%ld;enabled=%d;default=%s;missing=%s;source=%s;instance=%s;"
+             "known=%d",
              s ? s->version : 0, g.refused_version, atomic_load(&g.enabled),
              atomic_load(&g.deny) ? "deny" : "allow",
              lacks == (POL_GEO_COUNTRY | POL_GEO_ASN) ? "country,asn"
              : lacks == POL_GEO_COUNTRY               ? "country"
              : lacks                                  ? "asn"
                                                       : "none",
-             src < 0 ? "none" : policy_source_name(src));
+             src < 0 ? "none" : policy_source_name(src), name,
+             !s || !policy_instance_count(s->p) || policy_instance_listed(s->p, s->instance));
     snapshot_put(s);
     long long t = now_ms();
     if (!strcmp(now, g.state) && t - g.state_ms < STATE_EVERY_MS)
@@ -509,6 +534,16 @@ void pol_live_reload(void) {
             g.unloaded_logged = now;
             g.cfg.log(LOG_ERR, "[policy] enabled but no valid policy is loaded: answering "
                                "everyone UNFILTERED\n");
+        }
+        snapshot_put(s);
+    }
+    if (atomic_load(&g.enabled)) {
+        struct pol_snapshot *s = snapshot_get();
+        time_t now = time(NULL);
+        if (instance_unknown(s) && now - g.instance_logged >= UNLOADED_LOG_SECS) {
+            g.instance_logged = now;
+            g.cfg.log(LOG_ERR, "[policy] config:policy_instance is not a name the policy lists: "
+                               "applying only the policies without only-on\n");
         }
         snapshot_put(s);
     }
@@ -899,8 +934,9 @@ int pol_live_metrics(char *buf, size_t cap) {
     int n = snprintf(buf, cap,
                      "# TYPE policy_loaded gauge\npolicy_loaded %d\n"
                      "# TYPE policy_version gauge\npolicy_version %ld\n"
+                     "# TYPE policy_instance_unknown gauge\npolicy_instance_unknown %d\n"
                      "# TYPE policy_hits_total counter\n",
-                     s != NULL, s ? s->version : 0);
+                     s != NULL, s ? s->version : 0, instance_unknown(s));
     if (n < 0 || (size_t) n >= cap) {
         snapshot_put(s);
         return 0;

@@ -1661,6 +1661,18 @@ or set DASHBOARD_POLICY_TOOL.</p></div>
   <p>No hits, or dnsd's metrics cannot be read.</p>
   {% endif %}
 </div>
+{% if instances.names %}
+<div class="card">
+  <p>This instance (<code>config:policy_instance</code>):
+    <code>{{ instances.here or '(not set)' }}</code>
+    {% if not instances.known %}<strong>— not listed in instances: only the policies without
+    only-on apply</strong>{% endif %}</p>
+  <p>Instances in the active version: <code>{{ instances.names|join(', ') }}</code>.
+    Policies skipped here:
+    {% for p in instances.skipped %}<code>{{ p }}</code>{{ ', ' if not loop.last }}
+    {% else %}none{% endfor %}.</p>
+</div>
+{% endif %}
 <div class="card">
   <p>ASN sources, best first: <code>{{ bgp.priority }}</code>. In use:
     {% for d, s in bgp.in_use %}{{ d }} <code>{{ s }}</code>{{ ', ' if not loop.last }}
@@ -1686,6 +1698,23 @@ def bgp_seconds(text, default):
     if not m:
         m = re.fullmatch(r"(\d+)([smhd]?)", default)
     return int(m[1]) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m[2]]
+
+
+def policy_instances(bundle):
+    """This instance and the policies of the active version it leaves out
+    (CLAUDE-policy.md Add 9). The daemons compile it; this only reads the text."""
+    here = vk_get("config:policy_instance")
+    names, skipped, policy = [], [], ""
+    for line in bundle.splitlines():
+        words = line.split("#", 1)[0].split()
+        if len(words) == 2 and words[0] == "instances":
+            names = words[1].split(",")
+        elif len(words) >= 2 and words[0] == "policy":
+            policy = words[1]
+        elif len(words) == 2 and words[0] == "only-on":
+            if here not in names or here not in words[1].split(","):
+                skipped.append(policy)
+    return {"here": here, "names": names, "known": here in names, "skipped": skipped}
 
 
 def bgp_sources(bundle):
@@ -1789,6 +1818,7 @@ def policy_render(bundle="", output=""):
     return render(POLICY_TMPL, active="policy", page_title="Response Policy",
                   active_version=vk_get("policy:active"), tool_ok=tool_ok, versions=versions, bundle=bundle, output=output,
                   hits=policy_hits(), bgp=bgp_sources(active),
+                  instances=policy_instances(active),
                   enabled=vk_get("config:policy_enabled"),
                   default=vk_get("config:policy_default"),
                   settings={k: vk_get("config:" + k) for k in POLICY_SETTINGS})

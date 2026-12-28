@@ -168,6 +168,32 @@ static int new_token(void) {
 }
 
 /* 1 and out, 0 no such key, -1 error. */
+/* Which policy and action this client gets, printed; summary, if given, is
+ * what two instances are compared by. */
+static void answer(const policy_t *p, const pol_client_t *cl, const char *name, uint16_t qtype,
+                   char *summary, size_t cap) {
+    pol_identity_t id;
+    pol_verdict_t v;
+    policy_identify(p, cl, &id);
+    policy_decide(p, &id, name, qtype, &v);
+    if (!v.policy)
+        printf("no policy identifies this client: config:policy_default applies\n");
+    else
+        printf("policy %s (identify on line %u%s%s)\n", v.policy, id.line, v.as ? ", as " : "",
+               v.as ? v.as : "");
+    if (v.log_line)
+        printf("logged: %s on line %u\n", policy_action_name(v.log_action), v.log_line);
+    if (v.policy && v.action == POL_UNDECIDED)
+        printf("no rule or default matches: config:policy_default applies\n");
+    else if (v.policy)
+        printf("%s (line %u)\n", policy_action_name(v.action), v.line);
+    if (v.ttl_max)
+        printf("ttl capped at %u\n", v.ttl_max);
+    if (summary)
+        snprintf(summary, cap, "%s/%s/%u/%u", v.policy ? v.policy : "-",
+                 policy_action_name(v.action), v.line, v.ttl_max);
+}
+
 static int kv(const pol_store_t *st, const char *key, char *out, size_t n) {
     static vkc_reply_t r;
     out[0] = 0;
@@ -195,6 +221,9 @@ static int settings(const pol_store_t *st) {
             return -1;
         printf("default %s %s\n", enforcers[i], v[0] ? v : "allow");
     }
+    if (kv(st, "config:policy_instance", v, sizeof(v)) < 0)
+        return -1;
+    printf("instance %s\n", v[0] ? v : "-");
     return 0;
 }
 
@@ -251,6 +280,10 @@ static int problems(const pol_store_t *st, char *out, size_t cap) {
                     no ? ": it refused to load it, see its log" : "");
             continue;
         }
+        if (strcmp(field(state, "known", v), "0") == 0)
+            PROBLEM("%s: config:policy_instance is unset or not in instances, so no only-on "
+                    "names this instance\n",
+                    d);
         if (strcmp(field(state, "missing", v), "none") != 0)
             PROBLEM("%s has no open location database (%s): those conditions match nothing\n", d,
                     v);
@@ -300,6 +333,8 @@ int main(int argc, char **argv) {
     int npos = 0;
     long version = 0;
     long wait_secs = 0;
+    const char *instance = NULL;
+    int all_instances = 0;
     pol_binding_t bind = {0};
     pol_geo_t geo = {0};
     pol_client_t cl = {0};
@@ -310,6 +345,8 @@ int main(int argc, char **argv) {
         const char *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (!strcmp(a, "--verified")) {
             cl.verified = 1;
+        } else if (!strcmp(a, "--all-instances")) {
+            all_instances = 1;
         } else if (!strncmp(a, "-", 1) && a[1]) {
             if (!v)
                 usage();
@@ -318,6 +355,8 @@ int main(int argc, char **argv) {
                 file = v;
             } else if (!strcmp(a, "--zone") && nzones < POL_MAX_APEXES) {
                 zones[nzones++] = v;
+            } else if (!strcmp(a, "--instance") && strlen(v) <= POL_INSTANCE_LEN) {
+                instance = v;
             } else if (!strcmp(a, "--wait")) {
                 wait_secs = strtol(v, NULL, 10);
             } else if (!strcmp(a, "--version")) {
@@ -400,18 +439,29 @@ int main(int argc, char **argv) {
     /* check asks what activation would: eval asks what a daemon would do */
     if (conn.fd >= 0 && !strcmp(cmd, "check"))
         pol_store_fill_env(&st, &env);
+    if (instance) {
+        safe_strcpy(env.instance, instance, sizeof(env.instance));
+    } else if (conn.fd >= 0 && !env.instance[0]) {
+        char v[64] = "";
+        if (kv(&st, "config:policy_instance", v, sizeof(v)) == 1 && strlen(v) <= POL_INSTANCE_LEN)
+            safe_strcpy(env.instance, v, sizeof(env.instance));
+    }
     char err[512] = "";
     policy_t *p = NULL;
     int rc = 0;
 
     if (!strcmp(cmd, "check") && npos == 1) {
         char *text = read_file(pos[0]);
-        rc = pol_bundle_compile(text, &env, &p, err, sizeof(err));
-        if (rc == 0) {
-            if (served.dnsd_deny)
+        env.dnsd_deny = served.dnsd_deny;
+        if (instance) { /* that one only */
+            rc = pol_bundle_compile(text, &env, &p, err, sizeof(err));
+            if (rc == 0 && env.dnsd_deny)
                 pol_deny_warnings(p, &env);
-            printf("%sOK: %d policies\n", warnings, policy_count(p));
+        } else {
+            rc = pol_bundle_check(text, &env, &p, err, sizeof(err));
         }
+        if (rc == 0)
+            printf("%sOK: %d policies\n", warnings, policy_count(p));
         free(text);
     } else if (!strcmp(cmd, "put") && npos == 1) {
         char *text = read_file(pos[0]);
@@ -452,15 +502,18 @@ int main(int argc, char **argv) {
             fputs(b, stdout);
         free(b);
     } else if (!strcmp(cmd, "eval") && npos == 2) {
+        char *text = NULL;
         if (file) {
-            char *text = read_file(file);
-            rc = pol_bundle_compile(text, &env, &p, err, sizeof(err));
-            free(text);
+            text = read_file(file);
         } else {
             if (!version)
                 version = pol_store_active(&st);
-            rc = pol_store_load(&st, version, &env, &p, err, sizeof(err));
+            text = pol_store_bundle(&st, version, err, sizeof(err));
         }
+        rc = text ? pol_bundle_compile(text, &env, &p, err, sizeof(err)) : -1;
+        if (rc == 0 && instance && policy_uses_only_on(p) && !policy_instance_listed(p, instance))
+            fprintf(stderr, "'%s' is not in instances: only the policies without only-on apply\n",
+                    instance);
         uint16_t qtype = str2type(pos[1]);
         if (rc == 0 && !qtype) {
             snprintf(err, sizeof(err), "unknown type %s", pos[1]);
@@ -513,28 +566,36 @@ int main(int argc, char **argv) {
                        r.norigins ? r.origin[0].asn : 0, geo.country[0] ? geo.country : "unknown",
                        geo.continent[0] ? geo.continent : "unknown");
             }
-            pol_identity_t id;
-            pol_verdict_t v;
-            policy_identify(p, &cl, &id);
-            policy_decide(p, &id, pos[0], qtype, &v);
-            if (!v.policy)
-                printf("no policy identifies this client: config:policy_default applies\n");
-            else
-                printf("policy %s (identify on line %u%s%s)\n", v.policy, id.line,
-                       v.as ? ", as " : "", v.as ? v.as : "");
-            if (v.log_line)
-                printf("logged: %s on line %u\n", policy_action_name(v.log_action), v.log_line);
-            if (v.policy && v.action == POL_UNDECIDED)
-                printf("no rule or default matches: config:policy_default applies\n");
-            else if (v.policy)
-                printf("%s (line %u)\n", policy_action_name(v.action), v.line);
-            if (v.ttl_max)
-                printf("ttl capped at %u\n", v.ttl_max);
+            if (!all_instances) {
+                answer(p, &cl, pos[0], qtype, NULL, 0);
+            } else if (policy_instance_count(p) == 0) {
+                printf("the policy has no instances line: the answer is the same everywhere\n");
+                answer(p, &cl, pos[0], qtype, NULL, 0);
+            } else {
+                char first[192] = "";
+                for (int n = 0; rc == 0 && n < policy_instance_count(p); n++) {
+                    pol_env_t as = env;
+                    safe_strcpy(as.instance, policy_instance_name(p, n), sizeof(as.instance));
+                    policy_t *one = NULL;
+                    rc = pol_bundle_compile(text, &as, &one, err, sizeof(err));
+                    if (rc != 0)
+                        break;
+                    char summary[192];
+                    printf("== instance %s ==\n", as.instance);
+                    answer(one, &cl, pos[0], qtype, summary, sizeof(summary));
+                    if (!n)
+                        safe_strcpy(first, summary, sizeof(first));
+                    else if (strcmp(first, summary))
+                        printf("DIFFERS from %s\n", policy_instance_name(p, 0));
+                    policy_free(one);
+                }
+            }
             /* the priority list, and any asn-source that was asked */
             for (int k = 0; looked && k < POL_SRCS; k++)
                 if (given.sources.looked & (1u << k))
                     print_route(&cl.addr, &given.sources.found[k]);
         }
+        free(text);
     } else {
         usage();
     }

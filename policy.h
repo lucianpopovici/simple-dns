@@ -10,6 +10,11 @@
  *     default allow|deny
  *
  *   asn-source <source>[,<source>...]   (live, online, offline, db)
+ *     only-on <instance>[,<instance>...]
+ *
+ * "instances <name>[,<name>...]" before the first policy lists every instance
+ * that shares the text; a policy whose only-on does not name the one it is
+ * compiled for is left out (CLAUDE-policy.md Add 9).
  *
  * '#' starts a comment at the start of a line or after a space. Conditions of
  * one identify line must all match; any line is enough. A client gets the first
@@ -28,6 +33,8 @@
 #define POL_MAX_CREDENTIALS 10000 /* tokens and certificates */
 #define POL_MAX_PREFIXES 200000
 #define POL_HASH_LEN 32 /* SHA-256 */
+#define POL_MAX_INSTANCES 32
+#define POL_INSTANCE_LEN 32 /* a-z, 0-9 and '-' */
 
 typedef struct policy policy_t;
 typedef struct pol_filter pol_filter_t;
@@ -135,6 +142,9 @@ typedef struct {
      * no longer listed is merely ignored. */
     const pol_srclist_t *priority;
     unsigned sources; /* bit per pol_source_t, with priority */
+    /* The instance to compile for; NULL, "" or a name not in `instances`
+     * leaves out every policy that has only-on. */
+    const char *instance;
     char *warnings;
     size_t warnlen; /* warnings are appended, one per line */
 } pol_opts_t;
@@ -176,5 +186,14 @@ uint32_t policy_max_line(const policy_t *p);
 int policy_count(const policy_t *p);
 const char *policy_name(const policy_t *p, int index);
 const char *policy_action_name(pol_action_t a);
+
+/* The `instances` line, and whether any policy has only-on. */
+int policy_instance_count(const policy_t *p);
+const char *policy_instance_name(const policy_t *p, int index);
+int policy_instance_listed(const policy_t *p, const char *name);
+int policy_uses_only_on(const policy_t *p);
+/* Policies left out because their only-on does not name the instance. */
+int policy_skipped_count(const policy_t *p);
+const char *policy_skipped_name(const policy_t *p, int index);
 
 #endif

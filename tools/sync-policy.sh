@@ -31,6 +31,14 @@ case $here in
     ;;
 esac
 
+# With an instances line every instance needs a name of its own.
+named=0
+if printf '%s\n' "$want" | grep -q '^[[:space:]]*instances[[:space:]]'; then
+    named=1
+fi
+instance_of() { printf '%s\n' "$1" | sed -n 's/^instance //p'; }
+seen=" $(instance_of "$here") "
+
 failed=0
 problem() {
     echo "$peer: PROBLEM: $1" >&2
@@ -55,6 +63,14 @@ check_peer() {
         b=$(printf '%s\n' "$there" | sed -n "s/^default $d //p")
         [ "$a" = "$b" ] || problem "the $d default is '$b' there, '$a' here"
     done
+    if [ "$named" = 1 ]; then
+        name=$(instance_of "$there")
+        case $name:$seen in
+        -:*) ;; # unset: the daemons' report says so
+        *" $name "*) problem "config:policy_instance '$name' is also another instance's" ;;
+        esac
+        seen="$seen$name "
+    fi
     if ! out=$(on_peer status --wait "$wait" 2>&1); then
         while IFS= read -r line; do
             problem "$line"

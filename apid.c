@@ -737,25 +737,24 @@ static void handle_policy(const api_req_t *rq, api_resp_t *rs) {
         pol_env_t env = {.apexes = served->ptrs,
                          .napexes = served->n,
                          .warnings = warnings,
-                         .warnlen = POLICY_WARN_MAX};
+                         .warnlen = POLICY_WARN_MAX,
+                         .dnsd_deny = served->dnsd_deny};
         code = 400;
         pol_store_fill_env(&st, &env);
         policy_t *p = NULL;
         char *bundle = NULL;
         if (check) {
-            rc = pol_bundle_compile((const char *) rq->body, &env, &p, err, sizeof(err));
+            rc = pol_bundle_check((const char *) rq->body, &env, &p, err, sizeof(err));
         } else if (put) {
             version = pol_store_put(&st, (const char *) rq->body, &env, err, sizeof(err));
             rc = version > 0 ? 0 : -1;
             if (rc == 0)
-                rc = pol_bundle_compile((const char *) rq->body, &env, &p, err, sizeof(err));
+                rc = pol_bundle_check((const char *) rq->body, &env, &p, err, sizeof(err));
         } else {
             bundle = pol_store_bundle(&st, version, err, sizeof(err));
             if (bundle)
-                rc = pol_bundle_compile(bundle, &env, &p, err, sizeof(err));
+                rc = pol_bundle_check(bundle, &env, &p, err, sizeof(err));
         }
-        if (rc == 0 && served->dnsd_deny)
-            pol_deny_warnings(p, &env);
         if (rc == 0 && activate) {
             /* activation compiles again; keep the warnings of the pass above */
             pol_env_t quiet = env;

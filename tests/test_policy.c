@@ -424,6 +424,77 @@ static void bgp_conditions(void) {
     policy_free(p);
 }
 
+static policy_t *compile_as(const char *text, const char *instance, char *warnings, size_t wn) {
+    pol_opts_t o = opts_with(warnings, wn);
+    o.instance = instance;
+    policy_t *p = NULL;
+    char err[200];
+    if (policy_compile(text, &o, &p, err, sizeof(err)) != 0) {
+        printf("  FAIL  compile: %s\n", err);
+        g_fail = 1;
+    }
+    return p;
+}
+
+/* instances and only-on (CLAUDE-policy.md Add 9). */
+static void only_on(void) {
+    rejects("instances a\npolicy p\n only-on b\n identify any\n", "line 3", "does not list");
+    rejects("policy p\n only-on a\n identify any\n", "line 2", "instances line");
+    rejects("instances a\npolicy p\n only-on a\n only-on a\n identify any\n", "line 4", "twice");
+    rejects("instances a\ninstances b\n", "line 2", "twice");
+    rejects("instances a,a\n", "line 1", "twice");
+    rejects("instances A\n", "line 1", "names are");
+    rejects("instances a,\n", "line 1", "empty name");
+    rejects("instances aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n", "line 1", "names are");
+    rejects("policy p\n identify any\ninstances a\n", "line 3", "before the first");
+    /* a mistake in a policy for another instance is still one */
+    rejects("instances a,b\npolicy p\n only-on b\n identify colour=red\n", "line 4", "colour");
+
+    static const char text[] = "instances paris,rome\n"
+                               "policy south\n"
+                               " identify net=192.0.2.0/24\n"
+                               " identify token=sha256:" H1 "\n"
+                               " only-on rome\n"
+                               " refuse\n"
+                               "policy all\n"
+                               " identify any\n"
+                               " allow\n";
+    uint8_t h[32];
+    hash_of(0x11, h);
+    const char *const names[] = {"paris", "rome", "oslo", "", NULL};
+    for (int i = 0; i < 5; i++) {
+        char warnings[400] = "";
+        policy_t *p = compile_as(text, names[i], warnings, sizeof(warnings));
+        if (!p)
+            return;
+        int rome = names[i] && !strcmp(names[i], "rome");
+        check(policy_count(p) == (rome ? 2 : 1) && policy_skipped_count(p) == !rome,
+              "a policy of another instance is left out");
+        check(policy_has_token(p, h) == rome, "and its token is unknown here");
+        check(policy_uses_only_on(p) && policy_instance_count(p) == 2 &&
+                  policy_instance_listed(p, names[i]) == (i < 2),
+              "the declared instances");
+        check(!warnings[0], "no warning about it");
+        if (!rome)
+            check(!strcmp(policy_skipped_name(p, 0), "south") && !strcmp(policy_name(p, 0), "all"),
+                  "which one was left out");
+        policy_free(p);
+    }
+    /* line numbers stay those of the text */
+    policy_t *p = compile_as(text, "paris", NULL, 0);
+    if (p) {
+        check(policy_max_line(p) == 9, "line numbers are unchanged");
+        policy_free(p);
+    }
+    /* a skipped "identify any" does not make later policies unreachable */
+    char warnings[400] = "";
+    p = compile_as("instances a,b\npolicy x\n only-on a\n identify any\n"
+                   "policy y\n identify any\n",
+                   "b", warnings, sizeof(warnings));
+    check(p && !warnings[0], "a skipped policy does not shadow");
+    policy_free(p);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "speed")) {
         test_speed();
@@ -434,6 +505,7 @@ int main(int argc, char **argv) {
         test_rejects();
         test_warnings();
         bgp_conditions();
+        only_on();
     }
     if (g_fail)
         printf("  FAILED\n");
