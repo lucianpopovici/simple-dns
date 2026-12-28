@@ -219,6 +219,10 @@
  *   config:zone_role           "primary" (default) or "secondary". A secondary
  *                              is a read-only replica: UPDATE → NOTAUTH and it
  *                              never generates DNSSEC keys (load-only).
+ *   config:dnssec_key_error    If a zone's DNSSEC keys cannot be read at startup:
+ *                              "exit" (default) or "servfail" (serve the other
+ *                              zones). config:zone:<z>:dnssec_key_error overrides
+ *                              it, env DNS_DNSSEC_KEY_ERROR overrides both.
  *   config:primary_host        Master a secondary pulls each zone from at start.
  *   config:primary_port        Master port (default 53).
  *   config:primary_tls         "1" to pull over TLS (DoT); verify the master
@@ -421,6 +425,7 @@ static void notify_send(void);
 /* Wire + Valkey helpers used by early code (multi-zone, NSEC) */
 static int vk_set(const char *, const char *, uint32_t);
 static int vk_get(const char *, char *, int);
+static int vk_get3(const char *, char *, int);
 static int vk_list_keys_strict(const char *, char ***);
 static int vk_list_keys(const char *, char ***);
 static int emit_rr(uint8_t *, int, int, const char *, uint16_t, uint32_t, const uint8_t *, uint16_t,
@@ -446,28 +451,14 @@ typedef struct {
  * ======================================================================= */
 #define MAX_ZONES 16
 
+/* One zone's DNSSEC keys (dnssec:<name>:*) and rollover state, as loaded in one
+ * go. Never modified once published in zone_entry_t.keys: a reload builds a new
+ * set and swaps the pointer, and each request holds a reference to the set it
+ * started with, so no key is freed while something signs with it
+ * (CSA-CONC-003). See zone_keys_get / zone_keys_put. */
 typedef struct {
-    char name[256];
-    char soa_mname[256];
-    char soa_rname[256];
-    uint32_t soa_serial;
-    uint32_t soa_refresh, soa_retry, soa_expire, soa_minimum;
-    /* TTL the SOA RR is served with (RFC 9077 "the SOA's TTL"). 0 = unset →
-     * falls back to soa_minimum (the legacy behavior). The negative-response
-     * NSEC/NSEC3 + authority SOA are capped at min(this, soa_minimum). */
-    uint32_t soa_ttl;
-    /* Secondary zone-maintenance state (hidden-master plan Gap 6). xfr_last_ok =
-     * epoch of the last successful contact with the master (resets the expire
-     * timer); xfr_next_check = epoch the refresh thread should next pull. */
-    time_t xfr_last_ok;
-    time_t xfr_next_check;
-    char axfr_allow[1024];
-    char notify_targets[1024];
-    /* Per-zone DNSSEC denial parameters (config:zone:<name>:*) */
-    int nsec3_iters;
-    char nsec3_salt[64];
-    int dnssec_use_nsec3; /* 1 = NSEC3 (default), 0 = NSEC (plain) */
-    /* Per-zone DNSSEC signing keys (dnssec:<name>:*). Guarded by g_zsk_mutex. */
+    int refs;      /* under g_zsk_mutex */
+    int bad;       /* the keys could not be read: answer SERVFAIL, never unsigned */
     EVP_PKEY *zsk; /* ZSK P-256 */
     uint16_t zsk_tag;
     EVP_PKEY *zsk_ed; /* ZSK Ed25519 */
@@ -500,6 +491,33 @@ typedef struct {
     int ksk_roll_phase;    /* KROLL_NONE / KROLL_DOUBLE / KROLL_RETIRE */
     time_t ksk_roll_since; /* epoch the current KSK phase was entered */
     time_t ksk_created;    /* epoch the current KSK set was created */
+} zone_keys_t;
+
+typedef struct {
+    char name[256];
+    char soa_mname[256];
+    char soa_rname[256];
+    uint32_t soa_serial;
+    uint32_t soa_refresh, soa_retry, soa_expire, soa_minimum;
+    /* TTL the SOA RR is served with (RFC 9077 "the SOA's TTL"). 0 = unset →
+     * falls back to soa_minimum (the legacy behavior). The negative-response
+     * NSEC/NSEC3 + authority SOA are capped at min(this, soa_minimum). */
+    uint32_t soa_ttl;
+    /* Secondary zone-maintenance state (hidden-master plan Gap 6). xfr_last_ok =
+     * epoch of the last successful contact with the master (resets the expire
+     * timer); xfr_next_check = epoch the refresh thread should next pull. */
+    time_t xfr_last_ok;
+    time_t xfr_next_check;
+    char axfr_allow[1024];
+    char notify_targets[1024];
+    /* Per-zone DNSSEC denial parameters (config:zone:<name>:*) */
+    int nsec3_iters;
+    char nsec3_salt[64];
+    int dnssec_use_nsec3; /* 1 = NSEC3 (default), 0 = NSEC (plain) */
+    /* DNSSEC keys; the pointer is guarded by g_zsk_mutex. NULL = not loaded yet.
+     * Read it only through zone_keys_get(). */
+    zone_keys_t *keys;
+    int keys_stale; /* the last reload failed: *keys may be behind Valkey */
     /* Catalog zones (RFC 9432). A zone provisioned from a catalog records the
      * catalog's name here (empty = operator-defined via zone_table). When the
      * catalog stops listing the member, dnsd deactivates the slot rather than
@@ -535,6 +553,18 @@ static void notify_parent(const zone_entry_t *z, uint16_t qtype);
  * record emission, and read by the SOA / NSEC / signing helpers so they operate
  * on the matched zone's data and keys instead of a single global zone. */
 static __thread zone_entry_t *t_zone = NULL;
+/* The keys of t_zone, one consistent set for the whole request; never NULL. Set
+ * together with t_zone by zone_select() and released by zone_select(NULL). */
+static zone_keys_t g_no_keys;
+static __thread zone_keys_t *t_keys = &g_no_keys;
+static zone_keys_t *zone_keys_get(zone_entry_t *z);
+static void zone_keys_put(zone_keys_t *k);
+static void zone_select(zone_entry_t *z) {
+    zone_keys_t *old = t_keys;
+    t_keys = zone_keys_get(z);
+    t_zone = z;
+    zone_keys_put(old);
+}
 /* Response policy for the query being answered (CLAUDE-policy.md Add 3):
  * the decision, which address types its filter removed, and whether the
  * query came with a PROXY v2 header (a relayed, hence proven, address). */
@@ -730,10 +760,8 @@ static void zones_load_from_valkey(void);
 static void zones_post_load(void);
 /* Seed/refresh the primary zone from the legacy global config:* values. */
 static void seed_primary_zone(void);
-/* Load per-zone ZSK rollover state (RFC 6781 Pre-Publish) from Valkey. */
-static void zone_rollover_load(zone_entry_t *z);
 /* Reload a zone's full DNSSEC key state live (current + rollover/next set). */
-static void zone_dnssec_reload(zone_entry_t *z);
+static int zone_dnssec_reload(zone_entry_t *z);
 /* Reconcile catalog-zone (RFC 9432) membership: provision/deprovision members. */
 static void catalog_scan_all(void);
 /* RFC 8976: recompute the apex ZONEMD only if the stored digest is absent or
@@ -2123,6 +2151,43 @@ static int vk_get_conn(vkc_conn_t *c, const char *key, char *out, int olen) {
         stale_store(key, out);
     return 1;
 }
+/* GET that tells "no such key" from "cannot tell": 1 = value in out, 0 = Valkey
+ * says the key does not exist, -1 = unreachable or refused (CSA-KEY-001). For
+ * reads where taking a failure for absence would destroy something. */
+static int vk_get3(const char *key, char *out, int olen) {
+    vkc_reply_t *r = malloc(sizeof(*r));
+    if (!r)
+        return -1;
+    pthread_mutex_lock(&g_vk_mutex);
+    int rc = vkc_call_to(&vk, g_valkey_host, g_valkey_port, g_valkey_pass, 1, r, 2, "GET", key);
+    pthread_mutex_unlock(&g_vk_mutex);
+    if (rc < 0)
+        rc = -1;
+    else if (r->type == 4)
+        rc = 0;
+    else if (r->type != 2 || strlen(r->str) >= (size_t) olen)
+        rc = -1;
+    else {
+        safe_strcpy(out, r->str, (size_t) olen);
+        rc = 1;
+    }
+    OPENSSL_cleanse(r, sizeof(*r));
+    free(r);
+    return rc;
+}
+/* SET ... NX: 1 = stored, 0 = the key already exists, -1 = failed. */
+static int vk_setnx(const char *key, const char *val) {
+    vkc_reply_t *r = malloc(sizeof(*r));
+    if (!r)
+        return -1;
+    pthread_mutex_lock(&g_vk_mutex);
+    int rc = vkc_call_to(&vk, g_valkey_host, g_valkey_port, g_valkey_pass, 1, r, 4, "SET", key, val,
+                         "NX");
+    pthread_mutex_unlock(&g_vk_mutex);
+    rc = rc < 0 ? -1 : r->type == 0 ? 1 : r->type == 4 ? 0 : -1;
+    free(r);
+    return rc;
+}
 /* PERF-003: a query's record reads, issued as ONE pipelined round trip.
  * build_query_resp prefetches the keys its resolution may read (delegation
  * NS candidates; for A/AAAA the ddns/zone/srp address, CNAME and wildcard
@@ -3506,9 +3571,9 @@ static void keyspace_apply(const char *key) {
         }
         pthread_mutex_unlock(&g_zones_mutex);
         if (z) {
-            zone_dnssec_reload(z);
-            dns_log(LOG_INFO, "[Reload] DNSSEC keys reloaded for zone %s after %s change\n",
-                    z->name, key);
+            if (zone_dnssec_reload(z) >= 0)
+                dns_log(LOG_DEBUG, "[Reload] DNSSEC keys of zone %s checked after %s change\n",
+                        z->name, key);
         }
     }
 }
@@ -3575,6 +3640,9 @@ static void *keyspace_watch_thread(void *arg) {
         zones_load_from_valkey();
         cert_current_reload();
         zidx_rebuild_all(); /* events missed while disconnected */
+        for (int i = 0; i < g_zone_count; i++)
+            if (g_zones[i].active)
+                zone_dnssec_reload(&g_zones[i]);
         dns_log(LOG_NOTICE, "[Reload] live reload active (keyspace notifications)\n");
 
         /* Each notification is a multi-bulk: ["pmessage", pattern, channel,
@@ -3992,268 +4060,56 @@ static int make_rrsig_set(const char *owner, const char *signer, uint16_t rrtype
     return hp + 64;
 }
 
-/* Load or generate a DNSSEC key from Valkey.
- * Reads vk_key first; if absent and legacy_key is given, adopts the legacy
- * key under vk_key (eases migration of pre-multi-zone single-zone keys);
- * only generates + stores a fresh key when neither exists. */
-static void dnssec_init_key(const char *vk_key, const char *legacy_key, EVP_PKEY **out,
-                            uint16_t *tag, int alg, int is_ksk, const char *label) {
-    char pem[MAX_PEM] = {0};
-    int have = (vk_get(vk_key, pem, sizeof(pem)) && strlen(pem) > 10);
-    if (!have && legacy_key && vk_get(legacy_key, pem, sizeof(pem)) && strlen(pem) > 10) {
-        have = 1;
-        vk_set(vk_key, pem, 0); /* adopt the legacy key under the per-zone path */
-    }
-    if (have) {
-        BIO *b = BIO_new_mem_buf(pem, -1);
-        pthread_mutex_lock(&g_zsk_mutex);
-        *out = PEM_read_bio_PrivateKey(b, NULL, NULL, NULL);
-        pthread_mutex_unlock(&g_zsk_mutex);
-        BIO_free(b);
-    }
-    /* A secondary must LOAD keys (replicated from the master out of band) but
-     * never GENERATE them: a freshly minted key would publish a DNSKEY/DS that
-     * diverges from the parent's DS, breaking validation for clients hitting
-     * this replica. Serve unsigned instead, loudly. Hidden-master plan Gap 8. */
-    if (!*out && g_zone_secondary) {
-        dns_log(LOG_WARNING,
-                "[DNSSEC] %s ABSENT on a secondary — NOT generating (would fork the trust "
-                "anchor). Replicate the master's dnssec:* keys before start; serving unsigned.\n",
-                label);
-        return;
-    }
-    if (!*out) {
-        dns_log(LOG_INFO, "[DNSSEC] Generating %s...\n", label);
-        EVP_PKEY_CTX *kctx;
-        if (alg == DNS_ALG_ED25519) {
-            kctx = EVP_PKEY_CTX_new_id(EVP_PKEY_ED25519, NULL);
-            EVP_PKEY_keygen_init(kctx);
-        } else {
-            kctx = EVP_PKEY_CTX_new_id(EVP_PKEY_EC, NULL);
-            EVP_PKEY_keygen_init(kctx);
-            EVP_PKEY_CTX_set_ec_paramgen_curve_nid(kctx, NID_X9_62_prime256v1);
-        }
-        pthread_mutex_lock(&g_zsk_mutex);
-        EVP_PKEY_keygen(kctx, out);
-        pthread_mutex_unlock(&g_zsk_mutex);
-        EVP_PKEY_CTX_free(kctx);
-        BIO *b = BIO_new(BIO_s_mem());
-        PEM_write_bio_PrivateKey(b, *out, NULL, NULL, 0, NULL, NULL);
-        char *pp;
-        long pl = BIO_get_mem_data(b, &pp);
-        char pem2[MAX_PEM];
-        int n = (int) (pl < MAX_PEM - 1 ? pl : MAX_PEM - 1);
-        memcpy(pem2, pp, n);
-        pem2[n] = 0;
-        vk_set(vk_key, pem2, 0);
-        BIO_free(b);
-        dns_log(LOG_INFO, "[DNSSEC] %s generated and stored\n", label);
-    }
-    uint8_t dkrd[68];
-    int dklen = dnskey_rdata_for(*out, alg, is_ksk, dkrd, sizeof(dkrd));
-    if (dklen > 0)
-        *tag = keytag(dkrd, dklen);
-    dns_log(LOG_INFO, "[DNSSEC] %s key tag: %u\n", label, *tag);
-}
-/* Load (or generate) the four DNSSEC keys for one zone.  The primary zone
- * (== g_zone_name) falls back to the legacy un-prefixed dnssec:* keys so an
- * existing single-zone deployment keeps its established DS/keytags. */
-static void zone_dnssec_init(zone_entry_t *z) {
-    int primary = (strcasecmp(z->name, g_zone_name) == 0);
-    char k[320];
-    char lbl[300];
-    snprintf(k, sizeof(k), "dnssec:%s:zsk", z->name);
-    snprintf(lbl, sizeof(lbl), "%s ZSK-P256", z->name);
-    dnssec_init_key(k, primary ? "dnssec:zsk" : NULL, &z->zsk, &z->zsk_tag, DNS_ALG_ECDSAP256SHA256,
-                    0, lbl);
-    snprintf(k, sizeof(k), "dnssec:%s:zsk_ed25519", z->name);
-    snprintf(lbl, sizeof(lbl), "%s ZSK-Ed25519", z->name);
-    dnssec_init_key(k, primary ? "dnssec:zsk_ed25519" : NULL, &z->zsk_ed, &z->zsk_ed_tag,
-                    DNS_ALG_ED25519, 0, lbl);
-    snprintf(k, sizeof(k), "dnssec:%s:ksk", z->name);
-    snprintf(lbl, sizeof(lbl), "%s KSK-P256", z->name);
-    dnssec_init_key(k, primary ? "dnssec:ksk" : NULL, &z->ksk, &z->ksk_tag, DNS_ALG_ECDSAP256SHA256,
-                    1, lbl);
-    snprintf(k, sizeof(k), "dnssec:%s:ksk_ed25519", z->name);
-    snprintf(lbl, sizeof(lbl), "%s KSK-Ed25519", z->name);
-    dnssec_init_key(k, primary ? "dnssec:ksk_ed25519" : NULL, &z->ksk_ed, &z->ksk_ed_tag,
-                    DNS_ALG_ED25519, 1, lbl);
-    zone_rollover_load(z);
-}
-
-/* Load an existing private key from Valkey without generating one.  Used for
- * the incoming ("next") ZSK set during a rollover, which is absent outside a
- * rollover.  Returns 1 on success. */
-static int dnssec_load_existing(const char *vk_key, EVP_PKEY **out, uint16_t *tag, int alg,
-                                int is_ksk) {
-    char pem[MAX_PEM] = {0};
-    if (!(vk_get(vk_key, pem, sizeof(pem)) && strlen(pem) > 10))
-        return 0;
-    BIO *b = BIO_new_mem_buf(pem, -1);
-    EVP_PKEY *k = PEM_read_bio_PrivateKey(b, NULL, NULL, NULL);
-    BIO_free(b);
-    if (!k)
-        return 0;
-    *out = k;
-    /* Key tag must be computed over the rdata as published — KSK rdata carries
-     * the SEP flag (257), ZSK carries 256 — so pick the matching encoder. */
-    uint8_t dkrd[68];
-    int dklen = dnskey_rdata_for(k, alg, is_ksk, dkrd, sizeof(dkrd));
-    if (dklen > 0)
-        *tag = keytag(dkrd, dklen);
-    return 1;
-}
-
-/* Load the ZSK-rollover state for a zone from Valkey:
- *   dnssec:<zone>:zsk_created   epoch the current ZSK set was created
- *   dnssec:<zone>:zsk_rollover  "publish|<epoch>" or "commit|<epoch>" (absent = none)
- *   dnssec:<zone>:zsk_next, :zsk_ed25519_next   incoming key set (rollover only)
- * Loads the incoming keys into locals, then installs them under a single
- * g_zsk_mutex hold, so a concurrent query/reload never sees a half-applied
- * state (no transient missing key in the published DNSKEY RRset). */
-static void zone_rollover_load(zone_entry_t *z) {
-    char k[360], v[64];
-    snprintf(k, sizeof(k), "dnssec:%.255s:zsk_created", z->name);
-    if (vk_get(k, v, sizeof(v)) && v[0]) {
-        z->zsk_created = (time_t) atoll(v);
-    } else {
-        z->zsk_created = time(NULL);
-        char b[32];
-        snprintf(b, sizeof(b), "%lld", (long long) z->zsk_created);
-        vk_set(k, b, 0);
-    }
-    int phase = ROLL_NONE;
-    time_t since = 0;
-    snprintf(k, sizeof(k), "dnssec:%.255s:zsk_rollover", z->name);
-    if (vk_get(k, v, sizeof(v)) && v[0]) {
-        char ph[16] = "";
-        long long si = 0;
-        sscanf(v, "%15[^|]|%lld", ph, &si);
-        if (strcmp(ph, "publish") == 0)
-            phase = ROLL_PUBLISH;
-        else if (strcmp(ph, "commit") == 0)
-            phase = ROLL_COMMIT;
-        since = (time_t) si;
-    }
-    EVP_PKEY *nk1 = NULL, *nk2 = NULL;
-    uint16_t t1 = 0, t2 = 0;
-    if (phase != ROLL_NONE) {
-        char nk[360];
-        snprintf(nk, sizeof(nk), "dnssec:%.255s:zsk_next", z->name);
-        dnssec_load_existing(nk, &nk1, &t1, DNS_ALG_ECDSAP256SHA256, 0);
-        snprintf(nk, sizeof(nk), "dnssec:%.255s:zsk_ed25519_next", z->name);
-        dnssec_load_existing(nk, &nk2, &t2, DNS_ALG_ED25519, 0);
-        if (!nk1 || !nk2) {
-            dns_log(LOG_WARNING, "[Rollover] %s: incoming keys missing — aborting rollover\n",
-                    z->name);
-            if (nk1)
-                EVP_PKEY_free(nk1);
-            if (nk2)
-                EVP_PKEY_free(nk2);
-            nk1 = nk2 = NULL;
-            phase = ROLL_NONE;
-        }
-    }
-    pthread_mutex_lock(&g_zsk_mutex);
-    EVP_PKEY *old1 = z->zsk_next, *old2 = z->zsk_ed_next;
-    z->zsk_next = nk1;
-    z->zsk_ed_next = nk2;
-    z->zsk_next_tag = t1;
-    z->zsk_ed_next_tag = t2;
-    z->roll_phase = phase;
-    z->roll_since = since;
-    pthread_mutex_unlock(&g_zsk_mutex);
-    if (old1)
-        EVP_PKEY_free(old1);
-    if (old2)
-        EVP_PKEY_free(old2);
-
-    /* --- KSK rollover state (RFC 6781 §4.1.2 Double-Signature) ---
-     *   dnssec:<zone>:ksk_created   epoch the current KSK set was created
-     *   dnssec:<zone>:ksk_rollover  "double|<epoch>" or "retire|<epoch>" (absent = none)
-     *   dnssec:<zone>:ksk_next, :ksk_ed25519_next   incoming KSK set (rollover only) */
-    snprintf(k, sizeof(k), "dnssec:%.255s:ksk_created", z->name);
-    if (vk_get(k, v, sizeof(v)) && v[0]) {
-        z->ksk_created = (time_t) atoll(v);
-    } else {
-        z->ksk_created = time(NULL);
-        char b[32];
-        snprintf(b, sizeof(b), "%lld", (long long) z->ksk_created);
-        vk_set(k, b, 0);
-    }
-    int kphase = KROLL_NONE;
-    time_t ksince = 0;
-    snprintf(k, sizeof(k), "dnssec:%.255s:ksk_rollover", z->name);
-    if (vk_get(k, v, sizeof(v)) && v[0]) {
-        char ph[16] = "";
-        long long si = 0;
-        sscanf(v, "%15[^|]|%lld", ph, &si);
-        if (strcmp(ph, "double") == 0)
-            kphase = KROLL_DOUBLE;
-        else if (strcmp(ph, "retire") == 0)
-            kphase = KROLL_RETIRE;
-        ksince = (time_t) si;
-    }
-    EVP_PKEY *kk1 = NULL, *kk2 = NULL;
-    uint16_t kt1 = 0, kt2 = 0;
-    if (kphase != KROLL_NONE) {
-        char nk[360];
-        snprintf(nk, sizeof(nk), "dnssec:%.255s:ksk_next", z->name);
-        dnssec_load_existing(nk, &kk1, &kt1, DNS_ALG_ECDSAP256SHA256, 1);
-        snprintf(nk, sizeof(nk), "dnssec:%.255s:ksk_ed25519_next", z->name);
-        dnssec_load_existing(nk, &kk2, &kt2, DNS_ALG_ED25519, 1);
-        if (!kk1 || !kk2) {
-            dns_log(LOG_WARNING, "[Rollover] %s: incoming KSK missing — aborting KSK rollover\n",
-                    z->name);
-            if (kk1)
-                EVP_PKEY_free(kk1);
-            if (kk2)
-                EVP_PKEY_free(kk2);
-            kk1 = kk2 = NULL;
-            kphase = KROLL_NONE;
-        }
-    }
-    pthread_mutex_lock(&g_zsk_mutex);
-    EVP_PKEY *kold1 = z->ksk_next, *kold2 = z->ksk_ed_next;
-    z->ksk_next = kk1;
-    z->ksk_ed_next = kk2;
-    z->ksk_next_tag = kt1;
-    z->ksk_ed_next_tag = kt2;
-    z->ksk_roll_phase = kphase;
-    z->ksk_roll_since = ksince;
-    pthread_mutex_unlock(&g_zsk_mutex);
-    if (kold1)
-        EVP_PKEY_free(kold1);
-    if (kold2)
-        EVP_PKEY_free(kold2);
-}
-
-/* Reload a zone's full DNSSEC key state live (current set + rollover/next set),
- * e.g. on a dnssec:<zone>:* keyspace notification or after a rollover step. */
-static void zone_dnssec_reload(zone_entry_t *z) {
-    pthread_mutex_lock(&g_zsk_mutex);
-    EVP_PKEY *old[4] = {z->zsk, z->zsk_ed, z->ksk, z->ksk_ed};
-    z->zsk = z->zsk_ed = z->ksk = z->ksk_ed = NULL;
-    pthread_mutex_unlock(&g_zsk_mutex);
-    for (int i = 0; i < 4; i++)
-        if (old[i])
-            EVP_PKEY_free(old[i]);
-    zone_dnssec_init(z); /* reloads current keys (present in Valkey) + rollover state */
-}
-
 /* ==========================================================================
- * ZSK rollover engine (RFC 6781 §4.1.1.1 Pre-Publish)
+ * DNSSEC keys: load, publish, share
  *
- * publish:  DNSKEY = {current, next}, RRSIGs by current.  Held long enough for
- *           the old DNSKEY RRset to expire from caches (rollover_publish_hold,
- *           ~ DNSKEY TTL) so every validator sees `next` before it is used.
- * commit:   DNSKEY = {current, next}, RRSIGs by next.  Held long enough for
- *           RRSIGs made by `current` to expire from caches (rollover_commit_hold
- *           ~ max record TTL) so no validator still needs `current`.
- * finish:   promote next -> current, drop the old key, rollover over.
- * At no point is an in-use key absent from the published DNSKEY RRset.
+ * A key in Valkey is replaced only when Valkey says it does not exist. A read
+ * that fails, or a value that is not the expected key, is an error: writing a
+ * new KSK over it would cut the zone off from the parent's DS (CSA-KEY-001).
  * ======================================================================= */
-static uint32_t serial_bump(zone_entry_t *z);
+enum {
+    KEY_OK = 1,
+    KEY_ABSENT = 0,   /* Valkey says there is none (and none may be created) */
+    KEY_UNKNOWN = -1, /* Valkey unreachable or refuses the read: retry */
+    KEY_BAD = -2,     /* a value is there but is not the expected key */
+};
+
+static zone_keys_t *zone_keys_get(zone_entry_t *z) {
+    if (!z)
+        return &g_no_keys;
+    pthread_mutex_lock(&g_zsk_mutex);
+    zone_keys_t *k = z->keys;
+    if (k)
+        k->refs++;
+    pthread_mutex_unlock(&g_zsk_mutex);
+    return k ? k : &g_no_keys;
+}
+static void zone_keys_put(zone_keys_t *k) {
+    if (!k || k == &g_no_keys)
+        return;
+    pthread_mutex_lock(&g_zsk_mutex);
+    int left = --k->refs;
+    pthread_mutex_unlock(&g_zsk_mutex);
+#ifdef __clang_analyzer__
+    /* The analyzer cannot see that the zone holds a reference of its own, so it
+     * takes any put for the last one and reports the next zone_keys_get() as a
+     * use after free. Real builds are unaffected; the counting is covered by
+     * make check-dnssec-reload-race. */
+    if (left <= 0)
+        left = 1;
+#endif
+    if (left > 0)
+        return;
+    EVP_PKEY_free(k->zsk); /* NULL is fine */
+    EVP_PKEY_free(k->zsk_ed);
+    EVP_PKEY_free(k->ksk);
+    EVP_PKEY_free(k->ksk_ed);
+    EVP_PKEY_free(k->zsk_next);
+    EVP_PKEY_free(k->zsk_ed_next);
+    EVP_PKEY_free(k->ksk_next);
+    EVP_PKEY_free(k->ksk_ed_next);
+    free(k);
+}
 
 /* Generate a fresh private key (alg 13 or 15) as PEM.  Returns 0 on success. */
 static int dnssec_generate_pem(int alg, char *pem_out, int sz) {
@@ -4292,10 +4148,358 @@ static int dnssec_generate_pem(int alg, char *pem_out, int sz) {
     int n = (int) (pl < sz - 1 ? pl : sz - 1);
     memcpy(pem_out, pp, n);
     pem_out[n] = 0;
+    OPENSSL_cleanse(pp, (size_t) pl);
     BIO_free(b);
     EVP_PKEY_free(k);
     return 0;
 }
+
+/* Parse a private key of the given algorithm and compute its key tag. The tag is
+ * taken over the rdata as published: KSK rdata carries the SEP flag (257), ZSK
+ * carries 256. NULL if it is anything else. */
+static EVP_PKEY *dnssec_parse_pem(const char *pem, int alg, int is_ksk, uint16_t *tag) {
+    BIO *b = BIO_new_mem_buf(pem, -1);
+    /* "" as passphrase: an encrypted PEM fails instead of asking the terminal */
+    static char nopass[1] = "";
+    EVP_PKEY *k = b ? PEM_read_bio_PrivateKey(b, NULL, NULL, nopass) : NULL;
+    BIO_free(b);
+    ERR_clear_error();
+    if (!k)
+        return NULL;
+    int ok = EVP_PKEY_base_id(k) == (alg == DNS_ALG_ED25519 ? EVP_PKEY_ED25519 : EVP_PKEY_EC);
+    if (ok && alg != DNS_ALG_ED25519) {
+        char grp[64] = "";
+        ok = EVP_PKEY_get_group_name(k, grp, sizeof(grp), NULL) == 1 &&
+             OBJ_txt2nid(grp) == NID_X9_62_prime256v1;
+    }
+    uint8_t rd[68];
+    int rl = ok ? dnskey_rdata_for(k, alg, is_ksk, rd, sizeof(rd)) : 0;
+    if (rl <= 0) {
+        EVP_PKEY_free(k);
+        return NULL;
+    }
+    *tag = keytag(rd, rl);
+    return k;
+}
+
+/* Load one key that must not be created here. KEY_*; *out is set on KEY_OK. */
+static int dnssec_load_existing(const char *vk_key, EVP_PKEY **out, uint16_t *tag, int alg,
+                                int is_ksk) {
+    char pem[MAX_PEM] = "";
+    int got = vk_get3(vk_key, pem, sizeof(pem));
+    if (got == 0)
+        return KEY_ABSENT;
+    if (got < 0) {
+        dns_log(LOG_ERR, "[DNSSEC] cannot read %s from Valkey\n", vk_key);
+        return KEY_UNKNOWN;
+    }
+    *out = dnssec_parse_pem(pem, alg, is_ksk, tag);
+    OPENSSL_cleanse(pem, sizeof(pem));
+    if (!*out) {
+        dns_log(LOG_ERR,
+                "[DNSSEC] %s is not a usable %s private key — left as it is. Restore it from a "
+                "backup, or delete it to have a new one made (a new KSK needs a new DS at the "
+                "parent)\n",
+                vk_key, alg == DNS_ALG_ED25519 ? "Ed25519" : "P-256");
+        return KEY_BAD;
+    }
+    return KEY_OK;
+}
+
+/* Load one of a zone's current keys; make one only if Valkey says there is none.
+ * An absent per-zone key first adopts legacy_key (pre-multi-zone layout). */
+static int dnssec_init_key(const char *vk_key, const char *legacy_key, EVP_PKEY **out,
+                           uint16_t *tag, int alg, int is_ksk, const char *label) {
+    int rc = dnssec_load_existing(vk_key, out, tag, alg, is_ksk);
+    if (rc != KEY_ABSENT)
+        return rc;
+    char pem[MAX_PEM] = "";
+    int legacy = 0;
+    if (legacy_key) {
+        rc = dnssec_load_existing(legacy_key, out, tag, alg, is_ksk);
+        if (rc < 0)
+            return rc;
+        legacy = rc == KEY_OK;
+        EVP_PKEY_free(*out);
+        *out = NULL;
+        if (legacy && vk_get3(legacy_key, pem, sizeof(pem)) != 1)
+            return KEY_UNKNOWN;
+    }
+    /* A secondary must LOAD keys (replicated from the master out of band) but
+     * never GENERATE them: a freshly minted key would publish a DNSKEY/DS that
+     * diverges from the parent's DS, breaking validation for clients hitting
+     * this replica. Serve unsigned instead, loudly. Hidden-master plan Gap 8. */
+    if (!legacy && g_zone_secondary) {
+        dns_log(LOG_WARNING,
+                "[DNSSEC] %s ABSENT on a secondary — NOT generating (would fork the trust "
+                "anchor). Replicate the master's dnssec:* keys before start; serving unsigned.\n",
+                label);
+        return KEY_ABSENT;
+    }
+    if (!legacy) {
+        dns_log(LOG_INFO, "[DNSSEC] Generating %s...\n", label);
+        if (dnssec_generate_pem(alg, pem, sizeof(pem)) != 0) {
+            dns_log(LOG_ERR, "[DNSSEC] %s: key generation failed\n", label);
+            return KEY_UNKNOWN;
+        }
+    }
+    /* NX: another dnsd on the same Valkey may have just done the same */
+    int set = vk_setnx(vk_key, pem);
+    OPENSSL_cleanse(pem, sizeof(pem));
+    if (set < 0) {
+        dns_log(LOG_ERR, "[DNSSEC] %s: cannot store %s — not using the new key\n", label, vk_key);
+        return KEY_UNKNOWN;
+    }
+    if (set == 1)
+        dns_log(LOG_INFO, "[DNSSEC] %s %s\n", label,
+                legacy ? "adopted from the legacy key" : "generated and stored");
+    /* use what is stored, whoever stored it */
+    rc = dnssec_load_existing(vk_key, out, tag, alg, is_ksk);
+    return rc == KEY_ABSENT ? KEY_UNKNOWN : rc;
+}
+
+/* Read dnssec:<zone>:<suffix>, an epoch; written as "now" when absent. */
+static int zone_created_load(const zone_entry_t *z, const char *suffix, time_t *out) {
+    char k[360], v[64] = "";
+    snprintf(k, sizeof(k), "dnssec:%.255s:%s", z->name, suffix);
+    int got = vk_get3(k, v, sizeof(v));
+    if (got < 0)
+        return KEY_UNKNOWN;
+    if (got == 1 && v[0]) {
+        *out = (time_t) atoll(v);
+        return KEY_OK;
+    }
+    *out = time(NULL);
+    snprintf(v, sizeof(v), "%lld", (long long) *out);
+    vk_set(k, v, 0);
+    return KEY_OK;
+}
+
+/* Load one rollover: the phase marker dnssec:<zone>:<t>sk_rollover
+ * ("<phase>|<epoch>", absent = none) and, while one runs, the incoming keys
+ * <t>sk_next and <t>sk_ed25519_next. */
+static int zone_roll_load(const zone_entry_t *z, int is_ksk, int *phase, time_t *since,
+                          EVP_PKEY **n1, uint16_t *t1, EVP_PKEY **n2, uint16_t *t2) {
+    const char *t = is_ksk ? "ksk" : "zsk";
+    char k[360], v[64] = "";
+    snprintf(k, sizeof(k), "dnssec:%.255s:%s_rollover", z->name, t);
+    int got = vk_get3(k, v, sizeof(v));
+    if (got < 0)
+        return KEY_UNKNOWN;
+    char ph[16] = "";
+    long long si = 0;
+    if (got == 1)
+        sscanf(v, "%15[^|]|%lld", ph, &si);
+    if (strcmp(ph, is_ksk ? "double" : "publish") == 0)
+        *phase = is_ksk ? KROLL_DOUBLE : ROLL_PUBLISH;
+    else if (strcmp(ph, is_ksk ? "retire" : "commit") == 0)
+        *phase = is_ksk ? KROLL_RETIRE : ROLL_COMMIT;
+    else
+        return KEY_OK;
+    *since = (time_t) si;
+    snprintf(k, sizeof(k), "dnssec:%.255s:%s_next", z->name, t);
+    int r1 = dnssec_load_existing(k, n1, t1, DNS_ALG_ECDSAP256SHA256, is_ksk);
+    snprintf(k, sizeof(k), "dnssec:%.255s:%s_ed25519_next", z->name, t);
+    int r2 = dnssec_load_existing(k, n2, t2, DNS_ALG_ED25519, is_ksk);
+    if (r1 < 0 || r2 < 0)
+        return r1 < 0 ? r1 : r2;
+    if (r1 == KEY_ABSENT || r2 == KEY_ABSENT) {
+        dns_log(LOG_WARNING, "[Rollover] %s: incoming %s missing — aborting rollover\n", z->name,
+                is_ksk ? "KSK" : "keys");
+        EVP_PKEY_free(*n1);
+        EVP_PKEY_free(*n2);
+        *n1 = *n2 = NULL;
+        *t1 = *t2 = 0;
+        *phase = 0; /* ROLL_NONE == KROLL_NONE */
+        *since = 0;
+    }
+    return KEY_OK;
+}
+
+/* Read a zone's complete key state from Valkey into k. The primary zone
+ * (== g_zone_name) falls back to the legacy un-prefixed dnssec:* keys so an
+ * existing single-zone deployment keeps its established DS/keytags. */
+static int zone_keys_load(const zone_entry_t *z, zone_keys_t *k) {
+    int primary = (strcasecmp(z->name, g_zone_name) == 0);
+    struct {
+        const char *suffix, *what;
+        EVP_PKEY **key;
+        uint16_t *tag;
+        int alg, is_ksk;
+    } want[4] = {
+        {"zsk", "ZSK-P256", &k->zsk, &k->zsk_tag, DNS_ALG_ECDSAP256SHA256, 0},
+        {"zsk_ed25519", "ZSK-Ed25519", &k->zsk_ed, &k->zsk_ed_tag, DNS_ALG_ED25519, 0},
+        {"ksk", "KSK-P256", &k->ksk, &k->ksk_tag, DNS_ALG_ECDSAP256SHA256, 1},
+        {"ksk_ed25519", "KSK-Ed25519", &k->ksk_ed, &k->ksk_ed_tag, DNS_ALG_ED25519, 1},
+    };
+    int bad = KEY_OK;
+    for (int i = 0; i < 4; i++) { /* all four, so the log names every bad key */
+        char key[360], legacy[64], label[300];
+        snprintf(key, sizeof(key), "dnssec:%.255s:%s", z->name, want[i].suffix);
+        snprintf(legacy, sizeof(legacy), "dnssec:%s", want[i].suffix);
+        snprintf(label, sizeof(label), "%.255s %s", z->name, want[i].what);
+        int rc = dnssec_init_key(key, primary ? legacy : NULL, want[i].key, want[i].tag,
+                                 want[i].alg, want[i].is_ksk, label);
+        if (rc < 0)
+            bad = rc;
+    }
+    if (bad < 0)
+        return bad;
+    int rc;
+    if ((rc = zone_created_load(z, "zsk_created", &k->zsk_created)) < 0 ||
+        (rc = zone_roll_load(z, 0, &k->roll_phase, &k->roll_since, &k->zsk_next, &k->zsk_next_tag,
+                             &k->zsk_ed_next, &k->zsk_ed_next_tag)) < 0 ||
+        (rc = zone_created_load(z, "ksk_created", &k->ksk_created)) < 0 ||
+        (rc = zone_roll_load(z, 1, &k->ksk_roll_phase, &k->ksk_roll_since, &k->ksk_next,
+                             &k->ksk_next_tag, &k->ksk_ed_next, &k->ksk_ed_next_tag)) < 0)
+        return rc;
+    return KEY_OK;
+}
+
+static int same_key(const EVP_PKEY *a, const EVP_PKEY *b) {
+    return a == b || (a && b && EVP_PKEY_eq(a, b) == 1);
+}
+static int zone_keys_same(const zone_keys_t *a, const zone_keys_t *b) {
+    return a->bad == b->bad && same_key(a->zsk, b->zsk) && same_key(a->zsk_ed, b->zsk_ed) &&
+           same_key(a->ksk, b->ksk) && same_key(a->ksk_ed, b->ksk_ed) &&
+           same_key(a->zsk_next, b->zsk_next) && same_key(a->zsk_ed_next, b->zsk_ed_next) &&
+           same_key(a->ksk_next, b->ksk_next) && same_key(a->ksk_ed_next, b->ksk_ed_next) &&
+           a->roll_phase == b->roll_phase && a->roll_since == b->roll_since &&
+           a->ksk_roll_phase == b->ksk_roll_phase && a->ksk_roll_since == b->ksk_roll_since &&
+           a->zsk_created == b->zsk_created && a->ksk_created == b->ksk_created;
+}
+
+/* Load a zone's keys (boot, a new zone, a dnssec:<zone>:* event, a rollover step)
+ * and publish them in one step. If they cannot be read, the set in memory stays in
+ * use; a zone that has none yet answers SERVFAIL until a later call succeeds. */
+static int zone_dnssec_reload(zone_entry_t *z) {
+    /* one load at a time: the keyspace and rollover threads both come here, and an
+     * older read must not be published over a newer one */
+    static pthread_mutex_t load_mutex = PTHREAD_MUTEX_INITIALIZER;
+    zone_keys_t *nk = calloc(1, sizeof(*nk));
+    if (!nk)
+        return KEY_UNKNOWN;
+    nk->refs = 1;
+    pthread_mutex_lock(&load_mutex);
+    int rc = zone_keys_load(z, nk);
+    zone_keys_t *cur = zone_keys_get(z);
+    int loaded = cur != &g_no_keys && !cur->bad;
+    if (rc < 0 && loaded) {
+        dns_log(LOG_ERR, "[DNSSEC] %s: keys not reloaded — still using the ones in memory\n",
+                z->name);
+        zone_keys_put(nk);
+        nk = NULL;
+    } else {
+        if (rc < 0) {
+            zone_keys_put(nk);
+            nk = calloc(1, sizeof(*nk));
+            if (nk) {
+                nk->refs = 1;
+                nk->bad = 1;
+            }
+            dns_log(LOG_ERR, "[DNSSEC] %s: keys cannot be read — answering SERVFAIL\n", z->name);
+        }
+        if (nk && !(cur != &g_no_keys && zone_keys_same(cur, nk))) {
+            if (cur->bad && !nk->bad)
+                dns_log(LOG_NOTICE, "[DNSSEC] %s: keys readable again\n", z->name);
+            if (!nk->bad)
+                dns_log(LOG_INFO, "[DNSSEC] %s key tags: ZSK %u/%u KSK %u/%u (P-256/Ed25519)\n",
+                        z->name, nk->zsk_tag, nk->zsk_ed_tag, nk->ksk_tag, nk->ksk_ed_tag);
+            pthread_mutex_lock(&g_zsk_mutex);
+            zone_keys_t *old = z->keys;
+            z->keys = nk;
+            pthread_mutex_unlock(&g_zsk_mutex);
+            nk = old; /* the zone's own reference */
+        }
+    }
+    pthread_mutex_lock(&g_zsk_mutex);
+    z->keys_stale = rc < 0;
+    pthread_mutex_unlock(&g_zsk_mutex);
+    pthread_mutex_unlock(&load_mutex);
+    zone_keys_put(cur);
+    zone_keys_put(nk);
+    return rc;
+}
+
+/* First load, or another try after one that failed. */
+static int zone_dnssec_ensure(zone_entry_t *z) {
+    pthread_mutex_lock(&g_zsk_mutex);
+    int need = !z->keys || z->keys_stale;
+    pthread_mutex_unlock(&g_zsk_mutex);
+    return need ? zone_dnssec_reload(z) : KEY_OK;
+}
+static int zone_keys_bad(zone_entry_t *z) {
+    pthread_mutex_lock(&g_zsk_mutex);
+    int bad = z->keys && z->keys->bad;
+    pthread_mutex_unlock(&g_zsk_mutex);
+    return bad;
+}
+
+/* What to do at startup when a zone's keys cannot be read: 1 = serve the other
+ * zones and answer SERVFAIL for this one, 0 = do not start (the default).
+ * config:zone:<z>:dnssec_key_error overrides config:dnssec_key_error; env
+ * DNS_DNSSEC_KEY_ERROR overrides both. Anything unclear means "exit". */
+static int zone_key_error_servfail(const char *zone) {
+    char k[360], v[32] = "";
+    int got = 1;
+    sandbox_env_override(v, sizeof(v), "DNS_DNSSEC_KEY_ERROR");
+    if (!v[0]) {
+        snprintf(k, sizeof(k), "config:zone:%.255s:dnssec_key_error", zone);
+        got = vk_get3(k, v, sizeof(v));
+        if (got == 0 || (got == 1 && !v[0]))
+            got = vk_get3("config:dnssec_key_error", v, sizeof(v));
+    }
+    if (got == 1 && strcasecmp(v, "servfail") == 0)
+        return 1;
+    if (got < 0 || (got == 1 && v[0] && strcasecmp(v, "exit") != 0))
+        dns_log(LOG_ERR, "[DNSSEC] %s: dnssec_key_error %s — using \"exit\"\n", zone,
+                got < 0 ? "cannot be read" : "is neither exit nor servfail");
+    return 0;
+}
+
+/* Startup gate, after the first load of every zone's keys. 0 = go on. */
+#define KEY_RETRY_SECS 30
+static int dnssec_startup_gate(void) {
+    int fatal = 0;
+    for (int i = 0; i < g_zone_count; i++) {
+        zone_entry_t *z = &g_zones[i];
+        if (!z->active || !zone_keys_bad(z))
+            continue;
+        /* Valkey may still be loading its data; a damaged key will not improve */
+        int rc = zone_dnssec_ensure(z);
+        for (int t = 0; rc == KEY_UNKNOWN && t < KEY_RETRY_SECS; t += 2) {
+            sleep(2);
+            rc = zone_dnssec_ensure(z);
+        }
+        if (rc >= 0)
+            continue;
+        if (zone_key_error_servfail(z->name)) {
+            dns_log(LOG_ERR, "[DNSSEC] %s: starting without its keys (dnssec_key_error=servfail)\n",
+                    z->name);
+            continue;
+        }
+        dns_log(LOG_ERR,
+                "[DNSSEC] FATAL: the keys of %s cannot be read — not starting. Fix the key named "
+                "above, or set config:dnssec_key_error to servfail to serve the other zones\n",
+                z->name);
+        fatal = 1;
+    }
+    return fatal ? -1 : 0;
+}
+
+/* ==========================================================================
+ * ZSK rollover engine (RFC 6781 §4.1.1.1 Pre-Publish)
+ *
+ * publish:  DNSKEY = {current, next}, RRSIGs by current.  Held long enough for
+ *           the old DNSKEY RRset to expire from caches (rollover_publish_hold,
+ *           ~ DNSKEY TTL) so every validator sees `next` before it is used.
+ * commit:   DNSKEY = {current, next}, RRSIGs by next.  Held long enough for
+ *           RRSIGs made by `current` to expire from caches (rollover_commit_hold
+ *           ~ max record TTL) so no validator still needs `current`.
+ * finish:   promote next -> current, drop the old key, rollover over.
+ * At no point is an in-use key absent from the published DNSKEY RRset.
+ * ======================================================================= */
+static uint32_t serial_bump(zone_entry_t *z);
 
 /* Read a rollover timing knob: per-zone config:zone:<z>:<suffix> overrides the
  * global config:<suffix>, else the default. */
@@ -4340,8 +4544,8 @@ static void rollover_start(zone_entry_t *z) {
     snprintf(st, sizeof(st), "publish|%lld", (long long) time(NULL));
     /* ADR-004: both next-keys, the phase marker, and the serial bump commit
      * as one atomic unit — no reader ever sees a phase change without the
-     * keys it refers to (or vice versa). The read-back below (zone_rollover_
-     * load) moves to after commit, since a read inside a MULTI cannot see
+     * keys it refers to (or vice versa). The read-back below (zone_dnssec_
+     * reload) moves to after commit, since a read inside a MULTI cannot see
      * its own not-yet-executed queued writes. */
     pthread_mutex_lock(&g_vk_mutex);
     if (valkey_ensure(&vk) < 0) {
@@ -4358,15 +4562,19 @@ static void rollover_start(zone_entry_t *z) {
     vkc_reply_t out[4];
     int ok = vkc_txn_commit(&t, out) == 4;
     pthread_mutex_unlock(&g_vk_mutex);
+    OPENSSL_cleanse(pem1, sizeof(pem1));
+    OPENSSL_cleanse(pem2, sizeof(pem2));
     if (!ok) {
         dns_log(LOG_ERR, "[Rollover] %s: start transaction failed — not started\n", z->name);
         return;
     }
-    zone_rollover_load(z); /* bring the next keys + phase into memory */
+    zone_dnssec_reload(z); /* bring the next keys + phase into memory */
     serial_bump_txn_apply(z, &out[3]);
     notify_send();
+    zone_keys_t *tk = zone_keys_get(z);
     dns_log(LOG_NOTICE, "[Rollover] %s: started — publish (new ZSK tags %u/%u)\n", z->name,
-            z->zsk_next_tag, z->zsk_ed_next_tag);
+            tk->zsk_next_tag, tk->zsk_ed_next_tag);
+    zone_keys_put(tk);
 }
 
 /* publish -> commit: keep both keys published, switch the signer to `next`. */
@@ -4392,11 +4600,13 @@ static void rollover_to_commit(zone_entry_t *z) {
         dns_log(LOG_ERR, "[Rollover] %s: commit-phase transaction failed\n", z->name);
         return;
     }
-    zone_rollover_load(z);
+    zone_dnssec_reload(z);
     serial_bump_txn_apply(z, &out[1]);
     notify_send();
+    zone_keys_t *tk = zone_keys_get(z);
     dns_log(LOG_NOTICE, "[Rollover] %s: commit — now signing with ZSK tags %u/%u\n", z->name,
-            z->zsk_next_tag, z->zsk_ed_next_tag);
+            tk->zsk_next_tag, tk->zsk_ed_next_tag);
+    zone_keys_put(tk);
 }
 
 /* commit -> done: promote `next` to current, drop the retired key. */
@@ -4404,11 +4614,23 @@ static void rollover_finish(zone_entry_t *z) {
     char k1[360], k2[360], k3[360], pem1[MAX_PEM] = "", pem2[MAX_PEM] = "";
     snprintf(k1, sizeof(k1), "dnssec:%.255s:zsk_next", z->name);
     snprintf(k2, sizeof(k2), "dnssec:%.255s:zsk_ed25519_next", z->name);
-    /* Pre-checks: read the two incoming keys (outside the transaction — a
-     * read cannot see its own not-yet-committed writes anyway, and these
-     * decide WHAT to write, same as every other pre-check in this pass). */
-    int have1 = vk_get(k1, pem1, sizeof(pem1)) && pem1[0];
-    int have2 = vk_get(k2, pem2, sizeof(pem2)) && pem2[0];
+    /* Read both incoming keys first. If either is not there and usable, change
+     * nothing and try again on the next tick: going on would delete the only copy
+     * of the key the zone is moving to (CSA-KEY-001). */
+    uint16_t pt1, pt2;
+    EVP_PKEY *p1 = NULL, *p2 = NULL;
+    int usable = vk_get3(k1, pem1, sizeof(pem1)) == 1 && vk_get3(k2, pem2, sizeof(pem2)) == 1 &&
+                 (p1 = dnssec_parse_pem(pem1, DNS_ALG_ECDSAP256SHA256, 0, &pt1)) != NULL &&
+                 (p2 = dnssec_parse_pem(pem2, DNS_ALG_ED25519, 0, &pt2)) != NULL;
+    EVP_PKEY_free(p1);
+    EVP_PKEY_free(p2);
+    if (!usable) {
+        OPENSSL_cleanse(pem1, sizeof(pem1));
+        OPENSSL_cleanse(pem2, sizeof(pem2));
+        dns_log(LOG_ERR, "[Rollover] %s: incoming ZSK cannot be read — not finished, will retry\n",
+                z->name);
+        return;
+    }
     char ck1[360], ck2[360];
     snprintf(ck1, sizeof(ck1), "dnssec:%.255s:zsk", z->name);
     snprintf(ck2, sizeof(ck2), "dnssec:%.255s:zsk_ed25519", z->name);
@@ -4425,16 +4647,12 @@ static void rollover_finish(zone_entry_t *z) {
     vkc_txn_t t;
     vkc_txn_begin(&t, &vk);
     int n = 0;
-    if (have1) {
-        vkc_txn_queue(&t, 3, "SET", ck1, pem1);
-        n++;
-    }
+    vkc_txn_queue(&t, 3, "SET", ck1, pem1);
+    n++;
     vkc_txn_queue(&t, 2, "DEL", k1);
     n++;
-    if (have2) {
-        vkc_txn_queue(&t, 3, "SET", ck2, pem2);
-        n++;
-    }
+    vkc_txn_queue(&t, 3, "SET", ck2, pem2);
+    n++;
     vkc_txn_queue(&t, 2, "DEL", k2);
     n++;
     vkc_txn_queue(&t, 2, "DEL", k3);
@@ -4446,6 +4664,8 @@ static void rollover_finish(zone_entry_t *z) {
     vkc_reply_t out[8];
     int ok = vkc_txn_commit(&t, out) == n;
     pthread_mutex_unlock(&g_vk_mutex);
+    OPENSSL_cleanse(pem1, sizeof(pem1));
+    OPENSSL_cleanse(pem2, sizeof(pem2));
     if (!ok) {
         dns_log(LOG_ERR, "[Rollover] %s: finish transaction failed\n", z->name);
         return;
@@ -4453,8 +4673,10 @@ static void rollover_finish(zone_entry_t *z) {
     zone_dnssec_reload(z); /* current = promoted key; next/phase cleared */
     serial_bump_txn_apply(z, &out[n - 1]);
     notify_send();
-    dns_log(LOG_NOTICE, "[Rollover] %s: complete — active ZSK tags %u/%u\n", z->name, z->zsk_tag,
-            z->zsk_ed_tag);
+    zone_keys_t *tk = zone_keys_get(z);
+    dns_log(LOG_NOTICE, "[Rollover] %s: complete — active ZSK tags %u/%u\n", z->name, tk->zsk_tag,
+            tk->zsk_ed_tag);
+    zone_keys_put(tk);
 }
 
 /* ==========================================================================
@@ -4504,11 +4726,13 @@ static void ksk_rollover_start(zone_entry_t *z) {
     vkc_reply_t out[4];
     int ok = vkc_txn_commit(&t, out) == 4;
     pthread_mutex_unlock(&g_vk_mutex);
+    OPENSSL_cleanse(pem1, sizeof(pem1));
+    OPENSSL_cleanse(pem2, sizeof(pem2));
     if (!ok) {
         dns_log(LOG_ERR, "[Rollover] %s: KSK start transaction failed\n", z->name);
         return;
     }
-    zone_rollover_load(z); /* bring the next KSK set + phase into memory */
+    zone_dnssec_reload(z); /* bring the next KSK set + phase into memory */
     serial_bump_txn_apply(z, &out[3]);
     notify_send();
     /* RFC 9859: tell a configured parent (registry/registrar) directly rather
@@ -4516,9 +4740,11 @@ static void ksk_rollover_start(zone_entry_t *z) {
      * just changed from {old} to {old, new}. */
     notify_parent(z, DNS_TYPE_CDS);
     notify_parent(z, DNS_TYPE_CDNSKEY);
+    zone_keys_t *tk = zone_keys_get(z);
     dns_log(LOG_NOTICE,
             "[Rollover] %s: KSK started — double (new KSK tags %u/%u); CDS/CDNSKEY = {old, new}\n",
-            z->name, z->ksk_next_tag, z->ksk_ed_next_tag);
+            z->name, tk->ksk_next_tag, tk->ksk_ed_next_tag);
+    zone_keys_put(tk);
 }
 
 /* double -> retire: keep both KSKs published and double-signing, but advertise
@@ -4544,7 +4770,7 @@ static void ksk_rollover_to_retire(zone_entry_t *z) {
         dns_log(LOG_ERR, "[Rollover] %s: KSK retire transaction failed\n", z->name);
         return;
     }
-    zone_rollover_load(z);
+    zone_dnssec_reload(z);
     serial_bump_txn_apply(z, &out[1]);
     notify_send();
     /* RFC 9859: CDS/CDNSKEY just shrank to {new} — tell the parent to re-pull. */
@@ -4559,8 +4785,23 @@ static void ksk_rollover_finish(zone_entry_t *z) {
     char k1[360], k2[360], k3[360], pem1[MAX_PEM] = "", pem2[MAX_PEM] = "";
     snprintf(k1, sizeof(k1), "dnssec:%.255s:ksk_next", z->name);
     snprintf(k2, sizeof(k2), "dnssec:%.255s:ksk_ed25519_next", z->name);
-    int have1 = vk_get(k1, pem1, sizeof(pem1)) && pem1[0];
-    int have2 = vk_get(k2, pem2, sizeof(pem2)) && pem2[0];
+    /* Read both incoming keys first. If either is not there and usable, change
+     * nothing and try again on the next tick: going on would delete the only copy
+     * of the key the zone is moving to (CSA-KEY-001). */
+    uint16_t pt1, pt2;
+    EVP_PKEY *p1 = NULL, *p2 = NULL;
+    int usable = vk_get3(k1, pem1, sizeof(pem1)) == 1 && vk_get3(k2, pem2, sizeof(pem2)) == 1 &&
+                 (p1 = dnssec_parse_pem(pem1, DNS_ALG_ECDSAP256SHA256, 1, &pt1)) != NULL &&
+                 (p2 = dnssec_parse_pem(pem2, DNS_ALG_ED25519, 1, &pt2)) != NULL;
+    EVP_PKEY_free(p1);
+    EVP_PKEY_free(p2);
+    if (!usable) {
+        OPENSSL_cleanse(pem1, sizeof(pem1));
+        OPENSSL_cleanse(pem2, sizeof(pem2));
+        dns_log(LOG_ERR, "[Rollover] %s: incoming KSK cannot be read — not finished, will retry\n",
+                z->name);
+        return;
+    }
     char ck1[360], ck2[360];
     snprintf(ck1, sizeof(ck1), "dnssec:%.255s:ksk", z->name);
     snprintf(ck2, sizeof(ck2), "dnssec:%.255s:ksk_ed25519", z->name);
@@ -4577,16 +4818,12 @@ static void ksk_rollover_finish(zone_entry_t *z) {
     vkc_txn_t t;
     vkc_txn_begin(&t, &vk);
     int n = 0;
-    if (have1) {
-        vkc_txn_queue(&t, 3, "SET", ck1, pem1);
-        n++;
-    }
+    vkc_txn_queue(&t, 3, "SET", ck1, pem1);
+    n++;
     vkc_txn_queue(&t, 2, "DEL", k1);
     n++;
-    if (have2) {
-        vkc_txn_queue(&t, 3, "SET", ck2, pem2);
-        n++;
-    }
+    vkc_txn_queue(&t, 3, "SET", ck2, pem2);
+    n++;
     vkc_txn_queue(&t, 2, "DEL", k2);
     n++;
     vkc_txn_queue(&t, 2, "DEL", k3);
@@ -4598,6 +4835,8 @@ static void ksk_rollover_finish(zone_entry_t *z) {
     vkc_reply_t out[8];
     int ok = vkc_txn_commit(&t, out) == n;
     pthread_mutex_unlock(&g_vk_mutex);
+    OPENSSL_cleanse(pem1, sizeof(pem1));
+    OPENSSL_cleanse(pem2, sizeof(pem2));
     if (!ok) {
         dns_log(LOG_ERR, "[Rollover] %s: KSK finish transaction failed\n", z->name);
         return;
@@ -4605,8 +4844,10 @@ static void ksk_rollover_finish(zone_entry_t *z) {
     zone_dnssec_reload(z); /* current = promoted KSK; next/phase cleared */
     serial_bump_txn_apply(z, &out[n - 1]);
     notify_send();
+    zone_keys_t *tk = zone_keys_get(z);
     dns_log(LOG_NOTICE, "[Rollover] %s: KSK complete — active KSK tags %u/%u\n", z->name,
-            z->ksk_tag, z->ksk_ed_tag);
+            tk->ksk_tag, tk->ksk_ed_tag);
+    zone_keys_put(tk);
 }
 
 /* Drive each zone's rollover state machine one step (time- and request-based). */
@@ -4619,10 +4860,12 @@ static void rollover_tick(void) {
         zone_entry_t *z = &g_zones[i];
         if (!z->active)
             continue; /* deprovisioned catalog member — no key rollover */
-        pthread_mutex_lock(&g_zsk_mutex);
-        int phase = z->roll_phase;
-        time_t since = z->roll_since, created = z->zsk_created;
-        pthread_mutex_unlock(&g_zsk_mutex);
+        if (zone_dnssec_ensure(z) < 0)
+            continue; /* keys unreadable: this was the retry */
+        zone_keys_t *zk = zone_keys_get(z);
+        int phase = zk->roll_phase;
+        time_t since = zk->roll_since, created = zk->zsk_created;
+        zone_keys_put(zk);
         if (phase == ROLL_NONE) {
             /* Manual request: control plane sets a new value at
              * config:zone:<z>:zsk_rollover_request; dnsd records the last value
@@ -4631,7 +4874,8 @@ static void rollover_tick(void) {
             long req = roll_cfg(z->name, "zsk_rollover_request", 0);
             char sk[360], sv[64] = "";
             snprintf(sk, sizeof(sk), "dnssec:%.255s:zsk_rollover_seen", z->name);
-            vk_get(sk, sv, sizeof(sv));
+            if (vk_get3(sk, sv, sizeof(sv)) < 0)
+                continue; /* cannot tell whether this request was already done */
             long seen = sv[0] ? atol(sv) : 0;
             int manual = (req > 0 && req != seen);
             long validity = roll_cfg(z->name, "zsk_validity", 0); /* 0 = no auto-roll */
@@ -4654,16 +4898,17 @@ static void rollover_tick(void) {
 
         /* KSK rollover (RFC 6781 §4.1.2). Independent of the ZSK roll, but we do
          * not *start* one while a ZSK roll is mid-flight, to limit DNSKEY churn. */
-        pthread_mutex_lock(&g_zsk_mutex);
-        int kphase = z->ksk_roll_phase;
-        time_t ksince = z->ksk_roll_since, kcreated = z->ksk_created;
-        int zsk_idle = (z->roll_phase == ROLL_NONE);
-        pthread_mutex_unlock(&g_zsk_mutex);
+        zk = zone_keys_get(z);
+        int kphase = zk->ksk_roll_phase;
+        time_t ksince = zk->ksk_roll_since, kcreated = zk->ksk_created;
+        int zsk_idle = (zk->roll_phase == ROLL_NONE);
+        zone_keys_put(zk);
         if (kphase == KROLL_NONE) {
             long req = roll_cfg(z->name, "ksk_rollover_request", 0);
             char sk[360], sv[64] = "";
             snprintf(sk, sizeof(sk), "dnssec:%.255s:ksk_rollover_seen", z->name);
-            vk_get(sk, sv, sizeof(sv));
+            if (vk_get3(sk, sv, sizeof(sv)) < 0)
+                continue; /* cannot tell whether this request was already done */
             long seen = sv[0] ? atol(sv) : 0;
             int manual = (req > 0 && req != seen);
             long validity = roll_cfg(z->name, "ksk_validity", 0); /* 0 = no auto-roll */
@@ -4703,24 +4948,36 @@ static void *rollover_thread(void *arg) {
 /* Per-zone NSEC3 / denial config (config:zone:<z>:*), defaulting to the legacy
  * global config:* values which seed the primary zone. */
 static void zone_apply_config(zone_entry_t *z) {
-    z->nsec3_iters = g_nsec3_iters;
-    safe_strcpy(z->nsec3_salt, g_nsec3_salt, sizeof(z->nsec3_salt));
-    z->dnssec_use_nsec3 = g_dnssec_use_nsec3;
-    if (strcasecmp(z->name, g_zone_name) == 0)
-        return; /* primary zone uses the global config as-is */
-    char k[320], v[128];
-    snprintf(k, sizeof(k), "config:zone:%s:nsec3_iters", z->name);
-    if (vk_get(k, v, sizeof(v)) && v[0])
-        z->nsec3_iters = atoi(v);
-    snprintf(k, sizeof(k), "config:zone:%s:nsec3_salt", z->name);
-    if (vk_get(k, v, sizeof(v)))
-        safe_strcpy(z->nsec3_salt, v, sizeof(z->nsec3_salt));
-    snprintf(k, sizeof(k), "config:zone:%s:dnssec_nsec_mode", z->name);
-    if (vk_get(k, v, sizeof(v)) && v[0])
-        z->dnssec_use_nsec3 = (strcasecmp(v, "nsec") == 0) ? 0 : 1;
-    snprintf(k, sizeof(k), "config:zone:%s:soa_ttl", z->name);
-    if (vk_get(k, v, sizeof(v)) && v[0])
-        z->soa_ttl = (uint32_t) strtoul(v, NULL, 10);
+    /* CSA-CONC-002: work out the final values first and write only what changes.
+     * Queries read these without a lock; writing the global value and then the
+     * zone's own let them see the wrong one on every config reload. */
+    int iters = g_nsec3_iters, use3 = g_dnssec_use_nsec3;
+    char salt[sizeof(z->nsec3_salt)];
+    safe_strcpy(salt, g_nsec3_salt, sizeof(salt));
+    if (strcasecmp(z->name, g_zone_name) != 0) { /* the primary uses the globals as-is */
+        char k[320], v[128];
+        snprintf(k, sizeof(k), "config:zone:%s:nsec3_iters", z->name);
+        if (vk_get(k, v, sizeof(v)) && v[0])
+            iters = atoi(v);
+        snprintf(k, sizeof(k), "config:zone:%s:nsec3_salt", z->name);
+        if (vk_get(k, v, sizeof(v)))
+            safe_strcpy(salt, v, sizeof(salt));
+        snprintf(k, sizeof(k), "config:zone:%s:dnssec_nsec_mode", z->name);
+        if (vk_get(k, v, sizeof(v)) && v[0])
+            use3 = (strcasecmp(v, "nsec") == 0) ? 0 : 1;
+        snprintf(k, sizeof(k), "config:zone:%s:soa_ttl", z->name);
+        if (vk_get(k, v, sizeof(v)) && v[0]) {
+            uint32_t ttl = (uint32_t) strtoul(v, NULL, 10);
+            if (z->soa_ttl != ttl)
+                z->soa_ttl = ttl;
+        }
+    }
+    if (z->nsec3_iters != iters)
+        z->nsec3_iters = iters;
+    if (strcmp(z->nsec3_salt, salt) != 0)
+        safe_strcpy(z->nsec3_salt, salt, sizeof(z->nsec3_salt));
+    if (z->dnssec_use_nsec3 != use3)
+        z->dnssec_use_nsec3 = use3;
 }
 /* Seed/refresh the primary zone (config:zone_name) from the legacy global
  * config:* values, so a single-zone deployment with no zone_table:* entry still
@@ -4743,8 +5000,7 @@ static void zones_post_load(void) {
         if (!g_zones[i].active)
             continue; /* deprovisioned catalog member — leave its keys untouched */
         zone_apply_config(&g_zones[i]);
-        if (!g_zones[i].zsk && !g_zones[i].zsk_ed && !g_zones[i].ksk && !g_zones[i].ksk_ed)
-            zone_dnssec_init(&g_zones[i]);
+        zone_dnssec_ensure(&g_zones[i]);
         zonemd_seed_if_stale(&g_zones[i]);
     }
 }
@@ -4893,8 +5149,7 @@ static int catalog_provision_member(const char *cat, const char *member,
     g_zones[idx].active = 1;
     pthread_mutex_unlock(&g_zones_mutex);
     zone_apply_config(&g_zones[idx]);
-    if (!g_zones[idx].zsk && !g_zones[idx].zsk_ed && !g_zones[idx].ksk && !g_zones[idx].ksk_ed)
-        zone_dnssec_init(&g_zones[idx]);
+    zone_dnssec_ensure(&g_zones[idx]);
     dns_log(LOG_NOTICE, "[Catalog] %s: provisioned member zone %s\n", cat, member);
     return idx;
 }
@@ -6148,23 +6403,21 @@ static int rrset_flush(uint8_t *resp, int off, int resp_len) {
         return off;
     /* During a rollover's commit phase the incoming ("next") ZSK set is the
      * active signer (RFC 6781 Pre-Publish); otherwise the current set signs. */
-    int use_next = (t_zone->roll_phase == ROLL_COMMIT && t_zone->zsk_next);
+    int use_next = (t_keys->roll_phase == ROLL_COMMIT && t_keys->zsk_next);
     const uint8_t *rds[RRSET_SIGN_MAX];
     for (int i = 0; i < t_pend.n; i++)
         rds[i] = t_pend.rd[i];
     STAT_INC(g_stat_signed);
     for (int k = 0; k < 2; k++) { /* ECDSA P-256 (alg 13), then Ed25519 (alg 15) */
-        pthread_mutex_lock(&g_zsk_mutex);
         EVP_PKEY *zsk;
         uint16_t tag;
         if (k == 0) {
-            zsk = use_next ? t_zone->zsk_next : t_zone->zsk;
-            tag = use_next ? t_zone->zsk_next_tag : t_zone->zsk_tag;
+            zsk = use_next ? t_keys->zsk_next : t_keys->zsk;
+            tag = use_next ? t_keys->zsk_next_tag : t_keys->zsk_tag;
         } else {
-            zsk = use_next ? t_zone->zsk_ed_next : t_zone->zsk_ed;
-            tag = use_next ? t_zone->zsk_ed_next_tag : t_zone->zsk_ed_tag;
+            zsk = use_next ? t_keys->zsk_ed_next : t_keys->zsk_ed;
+            tag = use_next ? t_keys->zsk_ed_next_tag : t_keys->zsk_ed_tag;
         }
-        pthread_mutex_unlock(&g_zsk_mutex);
         if (!zsk)
             continue;
         uint8_t sig[512];
@@ -6192,7 +6445,7 @@ static int emit_rr(uint8_t *resp, int off, int resp_len, const char *name, uint1
     if (((type == DNS_TYPE_A && rdlen == 4) || (type == DNS_TYPE_AAAA && rdlen == 16)) &&
         pol_addr_hidden(type, rdata))
         return off;
-    int sign = dnssec_ok && t_zone && t_zone->zsk;
+    int sign = dnssec_ok && t_zone && t_keys->zsk;
     /* Close the pending RRset unless this RR belongs to it. */
     if (t_pend.active &&
         (!sign || t_pend.counter != answers || t_pend.type != type ||
@@ -7007,9 +7260,9 @@ static int name_types_present(const char *name, uint16_t *types, int max, int *e
     static_types_at(name, types, &n, max);
     if (t_zone && streq_ci(name, t_zone->name)) {
         types_add(types, &n, max, DNS_TYPE_SOA);
-        if (t_zone->zsk)
+        if (t_keys->zsk)
             types_add(types, &n, max, DNS_TYPE_DNSKEY);
-        if (t_zone->ksk) {
+        if (t_keys->ksk) {
             types_add(types, &n, max, DNS_TYPE_CDS);
             types_add(types, &n, max, DNS_TYPE_CDNSKEY);
         }
@@ -7259,7 +7512,7 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
         return -1;
     compress_reset();
     t_pend.active = 0;
-    t_zone = NULL; /* selected after the qname is parsed (see below) */
+    zone_select(NULL); /* selected after the qname is parsed (see below) */
     const dns_hdr_t *qh = (const dns_hdr_t *) query;
     dns_hdr_t *rh = (dns_hdr_t *) resp;
     /* RFC 9619 / 2181: QDCOUNT must be 1 for QUERY */
@@ -7357,7 +7610,7 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
         /* Multi-zone: pick the most specific configured zone for this qname.
          * t_zone drives SOA, NSEC/NSEC3 and DNSSEC signing for the whole
          * response below. */
-        t_zone = zone_for_qname(qname);
+        zone_select(zone_for_qname(qname));
         int in_zone = (t_zone != NULL);
         if (pol_live_enabled()) {
             dnsd_policy_eval(qname, qtype, cip, is_tcp, &ei);
@@ -7421,6 +7674,13 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
         }
         return 12;
     }
+    /* The zone's keys cannot be read (CSA-KEY-001). Unsigned answers would look like
+     * an attack to a validator; SERVFAIL sends the resolver to another server. */
+    if (t_keys->bad) {
+        rh->flags = htons(DNS_QR | DNS_RCODE_SERVFAIL);
+        return dnsd_edns_opt(resp, off, resp_len, is_tcp, dnssec_ok, 0, &ei, cip, EDE_NOT_READY,
+                             "zone keys unavailable");
+    }
     int answers = 0, auth_count = 0, found = 0;
     int any_minimal = 0; /* RFC 8482: limit ANY responses */
     if (qtype == DNS_TYPE_ANY)
@@ -7432,7 +7692,7 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
         /* Signed only if this name also falls in a configured, keyed zone;
          * then the RFC 9824 rules apply (NOERROR unless CO). Otherwise it is
          * an unsigned, insecure answer and carries no NSEC/NSEC3 at all. */
-        int lsigned = dnssec_ok && t_zone && t_zone->zsk;
+        int lsigned = dnssec_ok && t_zone && t_keys->zsk;
         rh->flags = htons(DNS_QR | DNS_AA |
                           ((lsigned && !ei.co_bit) ? DNS_RCODE_NOERROR : DNS_RCODE_NXDOMAIN));
         off = add_soa_authority(resp, off, resp_len, dnssec_ok, &auth_count);
@@ -7449,25 +7709,25 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
         return off;
     }
     /* DNSSEC signing keys for the matched zone (NULL for locally-served zones). */
-    EVP_PKEY *g_zsk = t_zone ? t_zone->zsk : NULL;
-    EVP_PKEY *g_zsk_ed = t_zone ? t_zone->zsk_ed : NULL;
-    EVP_PKEY *g_ksk = t_zone ? t_zone->ksk : NULL;
-    EVP_PKEY *g_ksk_ed = t_zone ? t_zone->ksk_ed : NULL;
-    uint16_t g_ksk_tag = t_zone ? t_zone->ksk_tag : 0;
-    uint16_t g_ksk_ed_tag = t_zone ? t_zone->ksk_ed_tag : 0;
+    EVP_PKEY *g_zsk = t_keys->zsk;
+    EVP_PKEY *g_zsk_ed = t_keys->zsk_ed;
+    EVP_PKEY *g_ksk = t_keys->ksk;
+    EVP_PKEY *g_ksk_ed = t_keys->ksk_ed;
+    uint16_t g_ksk_tag = t_keys->ksk_tag;
+    uint16_t g_ksk_ed_tag = t_keys->ksk_ed_tag;
     /* Incoming ZSK set published during a rollover (NULL otherwise). */
-    int roll_active = (t_zone && t_zone->roll_phase != ROLL_NONE);
-    EVP_PKEY *g_zsk_next = roll_active ? t_zone->zsk_next : NULL;
-    EVP_PKEY *g_zsk_ed_next = roll_active ? t_zone->zsk_ed_next : NULL;
+    int roll_active = (t_keys->roll_phase != ROLL_NONE);
+    EVP_PKEY *g_zsk_next = roll_active ? t_keys->zsk_next : NULL;
+    EVP_PKEY *g_zsk_ed_next = roll_active ? t_keys->zsk_ed_next : NULL;
     /* Incoming KSK set during a KSK rollover (RFC 6781 §4.1.2 Double-Signature).
      * Published + double-signs the DNSKEY RRset throughout the roll. CDS/CDNSKEY
      * (and the apex DS answer) advertise the old KSK while phase != RETIRE and
      * the new KSK while phase != NONE — so DOUBLE = {old,new}, RETIRE = {new}. */
-    int ksk_phase = t_zone ? t_zone->ksk_roll_phase : KROLL_NONE;
-    EVP_PKEY *g_ksk_next = (ksk_phase != KROLL_NONE) ? t_zone->ksk_next : NULL;
-    EVP_PKEY *g_ksk_ed_next = (ksk_phase != KROLL_NONE) ? t_zone->ksk_ed_next : NULL;
-    uint16_t g_ksk_next_tag = t_zone ? t_zone->ksk_next_tag : 0;
-    uint16_t g_ksk_ed_next_tag = t_zone ? t_zone->ksk_ed_next_tag : 0;
+    int ksk_phase = t_keys->ksk_roll_phase;
+    EVP_PKEY *g_ksk_next = (ksk_phase != KROLL_NONE) ? t_keys->ksk_next : NULL;
+    EVP_PKEY *g_ksk_ed_next = (ksk_phase != KROLL_NONE) ? t_keys->ksk_ed_next : NULL;
+    uint16_t g_ksk_next_tag = t_keys->ksk_next_tag;
+    uint16_t g_ksk_ed_next_tag = t_keys->ksk_ed_next_tag;
     int cds_old = (ksk_phase != KROLL_RETIRE); /* advertise current KSK's DS */
     int cds_new = (ksk_phase != KROLL_NONE);   /* advertise incoming KSK's DS */
     if (t_pol.action == POL_NXDOMAIN || t_pol.action == POL_NODATA)
@@ -8203,7 +8463,7 @@ finish_answer:
                 }
                 np = kept;
             }
-            int signed_denial = dnssec_ok && t_zone && t_zone->zsk;
+            int signed_denial = dnssec_ok && t_zone && t_keys->zsk;
             uint16_t rcode = DNS_RCODE_NOERROR;
             if (!exists) {
                 /* RFC 9824 §5.1: a signed compact denial answers a nonexistent
@@ -9261,7 +9521,7 @@ static int handle_update(const uint8_t *pkt, int plen, uint8_t *resp, const clie
         }
     }
     int off = 12;
-    t_zone = NULL;
+    zone_select(NULL);
     for (int i = 0; i < ntohs(h->qdcount); i++) {
         char zn[256];
         int za = name_from_wire(pkt, plen, off, zn, sizeof(zn));
@@ -9271,7 +9531,7 @@ static int handle_update(const uint8_t *pkt, int plen, uint8_t *resp, const clie
          * it so all reads/writes below are scoped to it.  Reject if we are not
          * authoritative for that zone. */
         if (i == 0) {
-            t_zone = zone_for_qname(zn);
+            zone_select(zone_for_qname(zn));
             if (!t_zone || strcasecmp(t_zone->name, zn) != 0) {
                 dns_log(LOG_WARNING, "[UPDATE] Rejected: zone '%s' not authoritative here\n", zn);
                 rh->flags = htons(DNS_QR | DNS_OPCODE_UPDATE | DNS_RCODE_NOTZONE);
@@ -10059,9 +10319,9 @@ static int zonemd_compute(zone_entry_t *z, uint32_t serial, uint8_t *out_digest)
     /* ZSK DNSKEY RRset (ECDSA + Ed25519), TTL 3600 — matches the AXFR. */
     if (z) {
         uint8_t dkrd[68];
-        if (z->zsk && dnskey_rdata_ecdsa(z->zsk, dkrd, sizeof(dkrd)) > 0)
+        if (t_keys->zsk && dnskey_rdata_ecdsa(t_keys->zsk, dkrd, sizeof(dkrd)) > 0)
             zmd_add(&arr, &n, &cap, zname, DNS_TYPE_DNSKEY, 3600, dkrd, 68);
-        if (z->zsk_ed && dnskey_rdata_ed25519(z->zsk_ed, dkrd, sizeof(dkrd)) > 0)
+        if (t_keys->zsk_ed && dnskey_rdata_ed25519(t_keys->zsk_ed, dkrd, sizeof(dkrd)) > 0)
             zmd_add(&arr, &n, &cap, zname, DNS_TYPE_DNSKEY, 3600, dkrd, 36);
     }
     /* Sort canonically, then hash, suppressing duplicate RRs (RFC 8976 §3.3.1). */
@@ -10107,10 +10367,11 @@ static void zonemd_update(zone_entry_t *z, uint32_t new_serial) {
     if (roll_cfg(zname, "zonemd", 0) == 0)
         return; /* not enabled for this zone */
     zone_entry_t *saved = t_zone;
-    t_zone = z;
+    zone_select(z);
     uint8_t dg[ZONEMD_SHA384_LEN];
-    int dlen = zonemd_compute(z, new_serial, dg);
-    t_zone = saved;
+    /* no digest over a DNSKEY RRset we cannot read */
+    int dlen = t_keys->bad ? -1 : zonemd_compute(z, new_serial, dg);
+    zone_select(saved);
     if (dlen != ZONEMD_SHA384_LEN)
         return;
     uint8_t tlv[256];
@@ -11217,9 +11478,10 @@ static void *axfr_thread(void *arg) {
 
     /* Select the requested zone; all SOA/keys/static records below are scoped
      * to t_zone.  Refuse if we are not authoritative for it. */
-    t_zone = zone_for_qname(c.zone);
+    zone_select(zone_for_qname(c.zone));
     const char *allow = (t_zone && t_zone->axfr_allow[0]) ? t_zone->axfr_allow : g_axfr_allow;
-    if (!t_zone || g_tsig_secret_invalid || !axfr_ip_allowed(&c.addr, allow)) {
+    /* a zone without its keys would go out unsigned: the secondary keeps its copy */
+    if (!t_zone || t_keys->bad || g_tsig_secret_invalid || !axfr_ip_allowed(&c.addr, allow)) {
         dns_log(LOG_ERR, "[AXFR] REFUSED %s for %s\n", cip, c.zone);
         /* Send REFUSED response */
         uint8_t ref[12] = {0};
@@ -11472,8 +11734,8 @@ static void *axfr_thread(void *arg) {
     /* Send DNSKEY records */
     {
         uint8_t dkrd[68];
-        EVP_PKEY *g_zsk = t_zone->zsk;
-        EVP_PKEY *g_zsk_ed = t_zone->zsk_ed;
+        EVP_PKEY *g_zsk = t_keys->zsk;
+        EVP_PKEY *g_zsk_ed = t_keys->zsk_ed;
         if (g_zsk && dnskey_rdata_ecdsa(g_zsk, dkrd, sizeof(dkrd)) > 0) {
             uint8_t mb[BUF_SIZE];
             compress_reset();
@@ -11522,6 +11784,7 @@ static void *axfr_thread(void *arg) {
     dns_log(LOG_NOTICE, "[AXFR] Complete to %s\n", cip);
     STAT_INC(g_stat_axfr);
 done:
+    zone_select(NULL);
     if (c.ssl) {
         SSL_shutdown(c.ssl);
         SSL_free(c.ssl);
@@ -11777,7 +12040,7 @@ static void notify_send(void) {
     int n = g_zone_count;
     pthread_mutex_unlock(&g_zones_mutex);
     for (int i = 0; i < n; i++) {
-        if (g_zones[i].notify_targets[0])
+        if (g_zones[i].notify_targets[0] && !zone_keys_bad(&g_zones[i]))
             notify_zone(g_zones[i].name, g_zones[i].notify_targets);
     }
     /* Fallback: legacy single-zone notify config if no per-zone targets set. */
@@ -11791,6 +12054,10 @@ static void notify_one_zone(const char *zname) {
     pthread_mutex_lock(&g_zones_mutex);
     for (int i = 0; i < g_zone_count; i++)
         if (strcasecmp(g_zones[i].name, zname) == 0) {
+            if (zone_keys_bad(&g_zones[i])) {
+                pthread_mutex_unlock(&g_zones_mutex);
+                return;
+            }
             safe_strcpy(targets, g_zones[i].notify_targets, sizeof(targets));
             break;
         }
@@ -12306,8 +12573,8 @@ static void *srp_sweeper_thread(void *arg) {
 /* ==========================================================================
  * DNS packet dispatch (shared by UDP / DoT / DoH)
  * ======================================================================= */
-static int dns_process(const uint8_t *pkt, int plen, uint8_t *resp, int resp_len, int is_tcp,
-                       const client_addr_t *cip) {
+static int dns_process_inner(const uint8_t *pkt, int plen, uint8_t *resp, int resp_len, int is_tcp,
+                             const client_addr_t *cip) {
     if (plen < 12)
         return -1;
     const dns_hdr_t *h = (const dns_hdr_t *) pkt;
@@ -12376,6 +12643,14 @@ static int dns_process(const uint8_t *pkt, int plen, uint8_t *resp, int resp_len
     rh->flags = htons(DNS_QR | DNS_RCODE_NOTIMP);
     rh->qdcount = rh->ancount = rh->nscount = rh->arcount = 0;
     return 12;
+}
+/* Releases the request's zone keys when the reply is built, so a retired key is
+ * not kept alive by an idle or finished thread. */
+static int dns_process(const uint8_t *pkt, int plen, uint8_t *resp, int resp_len, int is_tcp,
+                       const client_addr_t *cip) {
+    int rc = dns_process_inner(pkt, plen, resp, resp_len, is_tcp, cip);
+    zone_select(NULL);
+    return rc;
 }
 
 /* ==========================================================================
@@ -12803,6 +13078,20 @@ static void handle_metrics(int fd) {
              (unsigned long long) lbd, g_lb_health_enabled ? 1 : 0, (unsigned long long) tcr,
              atomic_load(&g_tcp_conns));
     size_t used = strlen(body);
+    int head = snprintf(body + used, sizeof(body) - used,
+                        "# HELP dnssec_key_error Zones answering SERVFAIL: keys unreadable\n"
+                        "# TYPE dnssec_key_error gauge\n");
+    if (head > 0 && (size_t) head < sizeof(body) - used)
+        used += (size_t) head;
+    for (int i = 0; i < g_zone_count; i++) {
+        if (!g_zones[i].active)
+            continue;
+        int n = snprintf(body + used, sizeof(body) - used, "dnssec_key_error{zone=\"%s\"} %d\n",
+                         g_zones[i].name, zone_keys_bad(&g_zones[i]));
+        if (n < 0 || (size_t) n >= sizeof(body) - used)
+            break;
+        used += (size_t) n;
+    }
     pol_live_metrics(body + used, sizeof(body) - used);
     metrics_send(fd, 200, "text/plain; version=0.0.4", body);
 }
@@ -12893,7 +13182,7 @@ static void fwd_handle(fwd_work_t *w) {
     if (rlen > 0 && pol_live_enabled()) {
         edns_info_t ei;
         edns_parse(w->pkt, w->plen, &ei);
-        t_zone = NULL;
+        zone_select(NULL);
         dnsd_policy_eval(qn, qt, &w->cip, 0, &ei);
         int after = name_from_wire(w->pkt, w->plen, 12, qn, sizeof(qn));
         if (dnsd_policy_blocks(&t_pol, 0))
@@ -13281,6 +13570,8 @@ int main(int argc, char **argv) {
 
     /* Phase 3: DNSSEC (both algorithms) */
     dnssec_init();
+    if (dnssec_startup_gate() != 0)
+        return 1;
 
     /* Phase 3b: Provision catalog-zone (RFC 9432) members before serving, so a
      * member zone is signed and answerable from the first query. */
@@ -13440,8 +13731,10 @@ int main(int argc, char **argv) {
     dns_log(LOG_INFO, "║  Valkey                                     %s:%d          ║\n",
             g_valkey_host, g_valkey_port);
     zone_entry_t *pz = zone_for_qname(g_zone_name);
-    uint16_t b_zsk = pz ? pz->zsk_tag : 0, b_zsk_ed = pz ? pz->zsk_ed_tag : 0;
-    uint16_t b_ksk = pz ? pz->ksk_tag : 0, b_ksk_ed = pz ? pz->ksk_ed_tag : 0;
+    zone_keys_t *pk = zone_keys_get(pz);
+    uint16_t b_zsk = pk->zsk_tag, b_zsk_ed = pk->zsk_ed_tag;
+    uint16_t b_ksk = pk->ksk_tag, b_ksk_ed = pk->ksk_ed_tag;
+    zone_keys_put(pk);
     dns_log(LOG_INFO, "║  Zones configured                           %-6d                 ║\n",
             g_zone_count);
     dns_log(LOG_INFO, "║  Primary zone                               %-20s       ║\n", g_zone_name);
@@ -13801,23 +14094,8 @@ int main(int argc, char **argv) {
     if (g_dot_ctx)
         SSL_CTX_free(g_dot_ctx);
     for (int zi = 0; zi < g_zone_count; zi++) {
-        zone_entry_t *z = &g_zones[zi];
-        if (z->zsk)
-            EVP_PKEY_free(z->zsk);
-        if (z->zsk_ed)
-            EVP_PKEY_free(z->zsk_ed);
-        if (z->ksk)
-            EVP_PKEY_free(z->ksk);
-        if (z->ksk_ed)
-            EVP_PKEY_free(z->ksk_ed);
-        if (z->zsk_next)
-            EVP_PKEY_free(z->zsk_next);
-        if (z->zsk_ed_next)
-            EVP_PKEY_free(z->zsk_ed_next);
-        if (z->ksk_next)
-            EVP_PKEY_free(z->ksk_next);
-        if (z->ksk_ed_next)
-            EVP_PKEY_free(z->ksk_ed_next);
+        zone_keys_put(g_zones[zi].keys);
+        g_zones[zi].keys = NULL;
     }
     if (g_syslog_enabled)
         closelog();

@@ -248,6 +248,23 @@ static int vk_get(const char *key, char *out, int olen) {
     safe_strcpy(out, r.str, olen);
     return 1;
 }
+/* GET that tells "no such key" from "cannot tell": 1 = value in out, 0 = Valkey
+ * says the key does not exist, -1 = unreachable or refused (CSA-KEY-001). */
+static int vk_get3(const char *key, char *out, int olen) {
+    vkc_reply_t r;
+    pthread_mutex_lock(&g_vk_mutex);
+    int rc = vkc_call_to(&vk, g_valkey_host, g_valkey_port, g_valkey_pass, 1, &r, 2, "GET", key);
+    pthread_mutex_unlock(&g_vk_mutex);
+    if (rc < 0)
+        return -1;
+    if (r.type == 4)
+        return 0;
+    if (r.type != 2 || strlen(r.str) >= (size_t) olen)
+        return -1;
+    safe_strcpy(out, r.str, (size_t) olen);
+    OPENSSL_cleanse(r.str, sizeof(r.str));
+    return 1;
+}
 static int vk_del(const char *key) {
     pthread_mutex_lock(&g_vk_mutex);
     if (vkc_ensure_to(&vk, g_valkey_host, g_valkey_port, g_valkey_pass) < 0) {
@@ -640,14 +657,25 @@ static int acme_account_key_ensure(void) {
     if (g_acme_key)
         return 0;
     char pem[MAX_PEM] = {0};
-    if (vk_get("acme:account_key", pem, sizeof(pem)) && strlen(pem) > 10) {
+    int got = vk_get3("acme:account_key", pem, sizeof(pem));
+    if (got == 1) {
+        static char nopass[1] = ""; /* an encrypted PEM fails instead of prompting */
         BIO *b = BIO_new_mem_buf(pem, -1);
-        g_acme_key = b ? PEM_read_bio_PrivateKey(b, NULL, NULL, NULL) : NULL;
+        g_acme_key = b ? PEM_read_bio_PrivateKey(b, NULL, NULL, nopass) : NULL;
         BIO_free(b);
     }
     OPENSSL_cleanse(pem, sizeof(pem));
     if (g_acme_key)
         return 0;
+    /* Only a key that does not exist is created. Replacing one that merely could
+     * not be read would lose the ACME account (CSA-KEY-001). */
+    if (got != 0) {
+        dns_log(LOG_ERR,
+                got < 0 ? "[ACME] cannot read acme:account_key from Valkey — not creating another\n"
+                        : "[ACME] acme:account_key is not a usable private key — left as it is; "
+                          "restore it, or delete it to register a new account\n");
+        return -1;
+    }
     EVP_PKEY_CTX *kctx = EVP_PKEY_CTX_new_id(EVP_PKEY_EC, NULL);
     if (!kctx || EVP_PKEY_keygen_init(kctx) != 1 ||
         EVP_PKEY_CTX_set_ec_paramgen_curve_nid(kctx, NID_X9_62_prime256v1) != 1 ||
@@ -1935,10 +1963,13 @@ static int est_needs_renewal(void) {
 }
 
 /* ── Config + main loop ──────────────────────────────────────────────────── */
-static void load_config(void) {
+/* Must run before the first Valkey command, the schema gate included. */
+static void valkey_env_load(void) {
     safe_strcpy(g_valkey_host, cfgenv("DNS_VALKEY_HOST", "127.0.0.1"), sizeof(g_valkey_host));
     g_valkey_port = atoi(cfgenv("DNS_VALKEY_PORT", "6379"));
     safe_strcpy(g_valkey_pass, cfgenv("DNS_VALKEY_PASSWORD", ""), sizeof(g_valkey_pass));
+}
+static void load_config(void) {
     char val[512];
     if (vk_get("config:acme_domain", val, sizeof(val)) && val[0])
         safe_strcpy(g_acme_domain, val, sizeof(g_acme_domain));
@@ -2094,6 +2125,7 @@ int main(int argc, char **argv) {
     /* est_cacerts is exercised on demand only; reference it so a build with
      * the function unused still compiles clean under -Wall. */
     (void) est_cacerts;
+    valkey_env_load();
     if (schema_gate() != 0)
         return 1;
     /* No thread exists yet; the tls-alpn-01 accept thread is created later

@@ -636,6 +636,14 @@ jobs:
           DNS_VALKEY_PORT: 6379
         run: make check-reload-tsan OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
+      - name: Unreadable DNSSEC keys are never overwritten (CSA-KEY-001)
+        if: ${{ !cancelled() }}
+        run: make check-dnssec-key-safety CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
+      - name: Key reload and rollover vs. query threads (CSA-CONC-003)
+        if: ${{ !cancelled() }}
+        run: make check-dnssec-reload-race CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
       - name: dnsd serve-stale during a Valkey outage (PERF-007)
         if: ${{ !cancelled() }}
         env:

@@ -262,7 +262,9 @@ ADR-003/004, which is why those come first.
 
 # ADR-006: DNSSEC key custody and secrets at rest
 
-**Status:** Proposed
+**Status:** **Accepted (2026-12-28)** — option **B**, with one key per class of
+secret instead of a single master key. Specced in `CLAUDE-key-custody.md`, not yet
+implemented. KSK in an HSM (option C) deferred there as Add 6.
 
 ## Context
 

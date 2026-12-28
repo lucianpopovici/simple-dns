@@ -733,6 +733,13 @@ The Valkey bus is a **versioned contract**, not an ad-hoc set of strings
   reloads live (no longer restart-flagged). Covered by `make check-dnssec`
   (`tests/test_rollover.c`: per-phase no-validation-gap KAT + negative).
 
+- **Zone keys in memory** (`CLAUDE-key-custody.md` Fixes 1 and 2): `zone_keys_t` is
+  immutable once published and reference-counted. Request code selects a zone only
+  with `zone_select()` and reads keys only through `t_keys`; other threads use
+  `zone_keys_get()`/`zone_keys_put()`. Never read `zone_entry_t.keys` directly, and
+  never write a key over one that could not be read: `vk_get3()` tells absent from
+  unreadable. Covered by `make check-dnssec-key-safety`, `check-dnssec-reload-race`.
+
 - Automated per-zone DNSSEC **KSK rollover** (RFC 6781 §4.1.2 Double-Signature)
   with CDS/CDNSKEY parent signalling (RFC 7344/8078): the DNSKEY RRset is signed
   by both the old and new KSK throughout the roll while CDS/CDNSKEY advertises
