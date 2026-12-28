@@ -1,6 +1,8 @@
 /* policy_live.c — see policy_live.h. */
 #include "policy_live.h"
 
+#include <openssl/evp.h>
+
 #include <arpa/inet.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -231,6 +233,17 @@ int pol_live_token_key(uint8_t *out) {
     memcpy(out, g.token_key, (size_t) len);
     pthread_rwlock_unlock(&g.lock);
     return len;
+}
+
+int pol_live_identify(const char *token, proxy_identity_t *id) {
+    memset(id, 0, sizeof(*id));
+    unsigned int hl = 0;
+    if (EVP_Digest(token, strlen(token), id->token, &hl, EVP_sha256(), NULL) != 1)
+        return 500;
+    if (!pol_live_has_token(id->token))
+        return 404;
+    id->keylen = pol_live_token_key(id->key);
+    return id->keylen ? 200 : 503;
 }
 
 int pol_live_has_token(const uint8_t hash[POL_HASH_LEN]) {

@@ -252,8 +252,8 @@ Full detail: `CLAUDE-doq-fixes.md`.
 | Add | RFC | Feature | Component | Status |
 |----:|-----|---------|-----------|--------|
 | 1 | — | PROXY v2 on loopback listeners | resolverd | **Done** |
-| 2 | — | Shared QUIC helpers and relay pool | libquicsrv, relay_pool | Relay half **done**; QUIC half specced |
-| 3 | 9114, 9204, 8484 | HTTP/3 listener relaying to resolverd | doh3d | Specced |
+| 2 | — | Shared QUIC helpers and relay pool | libquicsrv, relay_pool | **Done** |
+| 3 | 9114, 9204, 8484 | HTTP/3 listener relaying to resolverd | doh3d | **Done** (`make check-doh3`) |
 | 4 | 9461 | `dohpath` SvcParamKey | libdnswire | Specced |
 | 5 | 9462 | DoH over HTTP/2 and HTTP/3 in DDR | resolverd | Specced |
 
@@ -285,7 +285,7 @@ Full detail: `CLAUDE-apid-http2.md`.
 | 3 | Enforcement in dnsd | dnsd | **Done** (`make check-policy-dnsd`) |
 | 4 | Enforcement in resolverd | resolverd | **Done** (`make check-policy-resolverd`); including the token exception |
 | 5 | ASN and location (MMDB) | libpolicy | Specced |
-| 6 | People and devices: bindings, tokens, certificates | apid, doh3d, dnsd, libdnswire | **Done** (`make check-policy-identity`); `doh3d` with step 10 |
+| 6 | People and devices: bindings, tokens, certificates | apid, doh3d, dnsd, libdnswire | **Done** (`make check-policy-identity`, `check-doh3`) |
 | 7 | EDNS Client Subnet (7871) | dnsd | Optional |
 
 Full detail: `CLAUDE-policy.md`.

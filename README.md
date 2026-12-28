@@ -49,6 +49,7 @@ authoritative answer at the delegation cut.
 | **`mdnsd`** (`mdnsd.c`) | mDNS (RFC 6762) + DNS-SD (RFC 6763) responder, link-local | `5353` multicast on explicitly-configured interfaces | Valkey (read) |
 | **`apid`** (`apid.c`) | HTTP/2 front (HTTP/1.0 optional): DoH + management API | `8053` (h2c), `8443` (HTTPS/mTLS) | Valkey + dnsd (DoH forward) |
 | **`doqd`** (`doqd.c`) | DNS-over-QUIC (RFC 9250) sidecar | `8853/udp` (opt-in via `config:doq_enabled`) | Valkey (read) + dnsd (loopback forward) |
+| **`doh3d`** (`doh3d.c`) | DNS over HTTP/3 (RFC 8484, RFC 9114) in front of `resolverd` | `8444/udp` (opt-in via `config:doh3_enabled`) | Valkey (read) + resolverd (loopback) |
 | **`eppd`** (`eppd.c`) | EPP registry front-end (RFC 5730/5734/5731/5732/5733, all phases done) | `700/tcp` (opt-in via `config:eppd_enabled`; mTLS mandatory) | Valkey only |
 | **`dashboard`** (`dashboard/app.py`) | Authenticated control-plane UI | `127.0.0.1:5000` (configurable) | Valkey |
 
@@ -65,6 +66,8 @@ linked by every binary.
 | `mdnsd.c` | `mdnsd`, the mDNS/DNS-SD responder. |
 | `apid.c` | `apid`, the HTTP/HTTPS front for DoH + management. |
 | `doqd.c` | `doqd`, the DNS-over-QUIC (RFC 9250) sidecar. Needs OpenSSL ≥ 4.0 — only this one binary; the rest of the build stays on the 3.0+ floor. |
+| `doh3d.c` (+ `doh3_req.{c,h}`) | `doh3d`, the DoH over HTTP/3 sidecar. Needs OpenSSL ≥ 4.0 and nghttp3 (1.20.0). |
+| `quic_srv.{c,h}`, `relay_pool.{c,h}` | What the QUIC servers and event loops share. |
 | `eppd.c` | `eppd`, the EPP registry front-end (RFC 5730/5734/5731/5732/5733 + RFC 8543 org). Registrar mTLS sessions; publishes domain delegations (NS/A/AAAA/DS) into `zone:*`. All phases done — see `CLAUDE-eppd.md`. |
 | `dns_wire.{c,h}` | `libdnswire`, the shared wire-format library — also the shared Valkey RESP client + keyspace-watch loop (`vkc_*`/`keyspace_watch_loop`), hoisted out of per-daemon copies. Every daemon uses it (dnsd and resolverd since 2026-11-16, `CLAUDE-perf.md`). |
 | `sandbox.{c,h}` | `libsandbox`, the shared privilege-drop / chroot+mountns / seccomp sandbox, linked by `dnsd`, `resolverd`, `eppd`, and (seccomp in audit mode by default) `apid`, `certd`, `mdnsd`, `doqd`. |
@@ -94,6 +97,7 @@ valkey-server &
 ./certd --once                       # one ACME/EST renewal check (or run as a daemon)
 ./mdnsd                              # needs config:mdns_enabled=1 + config:mdns_interfaces
 ./doqd                               # needs config:doq_enabled=1; OpenSSL >= 4.0 to build
+./doh3d                              # needs config:doh3_enabled=1 + doh3_adn; see "DoH over HTTP/3"
 ./eppd                                # needs config:eppd_enabled=1 + config:eppd_mtls_ca_pem
 ```
 
@@ -147,6 +151,27 @@ UDP datagram behind a PROXY v2 header.
 
 Building `apid` needs nghttp2 1.59.0 or newer and `pkg-config`
 (`libnghttp2-dev`); nothing else does.
+
+### DoH over HTTP/3
+
+`doh3d` answers `https://<adn>:<port>/dns-query` from `resolverd`. Build it with
+`make doh3d` (OpenSSL ≥ 4.0 and nghttp3; not part of `make all`).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `config:doh3_enabled` | `0` | Must be `1` |
+| `config:doh3_port` | `8444` | UDP port; 443 in production |
+| `config:doh3_dns_port` | `5354` | resolverd's `LISTEN_PORT` |
+| `config:doh3_adn` | — | Required. Host name clients connect to |
+| `config:doh3_max_conns` | `1024` | Open connections |
+| `config:doh3_workers` | `64` | Relay threads; raise `RESOLVERD_UDP_WORKERS` with it |
+| `config:doh3_relay_timeout_ms` | `8000` | Wait for resolverd |
+
+The certificate is `cert:current`, or the files named by `DOH3D_CERT_PEM` and
+`DOH3D_KEY_PEM` (read once, at start). It must cover `doh3_adn`. `doh3d` shares
+a port number with `apid` only if that port also answers from `resolverd`
+(`doh_tls_port` with `doh_backend=resolverd`). `resolverd` judges each client by
+its own address: `RESOLVERD_ALLOW` applies, or a policy token.
 
 ## Standards implemented
 

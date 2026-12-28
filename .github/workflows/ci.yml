@@ -655,7 +655,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential clang libssl-dev libseccomp-dev redis-tools dnsutils knot-dnsutils openssl python3-venv
+          sudo apt-get install -y build-essential clang libssl-dev libseccomp-dev redis-tools dnsutils knot-dnsutils openssl python3-venv pkg-config
           redis-cli -h 127.0.0.1 ping
           python3 -m venv /tmp/doqvenv
           /tmp/doqvenv/bin/pip install -q -r tests/requirements-doq.txt
@@ -682,6 +682,28 @@ jobs:
           make -j"$(nproc)"
           make install_sw install_ssldirs
 
+      # doh3d's HTTP/3 layer (CLAUDE-DoH3.md D2): the pinned release, since the
+      # distribution's package is far older.
+      - name: Cache nghttp3
+        id: ng3
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/nghttp3
+          key: nghttp3-1.20.0-${{ env.ImageOS }}-${{ runner.arch }}-v1
+
+      - name: Build nghttp3 from the release tarball
+        if: steps.ng3.outputs.cache-hit != 'true'
+        run: |
+          cd "$RUNNER_TEMP"
+          T=nghttp3-1.20.0.tar.xz
+          curl -sSfLO https://github.com/ngtcp2/nghttp3/releases/download/v1.20.0/$T
+          echo "f1a1e398cf4351e9f9949165cb8e5051888762e1c69dc0b0d47deb348d1d7864  $T" | sha256sum -c -
+          tar xJf $T
+          cd nghttp3-1.20.0
+          ./configure --enable-lib-only --prefix="$RUNNER_TEMP/nghttp3"
+          make -j"$(nproc)"
+          make install
+
       - name: RFC 9250 DoQ (framing KAT + live query + disabled-by-default)
         run: make check-doq CHECK_STRICT=1 OSSL_INC=$PREFIX/include OSSL_LIB=$PREFIX/lib
 
@@ -692,6 +714,18 @@ jobs:
       - name: Fuzz smoke (DoQ stream framing)
         if: ${{ !cancelled() }}
         run: make fuzz-doq OSSL_INC=$PREFIX/include OSSL_LIB=$PREFIX/lib
+
+      - name: DoH over HTTP/3 (doh3d, warnings as errors + end to end)
+        if: ${{ !cancelled() }}
+        env:
+          PKG_CONFIG_PATH: ${{ runner.temp }}/nghttp3/lib/pkgconfig
+        run: |
+          make doh3d EXTRA_WARN=-Werror OSSL_INC=$PREFIX/include OSSL_LIB=$PREFIX/lib
+          make check-doh3 CHECK_STRICT=1 OSSL_INC=$PREFIX/include OSSL_LIB=$PREFIX/lib
+
+      - name: Fuzz smoke (doh3d request rules)
+        if: ${{ !cancelled() }}
+        run: make fuzz-doh3 OSSL_INC=$PREFIX/include OSSL_LIB=$PREFIX/lib
 
   warnings:
     name: Warnings as errors

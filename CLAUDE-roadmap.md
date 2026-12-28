@@ -530,7 +530,7 @@ then add transports, then add rules that depend on the client.
 | 7 | **Done** — Policy in dnsd, then resolverd | policy, Adds 3 + 4 | 6; 2 for relayed clients |
 | 8 | **Done** — People and devices: bindings, tokens, certificates | policy, Add 6 | 5, 7 |
 | 9 | **Done** — Remaining DoQ fixes: IPv6, certificate reload, streams, protocol errors | doq-fixes, Fixes 3–6 | 1 |
-| 10 | QUIC helpers, `doh3d` | DoH3, Add 2 (QUIC half) + Add 3 | 1–3, 9 |
+| 10 | **Done** — QUIC helpers, `doh3d` | DoH3, Add 2 (QUIC half) + Add 3 | 1–3, 9 |
 | 11 | `dohpath`, DDR for HTTP/2 and HTTP/3 | DoH3, Adds 4 + 5 | 5, 10 |
 | 12 | ASN and location | policy, Add 5 | 7 |
 | 13 | EDNS Client Subnet — **optional**, only if location rules in dnsd prove too coarse | policy, Add 7 | 12 |

@@ -7,8 +7,8 @@ recursive resolver. Anchors are against `main` @ `0460878` (2026-11-16).
 | Add | RFC | Feature | Component | Status |
 |----:|-----|---------|-----------|--------|
 | 1 | — | PROXY v2 on resolverd's loopback listeners | resolverd | **Done** |
-| 2 | — | Shared QUIC server helpers and relay pool | libquicsrv, relay_pool (new) | Relay half **done** (`relay_pool`, `dns_relay_loopback_to`); QUIC half specced |
-| 3 | 9114, 9204, 8484 | `doh3d`: HTTP/3 listener relaying to resolverd | doh3d (new) | Specced, design prototyped |
+| 2 | — | Shared QUIC server helpers and relay pool | libquicsrv, relay_pool (new) | **Done** (`quic_srv`, `relay_pool`) |
+| 3 | 9114, 9204, 8484 | `doh3d`: HTTP/3 listener relaying to resolverd | doh3d (new) | **Done** (`make check-doh3`) |
 | 4 | 9461 | `dohpath` SvcParamKey | libdnswire | Specced |
 | 5 | 9462 | Advertise DoH3 through DDR | resolverd | Specced |
 
@@ -308,6 +308,19 @@ OpenSSL ≥ 4.0 and `pkg-config libnghttp3`. Not part of `all`.
 - Certificate rotation: new connections get the new certificate, open ones
   survive, and one copy of the chain is sent.
 - `doh3_enabled=0`: exits without binding.
+
+---
+
+### Notes from the implementation
+
+- An oversized header section is refused by nghttp3 itself, which resets the
+  stream with `H3_EXCESSIVE_LOAD`.
+- A connection over the cap is closed once its handshake is done; a close sent
+  earlier does not reach the client.
+- A response the client does not take within 10 s is reset.
+- Tried by hand with libcurl (ngtcp2, nghttp3, BoringSSL; `curl_cffi` 0.17.1):
+  POST, GET and 404 over HTTP/3.
+- `::1` is exercised in CI only: the development container has no IPv6.
 
 ---
 

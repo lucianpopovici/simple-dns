@@ -1584,23 +1584,16 @@ static int expect_h2_preface(int fd) {
  * policy, and vouched for to the backend. Neither it nor its hash is logged.
  * An unknown one is a 404, so that a revoked device fails visibly. */
 static int doh_identify(const char *token, proxy_identity_t *id, api_resp_t *rs) {
-    memset(id, 0, sizeof(*id));
-    unsigned int hl = 0;
-    if (EVP_Digest(token, strlen(token), id->token, &hl, EVP_sha256(), NULL) != 1) {
-        api_send(rs, 500, "error\n");
-        return -1;
-    }
-    if (!pol_live_has_token(id->token)) {
-        api_send(rs, 404, "unknown endpoint\n");
-        return -1;
-    }
-    id->keylen = pol_live_token_key(id->key);
-    if (!id->keylen) {
+    int code = pol_live_identify(token, id);
+    if (code == 200)
+        return 0;
+    if (code == 503)
         dns_log(LOG_ERR, "[apid] a token was used but config:policy_token_key is not set\n");
-        api_send(rs, 503, "tokens are not configured\n");
-        return -1;
-    }
-    return 0;
+    api_send(rs, code,
+             code == 404   ? "unknown endpoint\n"
+             : code == 503 ? "tokens are not configured\n"
+                           : "error\n");
+    return -1;
 }
 
 static void h2_cfg(apid_h2_cfg_t *cfg) {

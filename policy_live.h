@@ -12,6 +12,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "dns_wire.h"
 #include "policy.h"
 
 #define POL_LIVE_POLL_MS 500
@@ -61,6 +62,11 @@ int pol_live_has_token(const uint8_t hash[POL_HASH_LEN]);
 /* config:policy_token_key (hex, 32 to 64 octets) into out, which holds
  * PROXY_ID_KEY_MAX. Its length, or 0 if unset or malformed. */
 int pol_live_token_key(uint8_t *out);
+
+/* The identity to vouch for a DoH token (CLAUDE-policy.md Add 6), for the DoH
+ * front ends. 200 and *id filled; 404 for an unknown token or while policy is
+ * off; 503 if config:policy_token_key is unset; 500 on failure. */
+int pol_live_identify(const char *token, proxy_identity_t *id);
 
 /* 1 if the verdict needs the answer looked at: a filter, a TTL cap, or CNAME
  * targets to check. */

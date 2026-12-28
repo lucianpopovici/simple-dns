@@ -12,7 +12,7 @@ against `main` @ `0460878` (2026-11-16). **Status: D1–D6 decided
 | 3 | Enforcement in dnsd | dnsd | **Done** (`make check-policy-dnsd`) |
 | 4 | Enforcement in resolverd | resolverd | **Done** (`make check-policy-resolverd`), including the token exception |
 | 5 | ASN and location | libpolicy | Specced; lookup cost measured |
-| 6 | Identifying people and devices | apid, doh3d, dnsd, libdnswire | **Done** (`make check-policy-identity`); `doh3d` when it exists |
+| 6 | Identifying people and devices | apid, doh3d, dnsd, libdnswire | **Done** (`make check-policy-identity`, `check-doh3`) |
 | 7 | EDNS Client Subnet | dnsd | Optional, last |
 
 Adds 1–3 are useful alone, for networks and address bindings. Add 4

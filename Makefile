@@ -139,7 +139,7 @@ VERSION_FLAGS := -DBUILD_VERSION='"$(GIT_SHA)"' -DBUILD_DATE='"$(BUILD_DATE)"'
 # Phony targets
 # =============================================================================
 .PHONY: all prod debug clean sign sign-openssl verify install uninstall \
-        check check-cds check-catalog check-scan-equivalence check-axfr-concurrency check-resolverd check-resolverd-cache check-resolverd-pog check-resolverd-cookie check-dnssec check-dnssec-live check-dnssec-validate check-ent check-tcp-plain check-resolverd-stress check-resolverd-tsan check-client-identity check-xfr-tsig-required check-qlog-escape check-sandbox-threads check-resolverd-acl check-resolverd-proxy check-relay-pool check-apid-concurrency check-mdnsd-lookup check-dashboard-csrf check-sidecar-sandbox check-oob-reads check-dashboard-throttle check-notify-secondary check-reload-serial check-reload-tsan check-dnsd-serve-stale check-valkey-reconnect check-rrsig-signer check-axfr check-ixfr check-ixfr-wrap check-ixfr-client check-xfr-client check-xfr-refresh check-xfr-tsig check-dot-mtls check-ddns-acl check-ddns-sweeper check-notify check-ptr check-role check-sig0 check-update-auth check-srp check-forwarder check-lb check-lb-health check-wire check-conformance check-frag check-negttl check-svcb check-zonemd check-csync check-dnsxl check-rr-rotate check-enum check-enum-provision check-apid-auth check-classless-atomic check-rollover-txn check-txn-atomicity check-2317 check-zoneversion check-xot check-parent-notify check-error-reporting check-id-server check-ari check-acme-challenges check-caa check-star check-dns0x20 check-serve-stale check-aggressive-nsec check-ede check-ddr check-dns64 check-dp check-dso check-doq check-doq-behaviour check-eppd fuzz-wire fuzz-response fuzz-dnsd fuzz-tlv fuzz-doq fuzz-eppd gen-signing-key help ossl-sanity doqd-ossl-sanity apid-deps-sanity check-apid-http2 fuzz-apid-h2 check-policy fuzz-policy policy-tools check-policy-store check-policy-dnsd check-policy-resolverd check-policy-identity \
+        check check-cds check-catalog check-scan-equivalence check-axfr-concurrency check-resolverd check-resolverd-cache check-resolverd-pog check-resolverd-cookie check-dnssec check-dnssec-live check-dnssec-validate check-ent check-tcp-plain check-resolverd-stress check-resolverd-tsan check-client-identity check-xfr-tsig-required check-qlog-escape check-sandbox-threads check-resolverd-acl check-resolverd-proxy check-relay-pool check-apid-concurrency check-mdnsd-lookup check-dashboard-csrf check-sidecar-sandbox check-oob-reads check-dashboard-throttle check-notify-secondary check-reload-serial check-reload-tsan check-dnsd-serve-stale check-valkey-reconnect check-rrsig-signer check-axfr check-ixfr check-ixfr-wrap check-ixfr-client check-xfr-client check-xfr-refresh check-xfr-tsig check-dot-mtls check-ddns-acl check-ddns-sweeper check-notify check-ptr check-role check-sig0 check-update-auth check-srp check-forwarder check-lb check-lb-health check-wire check-conformance check-frag check-negttl check-svcb check-zonemd check-csync check-dnsxl check-rr-rotate check-enum check-enum-provision check-apid-auth check-classless-atomic check-rollover-txn check-txn-atomicity check-2317 check-zoneversion check-xot check-parent-notify check-error-reporting check-id-server check-ari check-acme-challenges check-caa check-star check-dns0x20 check-serve-stale check-aggressive-nsec check-ede check-ddr check-dns64 check-dp check-dso check-doq check-doq-behaviour check-eppd fuzz-wire fuzz-response fuzz-dnsd fuzz-tlv fuzz-doq fuzz-eppd gen-signing-key help ossl-sanity doqd-ossl-sanity apid-deps-sanity check-apid-http2 fuzz-apid-h2 check-policy fuzz-policy policy-tools check-policy-store check-policy-dnsd check-policy-resolverd check-policy-identity check-doh3 fuzz-doh3 doh3d doh3d_debug doh3d-deps-sanity \
         certd certd_debug mdnsd mdnsd_debug apid apid_debug resolverd resolverd_debug doqd doqd_debug eppd eppd_debug
 
 # Fail fast, with an actionable message, if the OpenSSL paths are wrong —
@@ -265,6 +265,31 @@ apid_debug: $(APID_SRC) $(APID_HDR) | ossl-sanity apid-deps-sanity
 # doqd — DNS-over-QUIC (RFC 9250) sidecar. Needs OpenSSL >= 4.0 (server-side
 # QUIC API + SSL_get_peer_addr) — a higher floor than every other binary; see doqd-ossl-sanity.
 # =============================================================================
+# =============================================================================
+# doh3d — DNS over HTTP/3 in front of resolverd (CLAUDE-DoH3.md Add 3). Needs
+# OpenSSL >= 4.0, as doqd, and nghttp3 (pinned 1.20.0 in CI). Not part of `all`.
+# =============================================================================
+NGHTTP3_CFLAGS ?= $(shell pkg-config --cflags libnghttp3 2>/dev/null)
+NGHTTP3_LIBS   ?= $(shell pkg-config --libs libnghttp3 2>/dev/null)
+NGHTTP3_RPATH  ?= $(shell pkg-config --variable=libdir libnghttp3 2>/dev/null | sed 's/^/-Wl,-rpath,/')
+DOH3_SRC = doh3d.c doh3_req.c apid_req.c quic_srv.c relay_pool.c $(POLICY_SRC)
+DOH3_HDR = doh3_req.h apid_req.h quic_srv.h relay_pool.h $(POLICY_HDR) dns_wire.h sandbox.h
+
+doh3d-deps-sanity: doqd-ossl-sanity
+	@pkg-config --exists libnghttp3 || [ -n "$(NGHTTP3_LIBS)" ] || \
+	 { echo "ERROR: doh3d needs libnghttp3 (pkg-config libnghttp3)"; exit 1; }
+
+doh3d: $(DOH3_SRC) $(WIRE_SRC) $(SANDBOX_SRC) $(DOH3_HDR) | doh3d-deps-sanity
+	@echo "  CC [PROD]  $@"
+	$(CC) $(CSTD) $(WARN) $(PROD_FLAGS) $(VERSION_FLAGS) $(SECCOMP_CFLAGS) $(NGHTTP3_CFLAGS) \
+	      $(INCLUDES) -o $@ $(filter %.c,$^) $(LIBS) $(NGHTTP3_LIBS) $(NGHTTP3_RPATH) $(SECCOMP_LIBS)
+	strip --strip-unneeded $@
+
+doh3d_debug: $(DOH3_SRC) $(WIRE_SRC) $(SANDBOX_SRC) $(DOH3_HDR) | doh3d-deps-sanity
+	@echo "  CC [DEBUG] $@"
+	$(CC) $(CSTD) $(WARN) $(DEBUG_FLAGS) $(VERSION_FLAGS) $(SECCOMP_CFLAGS) $(NGHTTP3_CFLAGS) \
+	      $(INCLUDES) -o $@ $(filter %.c,$^) $(LIBS) $(NGHTTP3_LIBS) $(NGHTTP3_RPATH) $(SECCOMP_LIBS)
+
 doqd: doqd.c quic_srv.c $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h quic_srv.h | doqd-ossl-sanity
 	@echo "  CC [PROD]  $@"
 	$(CC) $(CSTD) $(WARN) $(PROD_FLAGS) $(VERSION_FLAGS) $(SECCOMP_CFLAGS) \
@@ -984,6 +1009,21 @@ check-policy-resolverd: resolverd_debug tools/policy-test tests/test_policy_reso
 check-policy-identity: $(BIN_DEBUG) apid_debug resolverd_debug tools/policy-test tests/test_policy_identity.py
 	@python3 -c 'import dns.message, h2' 2>/dev/null || { echo "  SKIP  python3 dnspython/h2 not installed"; exit 0; }; \
 	 python3 tests/test_policy_identity.py ./$(BIN_DEBUG) ./apid_debug ./resolverd_debug ./tools/policy-test
+
+# doh3d end to end (CLAUDE-DoH3.md Add 3). CHECK_STRICT=1 turns the SKIP into
+# a failure.
+check-doh3: doh3d_debug resolverd_debug tools/policy-test tests/doh3_probe.py
+	@python3 -c 'import aioquic, dns.message' 2>/dev/null || { echo "  SKIP  python3 aioquic/dnspython not installed"; exit $(DOQ_SKIP_RC); }; \
+	 python3 tests/doh3_probe.py ./doh3d_debug ./resolverd_debug ./tools/policy-test
+
+# doh3d's request rules under libFuzzer (:path, header and body assembly).
+fuzz-doh3: fuzz/fuzz_doh3.c doh3_req.c apid_req.c dns_wire.c doh3_req.h apid_req.h dns_wire.h | ossl-sanity
+	@echo "  CC [FUZZ]  fuzz_doh3 (clang, ASan+UBSan+libFuzzer)"
+	clang -g -O1 -fsanitize=fuzzer,address,undefined -I. -I$(OSSL_INC) -o fuzz/fuzz_doh3 \
+	      fuzz/fuzz_doh3.c doh3_req.c apid_req.c dns_wire.c \
+	      -L$(OSSL_LIB) -lssl -lcrypto -lpthread -Wl,-rpath,$(OSSL_LIB)
+	mkdir -p fuzz/corpus_doh3
+	./fuzz/fuzz_doh3 -max_total_time=$(or $(FUZZ_SECS),60) fuzz/corpus_doh3
 
 check-relay-pool: tests/test_relay_pool.c relay_pool.c relay_pool.h $(WIRE_SRC) dns_wire.h | ossl-sanity
 	@echo "  CC [TEST]  tests/test_relay_pool"

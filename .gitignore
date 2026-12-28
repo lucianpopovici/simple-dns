@@ -9,7 +9,9 @@ apid_debug
 resolverd
 resolverd_debug
 doqd
+doh3d
 doqd_debug
+doh3d_debug
 eppd
 eppd_debug
 
