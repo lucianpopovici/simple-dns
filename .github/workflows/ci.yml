@@ -535,6 +535,19 @@ jobs:
           DNS_VALKEY_PORT: 6379
         run: make check-policy-geo CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
+      - name: BGP ASN databases and their daemon (CLAUDE-policy.md Add 8)
+        if: ${{ !cancelled() }}
+        env:
+          DNS_VALKEY_HOST: 127.0.0.1
+          DNS_VALKEY_PORT: 6379
+        run: |
+          # two BIRD instances of the test's own, on loopback ports
+          sudo apt-get install -y bird2
+          python3 -m venv --system-site-packages /tmp/bgpvenv
+          /tmp/bgpvenv/bin/pip install -q -r tools/asnfeed/requirements.txt
+          export PATH=/tmp/bgpvenv/bin:$PATH:/usr/sbin
+          make check-bgp-asn check-asnfeedd CHECK_STRICT=1
+
       - name: mdnsd direct lookups + on-link check (CSA-DOS-005, CSA-INJ-001)
         if: ${{ !cancelled() }}
         env:
@@ -900,6 +913,17 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y clang libssl-dev
       - name: Build + 60s smoke + corpus replay
         run: make fuzz-policy OSSL_INC=/usr/include OSSL_LIB=/usr/lib/x86_64-linux-gnu
+
+  fuzz-mrt-smoke:
+    name: Fuzz smoke (MRT routing tables)
+    runs-on: ubuntu-latest
+    # libFuzzer over tools/mrt.c: routing tables are untrusted binary input.
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clang
+        run: sudo apt-get update && sudo apt-get install -y clang
+      - name: Build + 60s smoke + corpus replay
+        run: make fuzz-mrt
 
   fuzz-tlv-smoke:
     name: Fuzz smoke (TLV codec)

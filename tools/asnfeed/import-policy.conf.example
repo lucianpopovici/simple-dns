@@ -1,0 +1,57 @@
+# Which of the ISP's routes are believed (CLAUDE-policy.md Add 8). Copy to
+# import-policy.conf beside bird.conf, edit, and run "birdc configure": routes
+# are evaluated again without dropping the session.
+#
+# Rejecting a specific route does not remove the address: it then matches the
+# wider route that covers it. A hijack rejected here would get the victim's
+# identity. To distrust a route, MARK it instead, so that its prefix is read as
+# unknown:
+#
+#     bgp_large_community.add((OWN_ASN, 1, 0)); accept;
+#
+# Use "reject" only for a route no wider one covers, or where falling back to
+# the wider one is meant. Do not reject RPKI-invalid routes: the builder labels
+# them, and rpki=invalid can only match what is there.
+
+define OWN_ASN = 64500;   # the same as config:policy_bgp_own_asn
+
+define BOGON_ASNS = [ 0, 23456, 64496..131071, 4200000000..4294967295 ];
+
+define BOGONS4 = [ 0.0.0.0/8+, 10.0.0.0/8+, 100.64.0.0/10+, 127.0.0.0/8+,
+                   169.254.0.0/16+, 172.16.0.0/12+, 192.0.0.0/24+, 192.0.2.0/24+,
+                   192.168.0.0/16+, 198.18.0.0/15+, 198.51.100.0/24+,
+                   203.0.113.0/24+, 224.0.0.0/3+ ];
+
+define BOGONS6 = [ 2001:db8::/32+, 3fff::/20+ ];
+
+# What is refused for both families.
+function usual_rubbish() -> bool
+{
+  if bgp_path.len > 50 then return true;
+  if bgp_path.len > 0 && bgp_path.last ~ BOGON_ASNS then return true;
+  return false;
+}
+
+filter isp_import4
+{
+  if net.len = 0 then reject;            # a default route covers everything
+  if net ~ BOGONS4 then reject;
+  if usual_rubbish() then reject;
+
+  # Examples, all off:
+  # if (3320, 100) ~ bgp_community then accept;          # by the ISP's communities
+  # if net.len > 24 then reject;                         # by prefix length
+  # if bgp_path ~ [= * 64511 * =] then {                 # by an AS in the path
+  #   bgp_large_community.add((OWN_ASN, 1, 0));          # marked, not rejected
+  # }
+  accept;
+}
+
+filter isp_import6
+{
+  if net.len = 0 then reject;
+  if !(net ~ [ 2000::/3+ ]) then reject;
+  if net ~ BOGONS6 then reject;
+  if usual_rubbish() then reject;
+  accept;
+}

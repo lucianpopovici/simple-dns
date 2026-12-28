@@ -1,0 +1,46 @@
+# BIRD 2 holding a session with the ISP's router, only to learn who announces
+# what (CLAUDE-policy.md Add 8). Nothing is announced and no learned route is
+# installed in the kernel: there is deliberately no "protocol kernel" here.
+# Copy to bird.conf, set the addresses and AS numbers, and keep the password
+# out of version control.
+
+router id 192.0.2.2;
+
+# asnfeedd compares what "birdc show protocols" says between two looks
+timeformat protocol iso long ms;
+
+include "import-policy.conf";
+
+protocol device {
+}
+
+protocol bgp isp {
+  local 192.0.2.2 as 64500;
+  neighbor 192.0.2.1 as 64496;       # the ISP's router
+  password "CHANGE-ME";              # or TCP-AO, if the ISP supports it
+  ttl security on;                   # the neighbour is one hop away (RFC 5082);
+                                     # otherwise "multihop;" and no ttl security
+  graceful restart off;              # routes kept by BIRD would look current
+  long lived graceful restart off;
+
+  ipv4 {
+    import filter isp_import4;
+    export none;
+    import limit 2000000 action disable;
+  };
+  ipv6 {
+    import filter isp_import6;
+    export none;
+    import limit 600000 action disable;
+  };
+}
+
+# One file per table and period; asnfeedd takes the newest and removes the
+# older ones. The period must not exceed config:policy_bgp_live_interval. BIRD
+# writes here and asnfeedd (config:policy_bgp_mrt_dir) removes here: give both
+# the directory, for example owner bird, group asnfeedd, mode 2775.
+protocol mrt {
+  table "*";
+  filename "/var/lib/asnfeedd/mrt/%N_%Y%m%d_%H%M%S.mrt";
+  period 300;
+}

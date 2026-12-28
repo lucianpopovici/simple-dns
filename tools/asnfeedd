@@ -1,0 +1,553 @@
+#!/usr/bin/env python3
+"""asnfeedd - keep the BGP ASN databases up to date (CLAUDE-policy.md Add 8).
+
+Each source of config:policy_asn_priority is looked after on its own:
+
+  offline  a file the administrator supplies: only its age is reported
+  online   the newest table of each collector, over verified HTTPS from the
+           two projects' own hosts
+  live     the newest MRT dumps of a BIRD that holds a session with the ISP,
+           only while that session is Established
+
+The DNS daemons only read the files; they choose which one to use. Status goes
+to stats:asnfeed:<source>:*. The input is untrusted binary data: run this as
+an account of its own, never as root or as the DNS daemons' user.
+
+Needs mmdb_writer and maxminddb.
+"""
+import argparse
+import bz2
+import datetime
+import gzip
+import http.client
+import os
+import random
+import re
+import shutil
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+import urllib.request
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+for _dir in (HERE, os.path.join(HERE, "..", "dashboard")):
+    if os.path.exists(os.path.join(_dir, "valkey_client.py")):
+        sys.path.insert(0, _dir)
+        break
+from valkey_client import ValkeyClient, ValkeyError  # noqa: E402
+
+BUILDER = os.path.join(HERE, "bgp-asn-build")
+STATS_TTL = 7 * 86400
+
+# The only places a table is fetched from.
+PROJECTS = {
+    "routeviews": "https://archive.routeviews.org",
+    "ris": "https://data.ris.ripe.net",
+}
+TABLE_NAME = {
+    "routeviews": re.compile(r'href="(rib\.\d{8}\.\d{4}\.bz2)"'),
+    "ris": re.compile(r'href="(bview\.\d{8}\.\d{4}\.gz)"'),
+}
+COLLECTOR = re.compile(r"^[a-z0-9]+([.-][a-z0-9]+)*$")
+MAX_LISTING = 16 * 1024 * 1024
+
+DEFAULTS = {
+    "policy_asn_priority": "db",
+    "policy_bgp_dir": "",
+    "policy_bgp_live_interval": "15m",
+    "policy_bgp_online_interval": "2h",
+    "policy_bgp_live_min_peers": "1",
+    "policy_bgp_online_min_peers": "3",
+    "policy_bgp_collectors": "routeviews:route-views2,ris:rrc00",
+    "policy_bgp_mrt_dir": "/var/lib/asnfeedd/mrt",
+    "policy_bgp_own_asn": "",
+    "policy_bgp_rpki_file": "",
+}
+
+
+def log(text):
+    print(f"asnfeedd: {text}", file=sys.stderr, flush=True)
+
+
+class Failed(Exception):
+    """This round did not work; the published file stays."""
+
+
+def seconds(text, default):
+    m = re.fullmatch(r"(\d{1,9})([smhd]?)", text)
+    if not m:
+        return seconds(default, default) if text != default else 0
+    return int(m[1]) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m[2]]
+
+
+def number(text, default):
+    return int(text) if re.fullmatch(r"\d{1,10}", text) else int(default or 0)
+
+
+class Settings:
+    """config:policy_* as one source sees them; defaults when unset."""
+
+    def __init__(self, vk):
+        self.values = {}
+        for key, default in DEFAULTS.items():
+            self.values[key] = vk.get("config:" + key) or default
+
+    def __getitem__(self, key):
+        return self.values["policy_" + key]
+
+    def listed(self):
+        names = self["asn_priority"].split(",")
+        if len(set(names)) != len(names) or not set(names) <= {"live", "online", "offline", "db"}:
+            return None  # unusable: the daemons keep their list, so does this
+        return set(names)
+
+
+class Status:
+    def __init__(self, vk, source):
+        self.vk, self.source = vk, source
+
+    def set(self, **fields):
+        try:
+            for name, value in fields.items():
+                self.vk.set(f"stats:asnfeed:{self.source}:{name}", str(value), ex=STATS_TTL)
+        except (OSError, ValkeyError) as e:
+            log(f"cannot write status: {e}")
+
+
+def build(args, extra):
+    """Run bgp-asn-build. Raises Failed with its own words."""
+    p = subprocess.run([sys.executable, args.builder, *extra], capture_output=True, text=True,
+                       timeout=args.timeout)
+    if p.returncode != 0:
+        raise Failed((p.stderr.strip().splitlines() or ["the build failed"])[-1][:300])
+    log(p.stdout.strip().replace("bgp-asn-build: ", ""))
+
+
+def build_epoch(path):
+    import maxminddb
+    try:
+        with maxminddb.open_database(path) as db:
+            return db.metadata().build_epoch
+    except (OSError, ValueError, maxminddb.InvalidDatabaseError) as e:
+        raise Failed(f"{path}: {e}") from e
+
+
+def common_options(s, args):
+    out = []
+    if s["bgp_rpki_file"]:
+        out += ["--rpki", s["bgp_rpki_file"]]
+    if args.extractor:
+        out += ["--extractor", args.extractor]
+    return out
+
+
+# ── offline ──────────────────────────────────────────────────────────────────
+
+class Offline:
+    name = "offline"
+
+    def __init__(self, args, status):
+        self.args, self.status = args, status
+
+    def interval(self, s):
+        return 60
+
+    def run(self, s):
+        path = os.path.join(s["bgp_dir"], "offline.mmdb")
+        if not os.path.exists(path):
+            raise Failed("no file")
+        self.status.set(build_epoch=build_epoch(path))
+
+
+# ── online ───────────────────────────────────────────────────────────────────
+
+class SameHost(urllib.request.HTTPRedirectHandler):
+    """A redirect may not leave the project's own host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old, new = urllib.parse.urlsplit(req.full_url), urllib.parse.urlsplit(newurl)
+        if (old.scheme, old.netloc) != (new.scheme, new.netloc):
+            raise urllib.error.HTTPError(req.full_url, code, "redirect to another host", headers,
+                                         fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class Online:
+    name = "online"
+
+    def __init__(self, args, status):
+        self.args, self.status = args, status
+        self.bases = dict(PROJECTS)
+        for item in args.test_base:
+            project, url = item.split("=", 1)
+            if project not in self.bases or not url.startswith("https://"):
+                raise SystemExit("asnfeedd: --test-base takes project=https://...")
+            self.bases[project] = url.rstrip("/")
+        context = ssl.create_default_context(cafile=args.ca_file)
+        self.opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=context),
+                                                  SameHost)
+        self.published = None  # the tables of the file last published
+        self.bad = set()       # (collector, name) that would not unpack
+
+    def interval(self, s):
+        return max(seconds(s["bgp_online_interval"], "2h"), 60 if not self.args.once else 0)
+
+    def fetch(self, url, limit, out):
+        """Copy url to the file object, within the size and time limits."""
+        deadline = time.monotonic() + self.args.timeout
+        got = 0
+        try:
+            with self.opener.open(url, timeout=min(60, self.args.timeout)) as r:
+                length = r.headers.get("Content-Length", "")
+                if length.isdigit() and int(length) > limit:
+                    raise Failed(f"{url}: larger than {limit} bytes")
+                while True:
+                    block = r.read(1 << 16)
+                    if not block:
+                        break
+                    got += len(block)
+                    if got > limit:
+                        raise Failed(f"{url}: larger than {limit} bytes")
+                    if time.monotonic() > deadline:
+                        raise Failed(f"{url}: took longer than {self.args.timeout} s")
+                    out.write(block)
+                if length.isdigit() and got != int(length):
+                    raise Failed(f"{url}: cut short")
+        except (OSError, http.client.HTTPException) as e:
+            raise Failed(f"{url}: {e}") from e
+
+    def directory(self, project, collector, month):
+        base = self.bases[project]
+        if project == "ris":
+            return f"{base}/{collector}/{month}/"
+        # route-views2 is the one without a directory of its own
+        prefix = "" if collector == "route-views2" else f"/{collector}"
+        return f"{base}{prefix}/bgpdata/{month}/RIBS/"
+
+    def newest(self, project, collector):
+        """(name, url) of the newest listed table."""
+        today = datetime.datetime.now(datetime.timezone.utc).date().replace(day=1)
+        error = None
+        for month in (today, today - datetime.timedelta(days=1)):
+            url = self.directory(project, collector, month.strftime("%Y.%m"))
+            with tempfile.TemporaryFile() as f:
+                try:
+                    self.fetch(url, MAX_LISTING, f)
+                except Failed as e:
+                    error = e
+                    continue
+                f.seek(0)
+                text = f.read().decode("utf-8", "replace")
+            names = [n for n in TABLE_NAME[project].findall(text)
+                     if (collector, n) not in self.bad]
+            if names:
+                name = max(names)
+                return name, url + name
+        raise error or Failed(f"{project}:{collector}: no table listed")
+
+    def table(self, project, collector):
+        """(name, path) of the collector's newest table, downloaded once."""
+        name, url = self.newest(project, collector)
+        directory = os.path.join(self.args.work_dir, "online", f"{project}_{collector}")
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, name)
+        if not os.path.exists(path):
+            temp = path + ".part"
+            try:
+                with open(temp, "wb") as f:
+                    self.fetch(url, self.args.max_download, f)
+                os.replace(temp, path)
+            finally:
+                if os.path.exists(temp):
+                    os.unlink(temp)
+        for other in os.listdir(directory):
+            if other != name:
+                os.unlink(os.path.join(directory, other))
+        return name, path
+
+    def unpack(self, path, out):
+        opener = bz2.open if path.endswith(".bz2") else gzip.open
+        deadline = time.monotonic() + self.args.timeout
+        got = 0
+        try:
+            with opener(path, "rb") as f, open(out, "wb") as to:
+                while True:
+                    block = f.read(1 << 20)
+                    if not block:
+                        break
+                    got += len(block)
+                    if got > self.args.max_unpacked:
+                        raise Failed(f"{path}: unpacks to more than "
+                                     f"{self.args.max_unpacked} bytes")
+                    if time.monotonic() > deadline:
+                        raise Failed(f"{path}: took too long to unpack")
+                    to.write(block)
+        except (OSError, EOFError) as e:
+            raise Failed(f"{path}: {e}") from e
+
+    def run(self, s):
+        if self.args.jitter:
+            time.sleep(random.uniform(0, self.args.jitter * self.interval(s)))
+        tables, errors = [], []
+        for item in s["bgp_collectors"].split(","):
+            project, _, collector = item.partition(":")
+            if project not in PROJECTS or not COLLECTOR.match(collector) or len(collector) > 64:
+                errors.append(f"'{item[:80]}' is not routeviews:<name> or ris:<name>")
+                continue
+            try:
+                tables.append((collector, *self.table(project, collector)))
+            except Failed as e:
+                errors.append(str(e))
+        for e in errors:
+            log(e)
+        if not tables:
+            raise Failed("; ".join(errors)[:300] or "no collector is configured")
+        out = os.path.join(s["bgp_dir"], "online.mmdb")
+        have = tuple(sorted((c, n) for c, n, _ in tables))
+        if have == self.published and os.path.exists(out) \
+                and not os.path.exists(out + ".accept"):
+            return "; ".join(errors)[:300]
+        with tempfile.TemporaryDirectory(dir=self.args.work_dir) as unpacked:
+            inputs = []
+            for i, (collector, name, path) in enumerate(tables):
+                raw = os.path.join(unpacked, f"{i}.mrt")
+                try:
+                    self.unpack(path, raw)
+                except Failed:
+                    self.bad.add((collector, name))
+                    os.unlink(path)
+                    raise
+                inputs.append(raw)
+            build(self.args, ["--out", out, "--min-peers",
+                              str(number(s["bgp_online_min_peers"], "3")),
+                              *common_options(s, self.args), *inputs])
+        self.published = have
+        self.status.set(build_epoch=build_epoch(out), built=int(time.time()))
+        return "; ".join(errors)[:300]
+
+
+# ── live ─────────────────────────────────────────────────────────────────────
+
+class Live:
+    name = "live"
+    DUMP = re.compile(r"^(?P<table>.*?)_?\d{8}_\d{6}\.mrt$")
+
+    def __init__(self, args, status):
+        self.args, self.status = args, status
+        self.since = None    # the session as last seen up
+        self.first_up = 0.0  # when it was first seen so
+        self.built = 0.0
+
+    def interval(self, s):
+        return max(seconds(s["bgp_live_interval"], "15m"), 0 if self.args.once else 1)
+
+    def session(self):
+        """What BIRD says of its BGP sessions if all are Established, else None."""
+        cmd = [self.args.birdc, "-r"]
+        if self.args.bird_socket:
+            cmd += ["-s", self.args.bird_socket]
+        try:
+            p = subprocess.run(cmd + ["show", "protocols"], capture_output=True, text=True,
+                               timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            log(f"cannot ask BIRD: {e}")
+            return None
+        seen = []
+        for line in p.stdout.splitlines():
+            f = line.split()
+            if len(f) < 4 or f[1] != "BGP":
+                continue
+            if self.args.bird_protocol and f[0] not in self.args.bird_protocol:
+                continue
+            if f[3] != "up" or "Established" not in f:
+                return None
+            seen.append(tuple(f))  # the Since column changes when a session does
+        return tuple(sorted(seen)) or None
+
+    def watch(self):
+        """Note the state of the session; True once it has been up long enough
+        to have the full table."""
+        now = time.time()
+        state = self.session()
+        if state is None:
+            self.since = None
+            self.status.set(session="down")
+            return False
+        if state != self.since:
+            self.since, self.first_up = state, now
+        if now - self.first_up < self.args.settle:
+            self.status.set(session="loading")
+            return False
+        self.status.set(session="established")
+        return True
+
+    def dumps(self, directory):
+        """({table: newest finished dump}, the older files), from the dumps made
+        since the full table was there. Nothing until every table that BIRD is
+        dumping has a finished one."""
+        try:
+            names = os.listdir(directory)
+        except OSError as e:
+            raise Failed(f"{directory}: {e}") from e
+        newest, older, dumping = {}, [], set()
+        for name in sorted(names, reverse=True):
+            m = self.DUMP.match(name)
+            if not m:
+                continue
+            path = os.path.join(directory, name)
+            if m["table"] in newest:
+                older.append(path)
+                continue
+            written = os.path.getmtime(path)
+            if written < self.first_up + self.args.settle:
+                continue
+            dumping.add(m["table"])
+            if time.time() - written >= self.args.quiet:
+                newest[m["table"]] = path
+        if set(newest) != dumping:
+            return {}, []
+        return newest, older
+
+    def prune(self, directory):
+        """While nothing is built BIRD goes on dumping: keep the last few."""
+        kept = {}
+        for name in sorted(os.listdir(directory), reverse=True):
+            m = self.DUMP.match(name)
+            if m:
+                kept[m["table"]] = kept.get(m["table"], 0) + 1
+                if kept[m["table"]] > 4:
+                    os.unlink(os.path.join(directory, name))
+
+    def due(self, s):
+        """Called between rounds so that a session that drops is seen at once."""
+        self.watch()
+
+    def run(self, s):
+        directory = s["bgp_mrt_dir"]
+        if not self.watch():
+            if os.path.isdir(directory):
+                self.prune(directory)
+            raise Failed("the BGP session is not up" if self.since is None
+                         else "waiting for the full table")
+        newest, older = self.dumps(directory)
+        if not newest:
+            raise Failed("no finished dump from BIRD yet")
+        out = os.path.join(s["bgp_dir"], "live.mmdb")
+        state = self.since
+        own = number(s["bgp_own_asn"], "0")
+        with tempfile.TemporaryDirectory(dir=self.args.work_dir) as tmp:
+            built = os.path.join(tmp, "live.mmdb")
+            build(self.args, ["--out", built, "--min-peers",
+                              str(number(s["bgp_live_min_peers"], "1")),
+                              *(["--mark-asn", str(own)] if own else []),
+                              *common_options(s, self.args), *sorted(newest.values())])
+            # a session that dropped meanwhile may have emptied the dumps
+            if self.session() != state:
+                raise Failed("the BGP session changed during the build")
+            build(self.args, ["--out", out, "--publish", built])
+        for path in older:
+            os.unlink(path)
+        self.status.set(build_epoch=build_epoch(out), built=int(time.time()))
+        return ""
+
+
+# ── The loop ─────────────────────────────────────────────────────────────────
+
+def turn(source, s):
+    """One round of one source, its result in the status."""
+    error = ""
+    try:
+        if not s["bgp_dir"]:
+            raise Failed("config:policy_bgp_dir is not set")
+        error = source.run(s) or ""
+    except (Failed, OSError, subprocess.TimeoutExpired) as e:
+        error = str(e)[:300]
+        log(f"{source.name}: {error}")
+    source.status.set(checked=int(time.time()), error=error)
+    return error
+
+
+def keep(source, vk, args):
+    """Look after one source for ever (or once)."""
+    due = 0.0
+    while True:
+        try:
+            s = Settings(vk)
+        except (OSError, ValkeyError) as e:
+            log(f"cannot read the settings: {e}")
+            if args.once:
+                return 1
+            time.sleep(args.tick)
+            continue
+        listed = s.listed()
+        error = ""
+        if listed is not None and source.name in listed:
+            if time.monotonic() >= due:
+                error = turn(source, s)
+                # a failure is tried again sooner than the next round
+                wait = source.interval(s)
+                due = time.monotonic() + (min(wait, max(60, args.tick)) if error else wait)
+            elif hasattr(source, "due"):
+                source.due(s)
+        else:
+            due = 0.0
+        if args.once:
+            return 1 if error else 0
+        time.sleep(args.tick)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="asnfeedd", description="Keep the BGP ASN databases.")
+    ap.add_argument("--valkey-host", default=os.environ.get("DNS_VALKEY_HOST", "127.0.0.1"))
+    ap.add_argument("--valkey-port", type=int,
+                    default=int(os.environ.get("DNS_VALKEY_PORT", "6379")))
+    ap.add_argument("--work-dir", default="/var/lib/asnfeedd/work")
+    ap.add_argument("--once", action="store_true", help="one round of each listed source")
+    ap.add_argument("--tick", type=float, default=10, help="seconds between looks")
+    ap.add_argument("--jitter", type=float, default=0.25,
+                    help="random wait before downloading, as a part of the interval")
+    ap.add_argument("--timeout", type=int, default=1800, help="for a download or a build, seconds")
+    ap.add_argument("--max-download", type=int, default=2 << 30, help="bytes, compressed")
+    ap.add_argument("--max-unpacked", type=int, default=24 << 30, help="bytes")
+    ap.add_argument("--birdc", default="birdc")
+    ap.add_argument("--bird-socket")
+    ap.add_argument("--bird-protocol", action="append", default=[],
+                    help="only these BGP protocols (default: all)")
+    ap.add_argument("--settle", type=float, default=600,
+                    help="seconds after the session comes up before a table is used")
+    ap.add_argument("--quiet", type=float, default=5,
+                    help="seconds a dump must be left alone to count as finished")
+    ap.add_argument("--builder", default=BUILDER)
+    ap.add_argument("--extractor")
+    ap.add_argument("--ca-file", help="for tests: the CA of a test server")
+    ap.add_argument("--test-base", action="append", default=[], metavar="PROJECT=URL",
+                    help="for tests: another server for a project")
+    ap.add_argument("--allow-root", action="store_true", help="for tests")
+    args = ap.parse_args(argv)
+    if os.geteuid() == 0 and not args.allow_root:
+        ap.error("not as root: it reads untrusted data and needs no privilege")
+    password = os.environ.get("DNS_VALKEY_PASSWORD", "")
+    os.makedirs(args.work_dir, exist_ok=True)
+    vk = ValkeyClient(args.valkey_host, args.valkey_port, password)
+    sources = [cls(args, Status(vk, cls.name)) for cls in (Offline, Online, Live)]
+    if args.once:
+        return max(keep(source, vk, args) for source in sources)
+    threads = [threading.Thread(target=keep, args=(source, vk, args), daemon=True)
+               for source in sources]
+    for t in threads:
+        t.start()
+    while all(t.is_alive() for t in threads):
+        time.sleep(1)
+    log("a source's thread ended")
+    return 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(0)
