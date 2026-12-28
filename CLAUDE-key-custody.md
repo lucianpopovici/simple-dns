@@ -9,7 +9,7 @@ and D6 decided by the owner the same day. D2 and D5 are the spec's own defaults.
 |-----:|---------|-----------|--------|
 | Fix 1 | A key that cannot be read is never replaced (CSA-KEY-001) | dnsd, certd | **Done** 2026-12-28 (`make check-dnssec-key-safety`) |
 | Fix 2 | Key reload must not free keys in use (CSA-CONC-003) | dnsd | **Done** 2026-12-28 (`make check-dnssec-reload-race`) |
-| Add 1 | Sealed-value format, key file, `secret.{c,h}` | libsecret (new) | Specced |
+| Add 1 | Sealed-value format, key file, `secret.{c,h}` | libsecret (new) | **Done** 2026-12-28 (`make check-secret`, `fuzz-secret`); no daemon uses it yet (Add 2) |
 | Add 2 | Every reader opens sealed values | all daemons | Specced |
 | Add 3 | Every writer seals; schema 2.x switches it on | dnsd, certd, libdnswire | Specced |
 | Add 4 | `tools/dns-secret` | tools | Specced |
@@ -315,8 +315,15 @@ require  dnssec
 - `require <class>` refuses plaintext for that class, on reading and on writing.
   It lives here, not in Valkey, where whoever plants a plaintext key could also
   switch the check off.
-- Must be a regular file (`O_NOFOLLOW`), mode 0400 or 0600, owned by root or the
-  daemon's user. Any malformed line rejects the whole file.
+- Must be a regular file, mode 0400 or 0600, owned by root or the daemon's user.
+  Any malformed line rejects the whole file.
+- The checks are on the opened file, so a symlink to a good file is accepted:
+  Kubernetes mounts secrets as symlinks. Set `defaultMode: 0400` there; the default
+  0644 is refused.
+- Mode 0440 is accepted on root's files only: a systemd credential for a `User=`
+  service shows it because of its ACL.
+- The same key on two lines is refused, since it would undo D1. So is `require` for
+  a class without a key.
 - Read once, **before** `sandbox_apply` (`dns_server.c:13509`): a chroot may hide
   it. A new key therefore needs a restart.
 - `DNS_SECRETS_FILE` set but unusable: exit 1. Unset: no keys, plaintext only.
@@ -326,6 +333,9 @@ require  dnssec
 ```c
 sec_class_t sec_class_of(const char *vk_key);         /* SEC_NONE: not a secret */
 int sec_load_file(const char *path, char *err, size_t errsz);
+int sec_load_env(char *err, size_t errsz);           /* DNS_SECRETS_FILE; 0 = unset */
+int sec_can_seal(const char *vk_key);
+int sec_required(const char *vk_key);
 int sec_seal(const char *vk_key, const char *plain, char *out, size_t outsz);
 int sec_open(const char *vk_key, const char *stored, char *out, size_t outsz);
 /* SEC_OK 1, SEC_PLAIN 2; negative: FORMAT, NOKEY, AUTH, SPACE, PLAIN_REFUSED, CRYPTO */
@@ -336,8 +346,9 @@ int sec_open(const char *vk_key, const char *stored, char *out, size_t outsz);
 **Guardrail (do NOT)**
 
 - Do not decode with `b64std_dec` or `hex_dec` (`dns_wire.c:110`, `:122`): both
-  accept invalid input. Use `EVP_DecodeBlock` after checking the alphabet and
-  length, and strict hex as in `policy_live.c`.
+  accept invalid input. `EVP_DecodeBlock` alone is not enough either: it skips
+  white space and ignores stray bits before the padding. Encode the result again
+  and compare.
 - Do not return any output unless the tag verified; clear the buffer.
 - Do not fall back to treating a value that starts with `enc:` as plaintext.
 
@@ -346,7 +357,8 @@ int sec_open(const char *vk_key, const char *stored, char *out, size_t outsz);
 - The test vector, both ways. Every one-character change and every truncation is
   refused. Moving a value to another name is refused.
 - Two keys in a class: the old kid opens, the new one seals.
-- File mode 0644, symlink, duplicate kid, short or long key: refused.
+- File mode 0644, a symlink to such a file, duplicate kid, short or long key:
+  refused.
 - `sec_open` fuzzed under ASan/UBSan, 60 s in CI, with a seed corpus.
 
 ---

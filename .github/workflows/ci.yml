@@ -71,6 +71,7 @@ jobs:
           make check-dnssec           OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
           make check-wire             OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
           make check-relay-pool       OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+          make check-secret           OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
           POLICY_SPEED_LIMIT_US=10 make check-policy OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
           make check-conformance      OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
           make check-svcb             OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
@@ -928,6 +929,17 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y clang libssl-dev
       - name: Build + 60s smoke + corpus replay
         run: make fuzz-policy OSSL_INC=/usr/include OSSL_LIB=/usr/lib/x86_64-linux-gnu
+
+  fuzz-secret-smoke:
+    name: Fuzz smoke (sealed secrets and key file)
+    runs-on: ubuntu-latest
+    # libFuzzer over secret.c: anyone who can write to Valkey picks the input.
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clang + OpenSSL headers
+        run: sudo apt-get update && sudo apt-get install -y clang libssl-dev
+      - name: Build + 60s smoke + corpus replay
+        run: make fuzz-secret OSSL_INC=/usr/include OSSL_LIB=/usr/lib/x86_64-linux-gnu
 
   fuzz-mrt-smoke:
     name: Fuzz smoke (MRT routing tables)

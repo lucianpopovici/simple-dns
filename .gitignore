@@ -64,6 +64,8 @@ tests/test_mdnsd_lookup
 tests/test_sandbox_caps
 fuzz/fuzz_policy
 tests/test_policy
+tests/test_secret
+fuzz/fuzz_secret
 tests/test_policy_speed
 tools/policy-test
 fuzz/fuzz_mrt
