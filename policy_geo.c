@@ -97,6 +97,11 @@ int pol_geo_open(void) {
     return 0;
 }
 
+int pol_geo_public(const client_addr_t *a) {
+    (void) a;
+    return 0; /* no database can be asked about it */
+}
+
 void pol_geo_configure_sources(const pol_geo_cfg_t *c, pol_geo_log_fn log) {
     pol_geo_configure(c->country_path, c->asn_path[0] ? c->asn_path : c->bgp_dir, log);
 }
@@ -594,6 +599,11 @@ static int lookup_addr(const client_addr_t *a, struct sockaddr_storage *ss) {
     s4->sin_family = AF_INET;
     memcpy(&s4->sin_addr, v4, 4);
     return 1;
+}
+
+int pol_geo_public(const client_addr_t *a) {
+    struct sockaddr_storage ss;
+    return lookup_addr(a, &ss);
 }
 
 /* 1 and *res filled if the address is listed. */

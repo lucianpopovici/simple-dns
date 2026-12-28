@@ -368,6 +368,45 @@ int main(void) {
         g_csprng_fail = 0;
     }
 
+    /* ── EDNS Client Subnet (RFC 7871), CLAUDE-policy.md Add 7 ──────────────── */
+    {
+        /* header (arcount 1), no question, OPT with one Client Subnet option */
+        uint8_t q[64] = {0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 41, 4, 208, 0, 0, 0, 0};
+        const uint8_t good[] = {0, 11, 0, 8, 0, 7, 0, 1, 24, 0, 203, 0, 113};
+        memcpy(q + 21, good, sizeof(good));
+        int len = 21 + (int) sizeof(good);
+        edns_info_t ei;
+        edns_parse(q, len, &ei);
+        check(ei.has_ecs && !ei.ecs_bad && ei.ecs_family == 1 && ei.ecs_source == 24 &&
+                  ei.ecs_addr[0] == 203 && ei.ecs_addr[2] == 113 && ei.ecs_addr[3] == 0,
+              "ecs: a /24 parses");
+        q[29] = 20; /* source prefix: 113 has a bit beyond it */
+        edns_parse(q, len, &ei);
+        check(ei.ecs_bad && !ei.has_ecs, "ecs: bits beyond the prefix are malformed");
+        q[29] = 24;
+        q[30] = 1; /* scope */
+        edns_parse(q, len, &ei);
+        check(ei.ecs_bad && !ei.has_ecs, "ecs: a scope in a query is malformed");
+        q[30] = 0;
+        edns_parse(q, len - 1, &ei);
+        check(ei.ecs_bad && !ei.has_ecs, "ecs: an option cut off by the packet end");
+
+        uint8_t out[128] = {0};
+        edns_parse(q, len, &ei);
+        ei.ecs_echo = 1;
+        ei.ecs_scope = 24;
+        int end = edns_append_opt(out, 12, sizeof(out), 0, 0, 0, &ei, NULL, NULL, -1, NULL, -1, 0,
+                                  NULL, 0, 0, 0, 0);
+        const uint8_t echoed[] = {0, 8, 0, 7, 0, 1, 24, 24, 203, 0, 113};
+        check(end == 23 + (int) sizeof(echoed) && memcmp(out + 23, echoed, sizeof(echoed)) == 0,
+              "ecs: echoed with the scope");
+        ei.ecs_echo = 0;
+        memset(out, 0, sizeof(out));
+        check(edns_append_opt(out, 12, sizeof(out), 0, 0, 0, &ei, NULL, NULL, -1, NULL, -1, 0, NULL,
+                              0, 0, 0, 0) == 23,
+              "ecs: not echoed unless the server uses it");
+    }
+
     printf("%s\n", g_fail ? "FAILURES" : "ALL TESTS PASSED");
     return g_fail;
 }

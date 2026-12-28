@@ -258,6 +258,8 @@ glance:
   avoidance: `dnsd` advertises a 1232-byte EDNS buffer and caps the *effective*
   UDP response at 1232 even when a client advertises more, setting TC so the
   client retries over TCP rather than emitting a fragmentable datagram.
+- **Client Subnet** (RFC 7871): `dnsd` can use it for `filter` rules, from
+  listed resolvers only; off by default (see *Client Subnet* above).
 - **mDNS / DNS-SD** (`mdnsd`): 6762 + 6763, dual-stack IPv4 + IPv6.
 - **PKI bootstrap** (`certd`): ACME (8555, dns-01 and tls-alpn-01/8737, DNS
   and IP identifiers/8738, renewal-info/9773, STAR recurrent orders/8739)
@@ -518,7 +520,31 @@ from MaxMind DB files you provide. Build with libmaxminddb
   clients (`policy_geo_*`).
 - `tools/policy-test eval --country-db F --asn-db F --client IP ...` shows what
   an address resolves to.
-- `dnsd` sees the address of the resolver that asks, not of its users.
+- `dnsd` sees the address of the resolver that asks, not of its users, unless
+  you use Client Subnet (below).
+
+#### Client Subnet (RFC 7871)
+
+A resolver can send part of its user's address with a query. `dnsd` reads it
+only from the resolvers in `config:ecs_allow` (addresses and prefixes, IPv4 and
+IPv6; empty, the default, means off), because the data says something about the
+user and anyone can put anything in it.
+
+    redis-cli set config:ecs_allow "8.8.8.0/24, 2001:4860:4860::/48"
+
+- The subnet is used for `asn=`, `country=`, `continent=`, `rpki=` and
+  `upstream=` in answers from your zones. `net=`, bindings, tokens,
+  certificates, ACLs and rate limits still judge the resolver's address.
+- **It only changes which addresses a `filter` rule keeps.** `refuse`, `drop`,
+  `nxdomain` and `nodata` are decided by the resolver's own address, because a
+  resolver serves a negative answer to all its users. If the filter for the
+  subnet would leave nothing, the subnet is ignored for that query.
+- A private or reserved subnet, or a prefix length of 0, is not looked up. A
+  public subnet the database does not list matches no location rule.
+- The option is echoed with scope = source prefix length when the policy has
+  location or ASN rules and the answer has records, else scope 0.
+- From a listed resolver, a malformed option is answered FORMERR.
+- Forwarded (out-of-zone) queries and `resolverd` do not use it.
 
 ### ASNs from BGP routing data
 

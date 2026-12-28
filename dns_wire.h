@@ -105,6 +105,7 @@
 #define EDNS_MAX_UDP 1232       /* current BCP 2020 recommendation */
 #define EDNS_OPT_UPDATE_LEASE 2 /* RFC 9664 — "UL": DNS-SD SRP lease negotiation */
 #define EDNS_OPT_NSID 3
+#define EDNS_OPT_CLIENT_SUBNET 8 /* RFC 7871 */
 #define EDNS_OPT_COOKIE 10
 #define EDNS_OPT_KEEPALIVE 11
 #define EDNS_OPT_PADDING 12
@@ -188,6 +189,16 @@ typedef struct {
     uint32_t update_lease;
     int has_update_key_lease; /* set iff the 8-byte variant was sent */
     uint32_t update_key_lease;
+    /* RFC 7871 Client Subnet. ecs_bad: the option is wrongly formed, or given
+     * twice. A server that uses it answers FORMERR. */
+    int has_ecs;
+    int ecs_bad;
+    uint8_t ecs_family; /* 1 IPv4, 2 IPv6, 0 only with source 0 */
+    uint8_t ecs_source;
+    uint8_t ecs_addr[16]; /* zero beyond the source prefix */
+    /* for the reply: a server that uses the option sets these to echo it */
+    int ecs_echo;
+    uint8_t ecs_scope;
 } edns_info_t;
 
 /* ── Small string helpers ────────────────────────────────────────────────── */

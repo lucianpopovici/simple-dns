@@ -59,6 +59,8 @@ int pol_live_enabled(void);
 /* 0 if policy is off (nothing to release). */
 int pol_live_eval(const pol_client_t *c, const char *qname, uint16_t qtype, int count,
                   pol_decision_t *d);
+/* 1 if the version the decision came from has location or ASN conditions. */
+int pol_live_places(const pol_decision_t *d);
 /* What the same client would get for another name or type, not counted. */
 pol_action_t pol_live_peek(const pol_decision_t *d, const char *qname, uint16_t qtype);
 void pol_live_release(pol_decision_t *d);

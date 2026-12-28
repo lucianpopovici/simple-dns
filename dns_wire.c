@@ -1308,6 +1308,32 @@ static int skip_name(const uint8_t *pkt, int plen, int off) {
     return -1;
 }
 
+/* One Client Subnet option of a query (RFC 7871 §6, §7.1.2). */
+static void parse_client_subnet(const uint8_t *d, int len, edns_info_t *ei) {
+    int bad = ei->has_ecs || ei->ecs_bad || len < 4;
+    if (!bad) {
+        int family = (int) get16(d, 0);
+        int source = d[2];
+        int max = family == 1 ? 32 : family == 2 ? 128 : 0;
+        int octets = (source + 7) / 8;
+        /* a query's scope is 0; the address has just the prefix's octets and
+         * nothing set beyond it */
+        bad = (family != 1 && family != 2 && (family != 0 || source != 0)) || source > max ||
+              d[3] != 0 || len - 4 != octets ||
+              ((source % 8) != 0 && (d[4 + octets - 1] & (0xFF >> (source % 8))) != 0);
+        if (!bad) {
+            ei->has_ecs = 1;
+            ei->ecs_family = (uint8_t) family;
+            ei->ecs_source = (uint8_t) source;
+            memcpy(ei->ecs_addr, d + 4, (size_t) octets);
+        }
+    }
+    if (bad) {
+        ei->ecs_bad = 1;
+        ei->has_ecs = 0;
+    }
+}
+
 void edns_parse(const uint8_t *pkt, int plen, edns_info_t *ei) {
     memset(ei, 0, sizeof(*ei));
     ei->max_udp = 512;
@@ -1361,7 +1387,12 @@ void edns_parse(const uint8_t *pkt, int plen, edns_info_t *ei) {
                 uint16_t oc = get16(pkt, rp);
                 uint16_t ol = get16(pkt, rp + 2);
                 rp += 4;
-                if (oc == EDNS_OPT_NSID) {
+                if (oc == EDNS_OPT_CLIENT_SUBNET) {
+                    if (rp + (int) ol <= plen && rp + (int) ol <= rend)
+                        parse_client_subnet(pkt + rp, ol, ei);
+                    else
+                        ei->ecs_bad = 1;
+                } else if (oc == EDNS_OPT_NSID) {
                     ei->nsid_req = 1;
                 } else if (oc == EDNS_OPT_COOKIE && ol >= DNS_COOKIE_CLIENT_LEN) {
                     if (rp + ol <= plen) {
@@ -1951,6 +1982,21 @@ int edns_append_opt(uint8_t *buf, int off, int blen, int is_tcp, int do_bit, uin
             memcpy(buf + rdata_off + 4 + DNS_COOKIE_CLIENT_LEN, scookie, DNS_COOKIE_SERVER_LEN);
             rdata_off += total;
             rdata_len += total;
+        }
+    }
+    /* Client Subnet (RFC 7871 §7.2.1): the query's family, prefix and address,
+     * with the scope the answer holds for */
+    if (req_ei && req_ei->has_ecs && req_ei->ecs_echo) {
+        int octets = (req_ei->ecs_source + 7) / 8;
+        if (octets <= 16 && rdata_off + 8 + octets < blen) {
+            put16(buf, rdata_off, EDNS_OPT_CLIENT_SUBNET);
+            put16(buf, rdata_off + 2, (uint16_t) (4 + octets));
+            put16(buf, rdata_off + 4, req_ei->ecs_family);
+            buf[rdata_off + 6] = req_ei->ecs_source;
+            buf[rdata_off + 7] = req_ei->ecs_scope;
+            memcpy(buf + rdata_off + 8, req_ei->ecs_addr, (size_t) octets);
+            rdata_off += 8 + octets;
+            rdata_len += 8 + octets;
         }
     }
     /* TCP keepalive: suggest 30s (300 units of 100ms, RFC 7828) */

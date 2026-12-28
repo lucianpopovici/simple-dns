@@ -645,18 +645,20 @@ int pol_live_eval(const pol_client_t *c, const char *qname, uint16_t qtype, int 
     pol_geo_client_t routes;
     routes.looked = 0;
     routes.listed = 0;
+    /* a client subnet moves only the location and ASN conditions */
+    const client_addr_t *where = c->geo_addr.family ? &c->geo_addr : &c->addr;
     if (!bound.geo && (policy_uses_geo(s->p) & POL_GEO_COUNTRY)) {
-        pol_geo_place(&c->addr, &geo);
+        pol_geo_place(where, &geo);
         bound.geo = &geo;
     }
     if (!bound.route && (policy_uses_geo(s->p) & POL_GEO_ASN)) {
-        pol_geo_client_init(&routes, &c->addr);
+        pol_geo_client_init(&routes, where);
         bound.route = pol_geo_route;
         bound.route_ctx = &routes;
     }
     c = &bound;
     policy_identify(s->p, c, &d->id);
-    if (bound.geo == &geo || routes.looked)
+    if (count && (bound.geo == &geo || routes.looked))
         pol_geo_count(geo.country[0] || geo.continent[0] || routes.listed);
     policy_decide(s->p, &d->id, qname, qtype, &v);
     d->snap = s;
@@ -675,6 +677,10 @@ int pol_live_eval(const pol_client_t *c, const char *qname, uint16_t qtype, int 
         log_hit(&v, &d->binding, d->action, v.line, 0, qname, qtype);
     }
     return 1;
+}
+
+int pol_live_places(const pol_decision_t *d) {
+    return d->snap && (policy_uses_geo(d->snap->p) & (POL_GEO_COUNTRY | POL_GEO_ASN)) != 0;
 }
 
 pol_action_t pol_live_peek(const pol_decision_t *d, const char *qname, uint16_t qtype) {

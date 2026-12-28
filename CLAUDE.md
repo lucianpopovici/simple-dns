@@ -263,6 +263,8 @@ Owns:
 - Dynamic UPDATE (2136) + TSIG (8945) + zone-authority check (3007).
 - AXFR/IXFR (5936/1995, journal-based) + NOTIFY (1996).
 - EDNS (6891), cookies (9018), padding, EDE (8914), NSID.
+- Client Subnet (7871) for policy `filter` rules, from `config:ecs_allow` only
+  (empty by default; `CLAUDE-policy.md` Add 7).
 
 Does **not** contain: mDNS, ACME, EST, the embedded HTTP/HTTPS management API,
 the config portal, or DoH HTTP parsing.

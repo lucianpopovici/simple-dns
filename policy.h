@@ -101,6 +101,7 @@ typedef struct {
 
 typedef struct {
     client_addr_t addr;           /* family 0 = unknown: matches no net= condition */
+    client_addr_t geo_addr;       /* where asn=, country= and continent= look; family 0: addr */
     int verified;                 /* the address is proven */
     const uint8_t *token;         /* SHA-256 of a proven token, or NULL */
     const uint8_t *cert;          /* SHA-256 of a verified certificate's key, or NULL */

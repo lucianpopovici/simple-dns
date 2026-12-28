@@ -40,6 +40,13 @@ for t in ("A", "SOA", "DNSKEY", "ANY"):
     q = dns.message.make_query("www." + ZONE, t, use_edns=0,
                                options=[dns.edns.GenericOption(3, b""), dns.edns.GenericOption(19, b"")])
     msgs.append(q.to_wire())
+# RFC 7871 Client Subnet: good, private, source 0 and malformed
+for data in (b"\x00\x01\x18\x00\xcb\x00\x71", b"\x00\x02\x30\x00\x20\x01\x0d\xb8\x00\x01",
+             b"\x00\x01\x08\x00\x0a", b"\x00\x00\x00\x00", b"\x00\x01\x14\x00\xcb\x00\x71",
+             b"\x00\x01\x18\x08\xcb\x00\x71", b"\x00\x01"):
+    q = dns.message.make_query("www." + ZONE, "A", use_edns=0,
+                               options=[dns.edns.GenericOption(8, data)])
+    msgs.append(q.to_wire())
 msgs.append(dns.message.make_query("version.bind", "TXT", rdclass="CH").to_wire())
 
 u = dns.update.UpdateMessage(ZONE)
