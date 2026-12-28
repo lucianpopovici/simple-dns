@@ -4415,7 +4415,12 @@ static int client_allowed_fd(int fd) {
 static void proxy_handle(int srv_fd, const uint8_t *pkt, int plen, const struct sockaddr *src,
                          socklen_t srclen) {
     uint8_t resp[DNS_BUF * 2];
-    if (!client_allowed_sa(src)) {
+    /* A loopback relay names its client in a PROXY v2 header; the ACL judges
+     * that client, the reply goes back to the relay. */
+    client_addr_t ca;
+    if (proxy_v2_resolve_dgram(&pkt, &plen, src, &ca, 1) != 0)
+        return;
+    if (!acl_allows(g_cfg.client_allow, &ca)) {
         int r = acl_refused_response(pkt, plen, resp, (int) sizeof(resp));
         if (r > 0)
             sendto(srv_fd, resp, r, 0, src, srclen);
@@ -4517,6 +4522,14 @@ static void proxy_handle_tcp(int cfd) {
     int got = 0;
     struct timeval tv = {.tv_sec = 5};
     setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    struct sockaddr_storage ss;
+    socklen_t sl = sizeof(ss);
+    if (getpeername(cfd, (struct sockaddr *) &ss, &sl) != 0)
+        goto done;
+    client_addr_t ca;
+    client_from_sockaddr(&ca, (struct sockaddr *) &ss);
+    if (proxy_v2_resolve_stream(cfd, &ca, 1) != 0)
+        goto done;
     while (got < 2) {
         int n = (int) recv(cfd, lb + got, 2 - got, 0);
         if (n <= 0)
@@ -4538,7 +4551,7 @@ static void proxy_handle_tcp(int cfd) {
     if (pkt[2] & 0x80)
         goto done; /* ignore responses */
     uint8_t resp[DNS_BUF * 2];
-    int off = client_allowed_fd(cfd)
+    int off = acl_allows(g_cfg.client_allow, &ca)
                   ? build_dns_response(pkt, qlen, 1 /* is_tcp */, resp, (int) sizeof(resp))
                   : acl_refused_response(pkt, qlen, resp, (int) sizeof(resp));
     if (off < 0)

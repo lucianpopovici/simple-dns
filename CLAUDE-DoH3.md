@@ -2,11 +2,11 @@
 
 Feature spec for DoH (RFC 8484) carried over HTTP/3 (RFC 9114), in front of the
 recursive resolver. Anchors are against `main` @ `0460878` (2026-11-16).
-**Status: specced; D1–D4 decided 2026-12-27. Nothing is implemented.**
+**Status: specced; D1–D4 decided 2026-12-27. Add 1 is done; the rest is not implemented.**
 
 | Add | RFC | Feature | Component | Status |
 |----:|-----|---------|-----------|--------|
-| 1 | — | PROXY v2 on resolverd's loopback listeners | resolverd | Specced, prototyped |
+| 1 | — | PROXY v2 on resolverd's loopback listeners | resolverd | **Done** |
 | 2 | — | Shared QUIC server helpers and relay pool | libquicsrv, relay_pool (new) | Specced |
 | 3 | 9114, 9204, 8484 | `doh3d`: HTTP/3 listener relaying to resolverd | doh3d (new) | Specced, design prototyped |
 | 4 | 9461 | `dohpath` SvcParamKey | libdnswire | Specced |

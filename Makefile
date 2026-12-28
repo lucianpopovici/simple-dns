@@ -130,7 +130,7 @@ VERSION_FLAGS := -DBUILD_VERSION='"$(GIT_SHA)"' -DBUILD_DATE='"$(BUILD_DATE)"'
 # Phony targets
 # =============================================================================
 .PHONY: all prod debug clean sign sign-openssl verify install uninstall \
-        check check-cds check-catalog check-scan-equivalence check-axfr-concurrency check-resolverd check-resolverd-cache check-resolverd-pog check-resolverd-cookie check-dnssec check-dnssec-live check-dnssec-validate check-ent check-tcp-plain check-resolverd-stress check-resolverd-tsan check-client-identity check-xfr-tsig-required check-qlog-escape check-sandbox-threads check-resolverd-acl check-apid-concurrency check-mdnsd-lookup check-dashboard-csrf check-sidecar-sandbox check-oob-reads check-dashboard-throttle check-notify-secondary check-reload-serial check-reload-tsan check-dnsd-serve-stale check-valkey-reconnect check-rrsig-signer check-axfr check-ixfr check-ixfr-wrap check-ixfr-client check-xfr-client check-xfr-refresh check-xfr-tsig check-dot-mtls check-ddns-acl check-ddns-sweeper check-notify check-ptr check-role check-sig0 check-update-auth check-srp check-forwarder check-lb check-lb-health check-wire check-conformance check-frag check-negttl check-svcb check-zonemd check-csync check-dnsxl check-rr-rotate check-enum check-enum-provision check-apid-auth check-classless-atomic check-rollover-txn check-txn-atomicity check-2317 check-zoneversion check-xot check-parent-notify check-error-reporting check-id-server check-ari check-acme-challenges check-caa check-star check-dns0x20 check-serve-stale check-aggressive-nsec check-ede check-ddr check-dns64 check-dp check-dso check-doq check-doq-behaviour check-eppd fuzz-wire fuzz-response fuzz-dnsd fuzz-tlv fuzz-doq fuzz-eppd gen-signing-key help ossl-sanity doqd-ossl-sanity \
+        check check-cds check-catalog check-scan-equivalence check-axfr-concurrency check-resolverd check-resolverd-cache check-resolverd-pog check-resolverd-cookie check-dnssec check-dnssec-live check-dnssec-validate check-ent check-tcp-plain check-resolverd-stress check-resolverd-tsan check-client-identity check-xfr-tsig-required check-qlog-escape check-sandbox-threads check-resolverd-acl check-resolverd-proxy check-apid-concurrency check-mdnsd-lookup check-dashboard-csrf check-sidecar-sandbox check-oob-reads check-dashboard-throttle check-notify-secondary check-reload-serial check-reload-tsan check-dnsd-serve-stale check-valkey-reconnect check-rrsig-signer check-axfr check-ixfr check-ixfr-wrap check-ixfr-client check-xfr-client check-xfr-refresh check-xfr-tsig check-dot-mtls check-ddns-acl check-ddns-sweeper check-notify check-ptr check-role check-sig0 check-update-auth check-srp check-forwarder check-lb check-lb-health check-wire check-conformance check-frag check-negttl check-svcb check-zonemd check-csync check-dnsxl check-rr-rotate check-enum check-enum-provision check-apid-auth check-classless-atomic check-rollover-txn check-txn-atomicity check-2317 check-zoneversion check-xot check-parent-notify check-error-reporting check-id-server check-ari check-acme-challenges check-caa check-star check-dns0x20 check-serve-stale check-aggressive-nsec check-ede check-ddr check-dns64 check-dp check-dso check-doq check-doq-behaviour check-eppd fuzz-wire fuzz-response fuzz-dnsd fuzz-tlv fuzz-doq fuzz-eppd gen-signing-key help ossl-sanity doqd-ossl-sanity \
         certd certd_debug mdnsd mdnsd_debug apid apid_debug resolverd resolverd_debug doqd doqd_debug eppd eppd_debug
 
 # Fail fast, with an actionable message, if the OpenSSL paths are wrong —
@@ -889,6 +889,34 @@ check-resolverd-acl: $(BIN_DEBUG) resolverd_debug
 	 test "$$D1" = UNCHECKED || { echo "  FAIL  --no-dnssec did not disable validation"; exit 1; }; \
 	 test "$$D2" != UNCHECKED -a -n "$$D2" || { echo "  FAIL  validation not running by default"; exit 1; }; \
 	 echo "  OK  resolverd refuses clients outside its ACL; --no-mdns and --no-dnssec work"
+
+# resolverd accepts PROXY v2 on its loopback UDP and TCP listeners
+# (CLAUDE-DoH3.md Add 1) and applies RESOLVERD_ALLOW to the named client.
+# Needs Valkey + python3-dnspython.
+check-resolverd-proxy: $(BIN_DEBUG) resolverd_debug
+	@echo "  CHECK  resolverd PROXY v2 + client ACL (Valkey + python3-dnspython)"
+	@python3 -c 'import dns.update' 2>/dev/null || { echo "  SKIP  python3 dnspython not installed"; exit 0; }; \
+	 ASAN_OPTIONS=detect_leaks=0 LISTEN_PORT=$(TPORT) ./$(BIN_DEBUG) > /tmp/dnsd_rdpx.log 2>&1 & DNS=$$!; \
+	 ASAN_OPTIONS=detect_leaks=0 LISTEN_PORT=5354 ./resolverd_debug --upstream 127.0.0.1:$(TPORT) \
+	   --no-mdns --no-valkey --allow 127.0.0.1 > /tmp/rd_proxy.log 2>&1 & RD=$$!;      \
+	 sleep 2;                                                                          \
+	 q() { python3 tests/client_probe.py query 127.0.0.1 5354 www.example.local "$$@"; }; \
+	 rc=0;                                                                             \
+	 for t in udp tcp; do                                                              \
+	   F=""; [ $$t = tcp ] && F=--tcp;                                                 \
+	   R1=$$(q $$F); R2=$$(q $$F --proxy 127.0.0.1); R3=$$(q $$F --proxy 203.0.113.9); \
+	   R4=$$(q $$F --proxy local); R5=$$(q $$F --proxy bad); R6=$$(q $$F);             \
+	   echo "  $$t: no header=[$$R1] allowed=[$$R2] outside=[$$R3] local=[$$R4] malformed=[$$R5] after=[$$R6]"; \
+	   test "$$R1" = "RCODE 0" -a "$$R6" = "RCODE 0" || { echo "  FAIL  $$t: plain query not answered"; rc=1; }; \
+	   test "$$R2" = "RCODE 0" || { echo "  FAIL  $$t: header naming an allowed client not answered"; rc=1; }; \
+	   test "$$R3" = "RCODE 5" || { echo "  FAIL  $$t: client outside the ACL not refused"; rc=1; }; \
+	   test "$$R4" = "RCODE 5" || { echo "  FAIL  $$t: header naming no client borrowed loopback's access"; rc=1; }; \
+	   test "$$R5" = "NONE" || { echo "  FAIL  $$t: malformed header answered"; rc=1; }; \
+	 done;                                                                             \
+	 kill $$DNS $$RD 2>/dev/null || true; wait $$DNS $$RD 2>/dev/null || true;         \
+	 test "$$(cat /tmp/rd_proxy.log /tmp/dnsd_rdpx.log | grep -c 'AddressSanitizer\|runtime error')" -eq 0 || { echo "  FAIL  sanitizer report"; rc=1; }; \
+	 test $$rc -eq 0 || exit 1;                                                        \
+	 echo "  OK  resolverd judges a relayed client by its own address"
 
 # CSA-DOS-003 (CLAUDE-medium-fixes.md 7e): apid serves connections
 # concurrently. With three clients connected and silent, /health from a

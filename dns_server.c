@@ -12155,30 +12155,10 @@ static void dot_thread_body(dot_conn_t *cp) {
     }
     /* CSA-AUTH-006: apid/doqd prefix a PROXY v2 header carrying the real
      * client. Honoured only on the plain listener and only from loopback; a
-     * malformed header from loopback closes the connection. */
-    if (!c.is_tls && client_is_loopback(&c.addr)) {
-        uint8_t ph[PROXY_V2_MAX_HDR];
-        ssize_t pk = recv(c.fd, ph, 16, MSG_PEEK | MSG_WAITALL);
-        if (pk < 16) {
-            /* Nothing usable within the handshake window (every DNS-over-TCP
-             * message is >= 19 octets): drop it now, as a silent client. */
-            close(c.fd);
-            return;
-        }
-        {
-            client_addr_t pc;
-            if (proxy_v2_parse(ph, PROXY_V2_SIG_LEN, &pc) != 0) { /* signature present */
-                int total = 16 + ((ph[14] << 8) | ph[15]);
-                if (total > (int) sizeof(ph) ||
-                    recv(c.fd, ph, (size_t) total, MSG_WAITALL) != total ||
-                    proxy_v2_parse(ph, total, &pc) != total) {
-                    close(c.fd);
-                    return;
-                }
-                if (pc.family)
-                    c.addr = pc;
-            }
-        }
+     * malformed header from loopback closes the connection, as does silence. */
+    if (!c.is_tls && proxy_v2_resolve_stream(c.fd, &c.addr, 0) != 0) {
+        close(c.fd);
+        return;
     }
     char cip[INET6_ADDRSTRLEN];
     client_ntop(&c.addr, cip, sizeof(cip));
@@ -12691,29 +12671,6 @@ static int forward_dispatch_udp(int sock, const uint8_t *pkt, int plen, const st
     return 1;
 }
 
-/* Who sent this datagram? The socket source — unless it is loopback and the
- * payload starts with a PROXY v2 header from apid/doqd (CSA-AUTH-006), in
- * which case the header's client is used and the header is stripped
- * (pkt and nn advanced past it). Returns 0, or -1 to drop (malformed header from
- * loopback). The reply still goes to the socket source. */
-static int udp_client_resolve(const uint8_t **pkt, int *nn, const struct sockaddr *src,
-                              client_addr_t *out) {
-    client_from_sockaddr(out, src);
-    if (!client_is_loopback(out))
-        return 0;
-    client_addr_t pc;
-    int hl = proxy_v2_parse(*pkt, *nn, &pc);
-    if (hl < 0)
-        return -1;
-    if (hl > 0) {
-        *pkt += hl;
-        *nn -= hl;
-        if (pc.family)
-            *out = pc;
-    }
-    return 0;
-}
-
 /* Parse, log, resolve one UDP query. Returns response length (0 = drop).
  * Shared by the per-packet and the recvmmsg/sendmmsg worker loops. */
 static int udp_serve_one(const uint8_t *pkt, int nn, const client_addr_t *ca, uint8_t *resp,
@@ -12758,7 +12715,7 @@ static void *udp_worker_thread(void *arg) {
             const uint8_t *qp = pkt;
             int nn = (int) nr;
             client_addr_t ca;
-            if (udp_client_resolve(&qp, &nn, (struct sockaddr *) &cli, &ca) < 0)
+            if (proxy_v2_resolve_dgram(&qp, &nn, (struct sockaddr *) &cli, &ca, 0) < 0)
                 continue;
             /* Out-of-zone forward → off-thread, so a slow upstream cannot stall
              * this worker's recv queue. */
@@ -12815,7 +12772,7 @@ static void *udp_worker_thread(void *arg) {
                 continue;
             const uint8_t *qp = rxbuf[i];
             client_addr_t ca;
-            if (udp_client_resolve(&qp, &nn, (struct sockaddr *) &addrs[i], &ca) < 0)
+            if (proxy_v2_resolve_dgram(&qp, &nn, (struct sockaddr *) &addrs[i], &ca, 0) < 0)
                 continue;
             /* Forwardable queries are dispatched off-thread (they reply
              * themselves) and excluded from this sendmmsg batch. */
@@ -13316,7 +13273,7 @@ int main(int argc, char **argv) {
             const uint8_t *qp = pkt;
             int nn = (int) nr;
             client_addr_t ca;
-            if (nr > 0 && udp_client_resolve(&qp, &nn, (struct sockaddr *) &cli, &ca) < 0)
+            if (nr > 0 && proxy_v2_resolve_dgram(&qp, &nn, (struct sockaddr *) &cli, &ca, 0) < 0)
                 nn = 0; /* malformed PROXY header from loopback: drop */
             if (nn > 0 &&
                 forward_dispatch_udp(dns_sock, qp, nn, (struct sockaddr *) &cli, clen, &ca)) {
@@ -13355,7 +13312,8 @@ int main(int argc, char **argv) {
             const uint8_t *qp6 = pkt6;
             int nn6 = (int) nr6;
             client_addr_t ca6; /* the real v6 client (CSA-NET-003: was 0.0.0.0) */
-            if (nr6 > 0 && udp_client_resolve(&qp6, &nn6, (struct sockaddr *) &cli6, &ca6) < 0)
+            if (nr6 > 0 &&
+                proxy_v2_resolve_dgram(&qp6, &nn6, (struct sockaddr *) &cli6, &ca6, 0) < 0)
                 nn6 = 0;
             if (nn6 > 0) {
                 char cip6[INET6_ADDRSTRLEN];

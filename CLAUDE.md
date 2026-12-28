@@ -357,6 +357,13 @@ upstream cert verification once `/etc/ssl` is gone. (Its build carries
 `-Wno-misleading-indentation` because the dense — but clang-format-conformant —
 style trips that gcc heuristic; not a reformat TODO.)
 
+Client identity (done, `CLAUDE-DoH3.md` Add 1): the loopback UDP and TCP
+listeners accept a PROXY v2 header and `RESOLVERD_ALLOW` judges the named
+client; a header naming no address matches nothing. The receiving helpers
+(`proxy_v2_resolve_dgram`/`_stream`, libdnswire) are shared with `dnsd`, which
+keeps the socket source for such a header. The DoT listener never reads one.
+Guarded by `make check-resolverd-proxy`.
+
 Reads/writes Valkey: its persisted cache namespace only. It does not read the
 authoritative zone.
 
