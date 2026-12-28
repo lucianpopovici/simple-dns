@@ -114,6 +114,7 @@ OpenSSL ≥ 3.0 is required. The `Makefile` derives `OSSL_INC`/`OSSL_LIB` via
 | `config:https_port` | `8443` | HTTP/2 over TLS | everything; management with a verified certificate | required if a CA is set |
 | `config:http_port` | `8053` | HTTP/2 cleartext, prior knowledge | DoH, health, metrics, DDNS | none |
 | `config:http1_port` | `0` (off) | HTTP/1.0 cleartext | same as `http_port` | none |
+| `config:doh_tls_port` | `0` (off) | HTTP/2 over TLS | `/dns-query`, `/health` only | never requested |
 
 HTTP/1.0 clients of port 8053 (DDNS updates from routers and scripts, Prometheus
 scrapes of `/metrics`, health probes of `/health`) get `505` after an upgrade.
@@ -124,6 +125,21 @@ To keep them working:
 
 That port then serves HTTP/1.0 only. Management over HTTP/1.0 is not possible:
 it needs HTTPS. TLS clients must offer ALPN `h2`.
+
+### Public DoH
+
+`config:doh_tls_port` (for example `443`) serves DoH to clients without a
+certificate, while the management port keeps refusing them. It uses
+`cert:current`, whose names must cover the host name clients use. Its
+connections are counted apart (`config:doh_max_conns`, default 1024).
+
+`config:doh_backend` picks who answers on that port: `dnsd` (default,
+authoritative) or `resolverd` (recursive, on `config:doh_resolver_port`,
+default 5354; queries up to 8,192 octets; 8 s timeout). The other ports always
+use `dnsd`. Run a `resolverd` that accepts PROXY v2 before switching. It judges
+each client by its own address against `RESOLVERD_ALLOW`: do **not** open that
+list to the internet for roaming clients. A change to any of these keys needs a
+restart of `apid`.
 
 A DoH `GET` can carry any DNS message up to about 65,400 octets; `POST` up to
 65,535, with the same practical ceiling, since the query reaches `dnsd` in one

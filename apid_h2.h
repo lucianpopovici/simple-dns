@@ -16,6 +16,11 @@ typedef struct {
     int dns_port;         /* DoH backend on loopback */
     int relay_timeout_ms; /* for that backend */
     int max_dns;          /* largest query it takes */
+    int doh_only;         /* 404 for everything but DoH and /health */
+    /* Advertise HTTP/3 on DoH responses whose :authority names alt_svc_host;
+     * alt_svc_port 0 turns it off. */
+    int alt_svc_port;
+    const char *alt_svc_host;
 } apid_h2_cfg_t;
 
 /* Serve one connection until it ends. ssl is NULL for cleartext prior

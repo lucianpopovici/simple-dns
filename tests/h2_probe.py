@@ -27,11 +27,14 @@ import h2.events
 import h2.exceptions
 
 H2C, H1, TLS, DNS = 18071, 18072, 18473, 18074
+DOH, RESOLVER = 18475, 18076
 SIG = b"\r\n\r\n\x00\r\nQUIT\n"
 DNS_TYPE = "application/dns-message"
 KEYS = ["config:http_port", "config:http1_port", "config:https_port", "config:dns_port",
         "config:mtls_ca_pem", "config:tls_cert_pem", "config:tls_key_pem", "cert:current",
-        "config:ddns_secret", "config:apid_max_conns"]
+        "config:ddns_secret", "config:apid_max_conns", "config:doh_tls_port",
+        "config:doh_backend", "config:doh_resolver_port", "config:doh_max_conns",
+        "config:doh3_enabled", "config:doh3_adn", "config:doh3_port"]
 
 failed = False
 seen_clients = []
@@ -69,7 +72,7 @@ def stub():
     s.bind(("127.0.0.1", DNS))
 
     def reply(msg, src):
-        first = msg[13:17]
+        first = msg[13:17].lower()  # resolverd randomises case (0x20)
         if first == b"lost":
             return
         if first == b"slow":
@@ -80,6 +83,8 @@ def stub():
         while True:
             d, src = s.recvfrom(65535)
             if not d.startswith(SIG):
+                # resolverd asking its upstream (the public DoH cases)
+                threading.Thread(target=reply, args=(d, src), daemon=True).start()
                 continue
             alen = struct.unpack("!H", d[14:16])[0]
             seen_clients.append(socket.inet_ntoa(d[16:20]))
@@ -134,9 +139,9 @@ class H2:
     def flush(self):
         self.sock.sendall(self.conn.data_to_send())
 
-    def send(self, method, path, body=None, ctype=None, end=True):
+    def send(self, method, path, body=None, ctype=None, end=True, authority="localhost"):
         sid = self.conn.get_next_available_stream_id()
-        h = [(":method", method), (":scheme", "https"), (":authority", "localhost"),
+        h = [(":method", method), (":scheme", "https"), (":authority", authority),
              (":path", path)]
         if ctype:
             h.append(("content-type", ctype))
@@ -281,6 +286,90 @@ def common_cases(h2c, d):
     check(h2c.wait(slow)["status"] == 200, "and the delayed answer arrives")
     r = h2c.request("POST", "/dns-query", body=query("lost.example"), ctype=DNS_TYPE)
     check(r["status"] == 502, "a relay failure is 502")
+
+
+def public_doh_cases(binary, d):
+    """config:doh_tls_port, first answering from dnsd (the stub), then from a
+    real resolverd whose upstream is the stub."""
+    vk("set", "config:doh_tls_port", str(DOH))
+    vk("set", "config:doh_resolver_port", str(RESOLVER))
+    vk("set", "config:doh3_enabled", "1")
+    vk("set", "config:doh3_adn", "localhost")
+    q = query("fast.example")
+    apid = Apid(binary)
+    try:
+        if not apid.up(DOH):
+            check(False, "apid starts with a public DoH port: " + apid.output())
+            return
+        c = H2(DOH, tls_ctx(d))
+        r = c.request("POST", "/dns-query", body=q, ctype=DNS_TYPE)
+        check(r["status"] == 200 and r["body"][:2] == q[:2],
+              "public DoH works without a client certificate while a CA is set")
+        check("alt-svc" not in r["headers"], "no alt-svc with the dnsd backend")
+        check(c.request("GET", "/health")["status"] == 200, "public port: /health")
+        for name, cc in (("without", c), ("with", H2(DOH, tls_ctx(d, client=True)))):
+            got = [cc.request("GET", p)["status"] for p in
+                   ("/list", "/config", "/update?hostname=a.b&key=probesecret", "/metrics",
+                    "/zone/list", "/dns-query/sometoken")]
+            got.append(cc.request("POST", "/zone", body=b"name=a.b&type=A&value=1.2.3.4",
+                                  ctype="text/plain")["status"])
+            check(got == [404] * 7,
+                  "public port, %s a certificate: everything else is 404 %s" % (name, got))
+        check(apid.p.poll() is None, "apid still running")
+    finally:
+        apid.stop()
+
+    vk("set", "config:doh_backend", "resolverd")
+    env = dict(os.environ, LISTEN_PORT=str(RESOLVER), RESOLVERD_ALLOW="127.0.0.1/32",
+               ASAN_OPTIONS="detect_leaks=0")
+    log = tempfile.TemporaryFile()
+    res = subprocess.Popen([os.path.abspath("resolverd_debug"), "--upstream",
+                            "127.0.0.1:%d" % DNS], env=env, stdout=log, stderr=log)
+    apid = Apid(binary)
+    try:
+        time.sleep(1.5)
+        check(apid.up(DOH), "apid starts with the resolverd backend")
+
+        def rcode(r):
+            return r["body"][3] & 15 if r["status"] == 200 else None
+
+        c = H2(DOH, tls_ctx(d))
+        r = c.request("POST", "/dns-query", body=query("external.zz-probe.net"), ctype=DNS_TYPE)
+        check(rcode(r) == 0, "resolverd backend: an external name resolves")
+        check(r["headers"].get("alt-svc") == 'h3=":8444"; ma=3600',
+              "alt-svc names the HTTP/3 port for config:doh3_adn")
+        r = c.request("POST", "/dns-query", body=query("external.zz-probe.net"), ctype=DNS_TYPE,
+                      authority="other.example")
+        check("alt-svc" not in r["headers"], "no alt-svc for another host name")
+        out = H2(DOH, tls_ctx(d), src="127.1.0.1")
+        r = out.request("POST", "/dns-query", body=query("external.zz-probe.net"), ctype=DNS_TYPE)
+        check(rcode(r) == 5, "a client outside RESOLVERD_ALLOW gets REFUSED")
+        r = c.request("POST", "/dns-query", body=query("x.test", pad=9000), ctype=DNS_TYPE)
+        check(r["status"] == 413, "resolverd backend: 413 above 8,192 octets")
+        r = c.request("GET", "/dns-query?dns=" + b64(query("x.test", pad=9000)))
+        check(r["status"] == 414, "resolverd backend: 414 for a longer GET")
+        r = c.request("POST", "/dns-query", body=query("lost.zz-probe.net"), ctype=DNS_TYPE)
+        check(rcode(r) == 2, "a silent upstream gives 200 SERVFAIL")
+        res.terminate()
+        res.wait(10)
+        check(c.request("GET", "/health")["status"] == 200, "/health with resolverd down")
+        r = c.request("POST", "/dns-query", body=query("external2.zz-probe.net"), ctype=DNS_TYPE)
+        check(r["status"] == 502, "DoH with resolverd down is 502")
+    finally:
+        apid.stop()
+        if res.poll() is None:
+            res.terminate()
+
+    vk("set", "config:doh_backend", "both")
+    apid = Apid(binary)
+    try:
+        rc = apid.p.wait(10)
+    except subprocess.TimeoutExpired:
+        rc = 0
+    _, out = apid.stop()
+    check(rc != 0 and "config:doh_backend" in out, "an unknown doh_backend refuses to start")
+    for k in ("config:doh_tls_port", "config:doh_backend"):
+        vk("del", k)
 
 
 def main():
@@ -435,6 +524,8 @@ def main():
         check(alive and "ERROR: AddressSanitizer" not in out and "runtime error" not in out,
               "apid is still running, with no sanitizer report")
 
+        public_doh_cases(binary, d)
+
         # http1_port == http_port: HTTP/1.0 only there
         vk("set", "config:http1_port", str(H2C))
         apid = Apid(binary)
@@ -444,7 +535,9 @@ def main():
         apid = None
 
         # bad configuration refuses to start
-        for key, val, names in (("config:http1_port", str(TLS),
+        for key, val, names in (("config:doh_tls_port", str(TLS),
+                                 ("config:doh_tls_port", "config:https_port")),
+                                ("config:http1_port", str(TLS),
                                  ("config:http1_port", "config:https_port")),
                                 ("config:http1_port", "80x", ("config:http1_port",)),
                                 ("config:http1_port", "70000", ("config:http1_port",))):

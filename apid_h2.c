@@ -29,6 +29,7 @@ typedef struct h2_stream {
     int32_t id;
     apid_h2req_t req;
     int dispatched;
+    int alt_svc;
     api_resp_t rs;
     int sent;
     long long deadline;
@@ -108,13 +109,18 @@ static void respond(h2_conn_t *c, h2_stream_t *s) {
     char length[16];
     snprintf(status, sizeof(status), "%d", s->rs.code);
     snprintf(length, sizeof(length), "%d", s->rs.blen);
-    nghttp2_nv h[4];
+    char alt[48];
+    nghttp2_nv h[5];
     size_t n = 0;
     h[n++] = nv(":status", status);
     h[n++] = nv("content-type", s->rs.ctype);
     h[n++] = nv("content-length", length);
     if (!strcmp(s->rs.ctype, "application/dns-message"))
         h[n++] = nv("cache-control", "max-age=0"); /* RFC 8484 §5.1 */
+    if (s->alt_svc) {
+        snprintf(alt, sizeof(alt), "h3=\":%d\"; ma=3600", c->cfg->alt_svc_port);
+        h[n++] = nv("alt-svc", alt);
+    }
     nghttp2_data_provider body = {.source = {.ptr = s}, .read_callback = body_read};
     if (nghttp2_submit_response(c->session, s->id, h, n, &body) != 0)
         nghttp2_submit_rst_stream(c->session, NGHTTP2_FLAG_NONE, s->id, NGHTTP2_INTERNAL_ERROR);
@@ -137,10 +143,15 @@ static void dispatch(h2_conn_t *c, h2_stream_t *s) {
         return;
     }
     if (!api_doh_path(rq.path)) {
+        if (c->cfg->doh_only && strcmp(rq.path, "/health")) {
+            refuse(c, s, 404, "unknown endpoint\n");
+            return;
+        }
         c->cfg->handle(&rq, &s->rs);
         respond(c, s);
         return;
     }
+    s->alt_svc = c->cfg->alt_svc_port && api_authority_is(s->req.authority, c->cfg->alt_svc_host);
     uint8_t pkt[APID_MAX_DNS];
     int len = doh_extract(&rq, pkt, c->cfg->max_dns, &s->rs);
     if (len < 0) {

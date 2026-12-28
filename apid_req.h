@@ -50,6 +50,9 @@ void api_send(api_resp_t *rs, int code, const char *body);
 int qs_get(const char *qs, const char *key, char *out, int olen);
 
 int api_doh_path(const char *path);
+/* Does an :authority value name `host`? A port and a trailing dot are
+ * ignored. An IPv6 literal never matches. */
+int api_authority_is(const char *authority, const char *host);
 
 /* The DNS message a DoH request carries (RFC 8484), at most cap octets.
  * Returns its length, or -1 with `rs` holding the refusal. Each front end then

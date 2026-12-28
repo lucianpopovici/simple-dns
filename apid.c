@@ -23,6 +23,9 @@
  *                      config:ddns_secret and config:ddns_allow_suffix
  *   config:http1_port  (0)    HTTP/1.0 cleartext, the same endpoints. Equal to
  *                      http_port, that port serves HTTP/1.0 only.
+ *   config:doh_tls_port (0)   HTTP/2 over TLS for the public: /dns-query and
+ *                      /health only, no client certificate ever requested,
+ *                      relayed to config:doh_backend (dnsd or resolverd)
  *   config:https_port  (8443) HTTP/2 over TLS — is_mgmt=1 when mTLS verifies the
  *                      client against config:mtls_ca_pem; required for
  *                      /list, /zone, /config, /zone/{list,add,del},
@@ -70,6 +73,8 @@
 #define DNS_BUF 65535
 #define RELAY_WORKERS 64
 #define RELAY_QUEUE 1024
+#define RESOLVER_MAX_DNS 8192                  /* resolverd's DNS_BUF */
+#define RESOLVER_TIMEOUT_MS 8000               /* it recurses before it says SERVFAIL */
 #define HTTP1_BUF (APID_MAX_TARGET + HTTP_BUF) /* a full-size DoH GET or POST */
 #define DEFAULT_TTL 60
 #define MAX_ZONES_LIST 64  /* cap on zones scanned for longest-suffix resolution */
@@ -99,6 +104,13 @@ static int g_http_port = 8053;
 static int g_https_port = 8443;
 static int g_http1_port = 0; /* HTTP/1.0 cleartext; off unless configured */
 static relay_pool_t *g_relay_pool = NULL;
+/* The public DoH port (CLAUDE-apid-http2.md Add 4). */
+static int g_doh_tls_port = 0;
+static int g_doh_resolver = 0; /* config:doh_backend=resolverd */
+static int g_doh_resolver_port = 5354;
+static int g_doh_alt_svc_port = 0;
+static char g_doh3_adn[256] = "";
+static SSL_CTX *g_doh_ctx = NULL;
 static int g_dns_port = 5353; /* dnsd's UDP/TCP port on loopback */
 static char g_tls_cert_pem[MAX_PEM] = "";
 static char g_tls_key_pem[MAX_PEM] = "";
@@ -380,6 +392,15 @@ static void tls_reload(void) {
         tls_ctx_from_pem(g_tls_cert_pem, g_tls_key_pem, g_mtls_ca_pem, g_mtls_ca_pem[0] ? 1 : 0);
     if (g_https_ctx) {
         tls_ctx_require_h2(g_https_ctx);
+    }
+    if (g_doh_ctx) {
+        SSL_CTX_free(g_doh_ctx);
+        g_doh_ctx = NULL;
+    }
+    if (g_doh_tls_port) {
+        g_doh_ctx = tls_ctx_from_pem(g_tls_cert_pem, g_tls_key_pem, NULL, 0);
+        if (g_doh_ctx)
+            tls_ctx_require_h2(g_doh_ctx);
     }
     pthread_mutex_unlock(&g_tls_mutex);
     dns_log(LOG_INFO, "[TLS] HTTPS context %s (mTLS %s)\n",
@@ -932,7 +953,9 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
         char rb[320];
         /* apid's own ports are bound before it drops privileges */
         int restart = !strcmp(cfgkey, "http_port") || !strcmp(cfgkey, "https_port") ||
-                      !strcmp(cfgkey, "http1_port") || !strcmp(cfgkey, "doh_tls_port");
+                      !strcmp(cfgkey, "http1_port") || !strcmp(cfgkey, "doh_tls_port") ||
+                      !strcmp(cfgkey, "doh_backend") || !strcmp(cfgkey, "doh_resolver_port") ||
+                      !strcmp(cfgkey, "doh_max_conns");
         snprintf(rb, sizeof(rb), "ok: config:%s updated (%s)\n", cfgkey,
                  restart ? "restart apid" : "dnsd applies it live");
         api_send(rs, 200, rb);
@@ -1429,11 +1452,26 @@ static int expect_h2_preface(int fd) {
 }
 
 static void h2_cfg(apid_h2_cfg_t *cfg) {
+    memset(cfg, 0, sizeof(*cfg));
     cfg->handle = api_handle;
     cfg->pool = g_relay_pool;
     cfg->dns_port = g_dns_port;
     cfg->relay_timeout_ms = DNS_RELAY_TIMEOUT_MS;
     cfg->max_dns = APID_MAX_DNS;
+}
+
+/* The public port: its own backend, DoH and /health only. No fallback from one
+ * backend to the other — they give different answers. */
+static void h2_cfg_public(apid_h2_cfg_t *cfg) {
+    h2_cfg(cfg);
+    cfg->doh_only = 1;
+    if (g_doh_resolver) {
+        cfg->dns_port = g_doh_resolver_port;
+        cfg->relay_timeout_ms = RESOLVER_TIMEOUT_MS;
+        cfg->max_dns = RESOLVER_MAX_DNS;
+    }
+    cfg->alt_svc_port = g_doh_alt_svc_port;
+    cfg->alt_svc_host = g_doh3_adn;
 }
 
 /* ── Listeners ───────────────────────────────────────────────────────────── */
@@ -1464,11 +1502,15 @@ static int listen_on(int port) {
  * other request (including /health) for the whole 10 s read timeout. */
 static atomic_int g_apid_conns = 0;
 static int g_apid_max_conns = 128;
+/* counted apart, so public DoH cannot use up the slots an operator needs */
+static atomic_int g_doh_conns = 0;
+static int g_doh_max_conns = 1024;
 
 typedef enum {
     LISTEN_H2C,   /* config:http_port */
     LISTEN_HTTP1, /* config:http1_port */
     LISTEN_HTTPS, /* config:https_port */
+    LISTEN_DOH,   /* config:doh_tls_port */
     LISTEN_COUNT
 } listener_t;
 
@@ -1477,9 +1519,9 @@ typedef struct {
     listener_t kind;
 } apid_conn_t;
 
-static void apid_serve_https(int cfd) {
+static void apid_serve_https(int cfd, int public_doh) {
     pthread_mutex_lock(&g_tls_mutex);
-    SSL_CTX *ctx = g_https_ctx;
+    SSL_CTX *ctx = public_doh ? g_doh_ctx : g_https_ctx;
     SSL *ssl = ctx ? SSL_new(ctx) : NULL;
     pthread_mutex_unlock(&g_tls_mutex);
     if (!ssl)
@@ -1495,7 +1537,7 @@ static void apid_serve_https(int cfd) {
     int is_mgmt = 0;
     if (peer) {
         X509_free(peer);
-        is_mgmt = (SSL_get_verify_result(ssl) == X509_V_OK);
+        is_mgmt = !public_doh && SSL_get_verify_result(ssl) == X509_V_OK;
     }
     /* No ALPN at all: not an HTTP/2 client (RFC 9113 §3.2). */
     const unsigned char *alpn = NULL;
@@ -1503,7 +1545,10 @@ static void apid_serve_https(int cfd) {
     SSL_get0_alpn_selected(ssl, &alpn, &alen);
     if (alen == 2) {
         apid_h2_cfg_t cfg;
-        h2_cfg(&cfg);
+        if (public_doh)
+            h2_cfg_public(&cfg);
+        else
+            h2_cfg(&cfg);
         apid_h2_serve(cfd, ssl, is_mgmt, &cfg);
     }
     SSL_shutdown(ssl);
@@ -1513,8 +1558,8 @@ static void apid_serve_https(int cfd) {
 static void *apid_conn_thread(void *arg) {
     apid_conn_t c = *(apid_conn_t *) arg;
     free(arg);
-    if (c.kind == LISTEN_HTTPS) {
-        apid_serve_https(c.fd);
+    if (c.kind == LISTEN_HTTPS || c.kind == LISTEN_DOH) {
+        apid_serve_https(c.fd, c.kind == LISTEN_DOH);
     } else if (c.kind == LISTEN_HTTP1) {
         http1_serve(c.fd, NULL, 0);
     } else if (expect_h2_preface(c.fd)) {
@@ -1523,13 +1568,15 @@ static void *apid_conn_thread(void *arg) {
         apid_h2_serve(c.fd, NULL, 0, &cfg);
     }
     close(c.fd);
-    atomic_fetch_sub(&g_apid_conns, 1);
+    atomic_fetch_sub(c.kind == LISTEN_DOH ? &g_doh_conns : &g_apid_conns, 1);
     return NULL;
 }
 
 static void apid_dispatch(int cfd, listener_t kind) {
-    if (atomic_fetch_add(&g_apid_conns, 1) >= g_apid_max_conns) {
-        atomic_fetch_sub(&g_apid_conns, 1);
+    atomic_int *count = kind == LISTEN_DOH ? &g_doh_conns : &g_apid_conns;
+    int max = kind == LISTEN_DOH ? g_doh_max_conns : g_apid_max_conns;
+    if (atomic_fetch_add(count, 1) >= max) {
+        atomic_fetch_sub(count, 1);
         close(cfd); /* over the cap: shed load rather than queue */
         return;
     }
@@ -1539,7 +1586,7 @@ static void apid_dispatch(int cfd, listener_t kind) {
     apid_conn_t *c = malloc(sizeof(*c));
     if (!c) {
         close(cfd);
-        atomic_fetch_sub(&g_apid_conns, 1);
+        atomic_fetch_sub(count, 1);
         return;
     }
     c->fd = cfd;
@@ -1551,14 +1598,14 @@ static void apid_dispatch(int cfd, listener_t kind) {
     if (pthread_create(&tid, &attr, apid_conn_thread, c) != 0) {
         free(c);
         close(cfd);
-        atomic_fetch_sub(&g_apid_conns, 1);
+        atomic_fetch_sub(count, 1);
     }
     pthread_attr_destroy(&attr);
 }
 
 /* Listener sockets are bound in main() before sandbox_apply() (a port < 1024
  * needs root); the accept loops only serve them. */
-static int g_listen_fd[LISTEN_COUNT] = {-1, -1, -1};
+static int g_listen_fd[LISTEN_COUNT] = {-1, -1, -1, -1};
 
 static void *accept_thread(void *arg) {
     listener_t kind = (listener_t) (intptr_t) arg;
@@ -1615,7 +1662,8 @@ static int check_ports(void) {
         int port;
     } p[] = {{"config:http_port", g_http_port},
              {"config:http1_port", g_http1_port},
-             {"config:https_port", g_https_port}};
+             {"config:https_port", g_https_port},
+             {"config:doh_tls_port", g_doh_tls_port}};
     for (size_t i = 0; i < sizeof(p) / sizeof(p[0]); i++)
         for (size_t j = i + 1; j < sizeof(p) / sizeof(p[0]); j++) {
             if (!p[i].port || p[i].port != p[j].port)
@@ -1629,6 +1677,35 @@ static int check_ports(void) {
     return 0;
 }
 
+/* The backend and what goes with it. A change needs a restart, like the ports. */
+static int load_doh_config(void) {
+    char val[64] = "";
+    if (vk_get("config:doh_backend", val, sizeof(val)) && val[0]) {
+        if (!strcmp(val, "resolverd")) {
+            g_doh_resolver = 1;
+        } else if (strcmp(val, "dnsd")) {
+            dns_log(LOG_ERR, "[apid] FATAL: config:doh_backend '%s' is not dnsd or resolverd\n",
+                    val);
+            return -1;
+        }
+    }
+    if (load_port("config:doh_resolver_port", &g_doh_resolver_port) != 0)
+        return -1;
+    if (vk_get("config:doh_max_conns", val, sizeof(val)) && val[0] && atoi(val) > 0)
+        g_doh_max_conns = atoi(val);
+    /* The same service over HTTP/3 (CLAUDE-DoH3.md D4): only with the same
+     * backend, so only with resolverd. */
+    int port = 8444;
+    char enabled[8] = "";
+    vk_get("config:doh3_enabled", enabled, sizeof(enabled));
+    vk_get("config:doh3_adn", g_doh3_adn, sizeof(g_doh3_adn));
+    if (load_port("config:doh3_port", &port) != 0)
+        return -1;
+    if (g_doh_resolver && !strcmp(enabled, "1") && g_doh3_adn[0])
+        g_doh_alt_svc_port = port;
+    return 0;
+}
+
 static int load_config(void) {
     safe_strcpy(g_valkey_host, cfgenv("DNS_VALKEY_HOST", "127.0.0.1"), sizeof(g_valkey_host));
     g_valkey_port = atoi(cfgenv("DNS_VALKEY_PORT", "6379"));
@@ -1636,7 +1713,9 @@ static int load_config(void) {
     char val[64];
     if (load_port("config:http_port", &g_http_port) != 0 ||
         load_port("config:http1_port", &g_http1_port) != 0 ||
-        load_port("config:https_port", &g_https_port) != 0 || check_ports() != 0)
+        load_port("config:https_port", &g_https_port) != 0 ||
+        load_port("config:doh_tls_port", &g_doh_tls_port) != 0 || check_ports() != 0 ||
+        load_doh_config() != 0)
         return -1;
     if (vk_get("config:dns_port", val, sizeof(val)) && val[0])
         g_dns_port = atoi(val);
@@ -1689,9 +1768,10 @@ int main(int argc, char **argv) {
     ports[LISTEN_H2C] = g_http_port == g_http1_port ? 0 : g_http_port;
     ports[LISTEN_HTTP1] = g_http1_port;
     ports[LISTEN_HTTPS] = g_https_port;
-    static const char *what[LISTEN_COUNT] = {"HTTP/2 cleartext (DoH + DDNS)",
-                                             "HTTP/1.0 cleartext (DoH + DDNS)",
-                                             "HTTP/2 over TLS (DoH + mgmt)"};
+    ports[LISTEN_DOH] = g_doh_tls_port;
+    static const char *what[LISTEN_COUNT] = {
+        "HTTP/2 cleartext (DoH + DDNS)", "HTTP/1.0 cleartext (DoH + DDNS)",
+        "HTTP/2 over TLS (DoH + mgmt)", "HTTP/2 over TLS (public DoH)"};
     dns_log(LOG_NOTICE, "[apid] Starting: dnsd at 127.0.0.1:%d\n", g_dns_port);
     int bound = 0;
     for (int i = 0; i < LISTEN_COUNT; i++) {
@@ -1703,9 +1783,9 @@ int main(int argc, char **argv) {
         if (g_listen_fd[i] >= 0) {
             dns_log(LOG_NOTICE, "[apid] %s on :%d\n", what[i], ports[i]);
             bound++;
-        } else if (i == LISTEN_HTTP1) {
+        } else if (i == LISTEN_HTTP1 || i == LISTEN_DOH) {
             /* a silently missing port is worse than a failed start */
-            dns_log(LOG_ERR, "[apid] FATAL: config:http1_port %d cannot be bound\n", ports[i]);
+            dns_log(LOG_ERR, "[apid] FATAL: %s :%d cannot be bound\n", what[i], ports[i]);
             return 1;
         }
     }
@@ -1713,6 +1793,10 @@ int main(int argc, char **argv) {
         dns_log(LOG_ERR, "[apid] FATAL: no listener could be bound\n");
         return 1;
     }
+    if (g_doh_tls_port)
+        dns_log(LOG_NOTICE, "[apid] public DoH answers from %s on 127.0.0.1:%d\n",
+                g_doh_resolver ? "resolverd" : "dnsd",
+                g_doh_resolver ? g_doh_resolver_port : g_dns_port);
     /* Every thread starts after this, so all of them run confined. */
     apply_apid_sandbox();
     g_relay_pool = relay_pool_new(RELAY_WORKERS, RELAY_QUEUE);

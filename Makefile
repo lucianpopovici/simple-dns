@@ -942,7 +942,7 @@ check-relay-pool: tests/test_relay_pool.c relay_pool.c relay_pool.h $(WIRE_SRC) 
 # CLAUDE-apid-http2.md: apid's HTTP/2 and HTTP/1.0 ports against a stub DNS
 # backend. CHECK_STRICT=1 turns a missing prerequisite into a failure.
 H2_SKIP_RC = $(if $(filter 1,$(CHECK_STRICT)),1,0)
-check-apid-http2: apid_debug tests/h2_probe.py
+check-apid-http2: apid_debug resolverd_debug tests/h2_probe.py
 	@echo "  CHECK  apid HTTP/2 + HTTP/1.0 ports (Valkey + openssl + python3 h2)"
 	@command -v valkey-cli >/dev/null || command -v redis-cli >/dev/null ||            \
 	 { echo "  SKIP  no valkey-cli/redis-cli on PATH"; exit $(H2_SKIP_RC); };          \

@@ -80,6 +80,18 @@ int api_doh_path(const char *path) {
     return !strcasecmp(path, "/dns-query");
 }
 
+int api_authority_is(const char *authority, const char *host) {
+    if (!authority || !host || !host[0])
+        return 0;
+    size_t al = strcspn(authority, ":");
+    size_t hl = strlen(host);
+    if (al && authority[al - 1] == '.')
+        al--;
+    if (hl && host[hl - 1] == '.')
+        hl--;
+    return al == hl && al && strncasecmp(authority, host, al) == 0;
+}
+
 /* The media type of a Content-Type value, parameters ignored. */
 static int is_dns_message(const char *ctype) {
     static const char want[] = "application/dns-message";

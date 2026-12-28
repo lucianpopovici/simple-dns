@@ -2,14 +2,14 @@
 
 Feature spec for HTTP/2 (RFC 9113) in `apid`, for DoH and the management API.
 Anchors are against `main` @ `0460878` (2026-11-16). **Status: specced; D1, D2
-and D3 decided 2026-12-27. Adds 1–3, 5 and 6 are implemented.**
+and D3 decided 2026-12-27. Adds 1–6 are implemented.**
 
 | Add | Feature | Status |
 |----:|---------|--------|
 | 1 | Separate request handling from HTTP/1.0 I/O | **Done** |
 | 2 | HTTP/2 front end (nghttp2) | **Done** |
 | 3 | One protocol per port; `config:http1_port` | **Done** |
-| 4 | Public DoH port; `config:doh_tls_port`, `config:doh_backend` | Specced |
+| 4 | Public DoH port; `config:doh_tls_port`, `config:doh_backend` | **Done** (token paths come with `CLAUDE-policy.md` Add 6) |
 | 5 | DoH request-handling fixes | **Done** |
 | 6 | Move existing HTTP/1.x callers | **Done** |
 
