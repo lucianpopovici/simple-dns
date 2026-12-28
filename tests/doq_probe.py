@@ -125,7 +125,8 @@ async def connect(port, host="127.0.0.1"):
     loop = asyncio.get_running_loop()
     transport, proto = await loop.create_datagram_endpoint(
         lambda: Client(QuicConnection(configuration=conf)), local_addr=(host, 0))
-    proto.connect((host, port))
+    # aioquic tells paths apart by the whole address: the 4-tuple on IPv6
+    proto.connect((host, port, 0, 0) if ":" in host else (host, port))
     await asyncio.wait_for(proto.wait_connected(), 5)
     return proto
 
@@ -182,9 +183,12 @@ def make_pem(d):
 
 async def cases(port, pems, has_v6):
     if has_v6:
-        c = await connect(port, "::1")
-        check(await ok(c), "a query over ::1 is answered")
-        drop(c)
+        try:
+            c = await connect(port, "::1")
+            check(await ok(c), "a query over ::1 is answered")
+            drop(c)
+        except asyncio.TimeoutError:
+            check(False, "a query over ::1 is answered (no handshake)")
     else:
         print("  SKIP  no IPv6 here: ::1 not tried")
 

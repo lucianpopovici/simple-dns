@@ -194,7 +194,8 @@ async def connect(src="127.0.0.1", host="127.0.0.1"):
     loop = asyncio.get_running_loop()
     transport, proto = await loop.create_datagram_endpoint(
         lambda: Client(QuicConnection(configuration=conf)), local_addr=(src, 0))
-    proto.connect((host, PORT))
+    # aioquic tells paths apart by the whole address: the 4-tuple on IPv6
+    proto.connect((host, PORT, 0, 0) if ":" in host else (host, PORT))
     await asyncio.wait_for(proto.wait_connected(), 5)
     return proto
 
@@ -343,10 +344,13 @@ async def stub_cases(pems):
     except OSError:
         print("  SKIP  no IPv6 here: ::1 not tried")
     else:
-        six = await connect(src="::1", host="::1")
-        check(rcode(await six.ask(body=query("six.example"))) == "NOERROR",
-              "a query over ::1 is answered")
-        drop(six)
+        try:
+            six = await connect(src="::1", host="::1")
+            check(rcode(await six.ask(body=query("six.example"))) == "NOERROR",
+                  "a query over ::1 is answered")
+            drop(six)
+        except asyncio.TimeoutError:
+            check(False, "a query over ::1 is answered (no handshake)")
     c = await connect()
     seen_clients.clear()
     await request_rows(c)
