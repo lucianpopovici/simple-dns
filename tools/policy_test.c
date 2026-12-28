@@ -174,8 +174,8 @@ int main(int argc, char **argv) {
                      .napexes = nzones ? nzones : (have_served ? served.n : 0),
                      .warnings = warnings,
                      .warnlen = sizeof(warnings)};
-    env.have_geo = pol_geo_built() || country_db || asn_db ||
-                   (conn.fd >= 0 && pol_store_geo_configured(&st));
+    env.have_geo =
+        pol_geo_built() || country_db || asn_db || (conn.fd >= 0 && pol_store_geo_configured(&st));
     char err[512] = "";
     policy_t *p = NULL;
     int rc = 0;

@@ -43,6 +43,8 @@ int main(int argc, char **argv) {
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
     if (bind(fd, (struct sockaddr *) &sa, sizeof(sa)) == 0)
         printf("bind 443: ok\n");
+    else if (errno == EADDRINUSE) /* the kernel checks the capability first */
+        printf("bind 443: ok (allowed, but something else listens there)\n");
     else
         printf("bind 443: EACCES/failed (%s)\n", strerror(errno));
     printf("setuid(0): %s\n", setuid(0) == 0 ? "REGAINED ROOT" : "refused");
