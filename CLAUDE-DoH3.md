@@ -2,7 +2,7 @@
 
 Feature spec for DoH (RFC 8484) carried over HTTP/3 (RFC 9114), in front of the
 recursive resolver. Anchors are against `main` @ `0460878` (2026-11-16).
-**Status: specced; D1–D4 decided 2026-12-27. Add 1 is done; the rest is not implemented.**
+**Status: D1–D4 decided 2026-12-27. Adds 1–5 are implemented.**
 
 | Add | RFC | Feature | Component | Status |
 |----:|-----|---------|-----------|--------|

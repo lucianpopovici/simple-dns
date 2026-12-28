@@ -14,6 +14,8 @@ against `main` @ `0460878` (2026-11-16). **Status: D1–D6 decided
 | 5 | ASN and location | libpolicy | **Done** (`make check-policy-geo`) |
 | 6 | Identifying people and devices | apid, doh3d, dnsd, libdnswire | **Done** (`make check-policy-identity`, `check-doh3`) |
 | 7 | EDNS Client Subnet | dnsd | Optional, last |
+| 8 | ASN from BGP routing data, with RPKI | tools (new), libpolicy | Specced; D7, D8 decided 2026-12-28 |
+| 9 | Several instances: `only-on`, sync checks | libpolicy, tools, dashboard | Specced; D13 decided 2026-12-28 |
 
 Adds 1–3 are useful alone, for networks and address bindings. Add 4
 needs `CLAUDE-DoH3.md` Add 1 before policy can apply to relayed clients. Roaming
@@ -65,6 +67,8 @@ The configuration is an ordered list of self-contained policies. Each has:
 - **rules**: what those clients get. The first matching rule wins.
 - **`default`**: `allow` or `deny` when no rule matches. If omitted,
   `config:policy_default` applies.
+- **`asn-source`** (Add 8, not implemented yet): which ASN data this policy uses.
+- **`only-on`** (Add 9, not implemented yet): the instances it applies to.
 
 A client gets **the first policy that identifies it**, and only that one. A client
 that no policy identifies gets `config:policy_default`.
@@ -594,6 +598,485 @@ rules at `dnsd` prove too coarse without it.
    all their users. If a filter would leave nothing, ignore ECS for that query.
 5. Malformed option: FORMERR. Private address in it: ignore it and use the
    resolver's address (§10).
+
+---
+
+## Add 8: ASN from BGP routing data
+
+### What it is
+
+`asn=` reads a supplied database that says who an address block is registered to
+or usually used by, refreshed weekly or monthly. BGP says who **announces** it
+now. This adds a database built from routing tables, and two conditions that only
+routing data can answer.
+
+    policy partners
+      identify  asn=64500  rpki=valid        # announced by 64500, and authorised
+      allow     zone=partner.example.com
+
+    policy hijack-suspects
+      identify  rpki=invalid
+      refuse    zone=example.com
+
+The database comes from up to three sources: a file supplied by hand (`offline`),
+public route collectors (`online`), or a BGP session with the ISP's router
+(`live`). `config:policy_asn_priority` lists those in use, best first. In every
+case the daemons only read a file, which the existing reload in `policy_geo.c`
+picks up. `dnsd` and
+`resolverd` never speak BGP or download anything.
+
+### What it can and cannot prove
+
+- An announcement is a claim. Anyone who can announce a prefix can appear under
+  the ASN they choose to put at the end of the path.
+- `rpki=valid` means the prefix holder authorised that origin. An attacker can
+  still prepend the authorised ASN to a forged path (RFC 6811 §6). So `asn=` with
+  `rpki=valid` is good for routing-related decisions, **not** for protecting
+  sensitive names. Use `token=` or `cert=` for those.
+- `upstream=` is what collectors see, not the path between this client and you.
+- At `dnsd` it describes the client's resolver, as in "Read this first".
+
+### Evidence (2026-12-28, `main` @ `1edf7eb`)
+
+`policy_geo.c`, unmodified, with generated BGP-style files:
+
+| Check | Result |
+|-------|--------|
+| `/24` with its own origin inside a `/16` | the `/24`'s ASN, elsewhere the `/16`'s |
+| The same for IPv6, `/48` in `/32` | correct |
+| 32-bit ASN (4200000001) | correct |
+| Prefix with two origins | first one only; the second is ignored |
+| 1,000,000 IPv4 prefixes | 9.3 MB file, built in 30 s (Python `mmdb_writer`), about 400 ns per lookup |
+
+So a BGP file with an `autonomous_system_number` field works in
+`config:policy_geo_asn_db` **today**, with no code change.
+
+`live` was tried end to end: two BIRD 2.14 instances with a password-protected BGP
+session, IPv4 and IPv6; BIRD exporting its table as MRT; a small parser and
+`mmdb_writer`; then the unmodified lookup. All addresses returned the right ASN.
+Two things to design for:
+
+- **When the session dropped, the next exports were empty**, within seconds.
+  Publishing them would have erased the database.
+- The table included the default route, which would give every unlisted address the
+  ISP's ASN.
+
+Not tried: a real full table, RouteViews or RIS files, RPKI, memory use.
+
+### Decisions (2026-12-28)
+
+**D7 — sources and their priority: `config:policy_asn_priority`**
+
+An ordered, comma-separated list of `live`, `online`, `offline` and `db`. The first
+has the highest priority. A source that is not listed is off. Default: `db`, the
+supplied database of Add 5, which is today's behaviour.
+
+    config:policy_asn_priority = live,online,offline,db
+
+| Source | Data | Who does what | Typical age |
+|--------|------|---------------|-------------|
+| `offline` | a file supplied by the DNS administrator | the administrator replaces it by hand | whatever they choose |
+| `online` | RouteViews and RIPE RIS table dumps | `asnfeedd` downloads and builds on a schedule | 2 to 8 h, plus the build |
+| `live` | an active BGP session with the ISP's router | BIRD holds the session, `asnfeedd` builds from its table | 15 min |
+| `db` | the supplied ASN database (`config:policy_geo_asn_db`), no RPKI or upstreams | the operator, as in Add 5 | weeks |
+
+Rules:
+
+1. **One source answers everything at a time:** the first in the list whose file is
+   present, readable and not expired. If none is, the ASN is `unknown`.
+   One exception: when `db` is **last** in the list, it also answers for addresses
+   that the source in use does not list at all.
+2. **Sources are never mixed address by address.** A narrow route missing from one
+   source would be answered by a wider route in it, and hide the correct narrow
+   route in the next. The import-policy trap in step 6 is the same problem.
+3. **Every listed source is kept up to date**, not only the one in use, so that a
+   switch is immediate.
+4. A source is left when its file **expires**, not when its session or download
+   first fails (D10). For a faster switch, lower that source's maximum age.
+5. A better source is used again as soon as it publishes a new file.
+
+Examples:
+
+| List | Effect |
+|------|--------|
+| `live,online,offline` | ISP table; public data after 6 h without a session; the manual file as last resort |
+| `online,offline` | no BGP session needed |
+| `offline` | manual only; `asnfeedd` is not needed |
+| `offline,live` | the manual file wins for as long as it exists. `live` is used only if it is removed, or given a maximum age |
+
+**D8 — separate files.** One directory, `config:policy_bgp_dir`, holds
+`live.mmdb`, `online.mmdb` and `offline.mmdb`. `db` keeps its own path.
+
+**D12 — a policy can name its own source.** One optional line per policy:
+
+    policy partners
+      asn-source  online
+      identify    asn=64500  rpki=valid
+      allow       zone=partner.example.com
+
+    policy isp-customers
+      asn-source  live,online
+      identify    upstream=64496
+
+    policy others
+      identify    asn=64510                 # no asn-source: the priority list
+
+- It applies to `asn=`, `rpki=` and `upstream=` in that policy, and to nothing
+  else. `country=` and `continent=` are not affected.
+- It **replaces** the priority list for that policy. The rules of D7 apply to it.
+- **There is no hidden fallback.** If the named sources are missing or expired, the
+  ASN is `unknown` and the `identify` line does not match, so the client goes on to
+  the next policy. To fall back, write a list.
+- Each source must also be in `config:policy_asn_priority`, which is what keeps it
+  up to date. To use one for a single policy only, put it at the end. Otherwise
+  activation is refused.
+- Two policies can see different ASNs for the same address. That is intended.
+- Upgrade every daemon before activating a policy that uses `asn-source`, `rpki=` or
+  `upstream=`. An older one rejects the whole configuration as unknown syntax.
+
+**D9 — BIRD speaks BGP, not our code.** A BGP implementation is a large,
+exposed parser. BIRD is maintained, exports MRT, and was tested here. FRR can
+replace it: `asnfeedd` only needs a directory of MRT files.
+
+**D10 — when the session drops, the last database is kept until it expires.**
+`asnfeedd` keeps the file; `config:policy_bgp_live_max_age` (6 h by default, `0` for
+never) decides how long. Then the next source in the list takes over. The clock
+starts at the last build made **while the session was up**. This covers every kind
+of failure, including a restart of BIRD or of the host.
+
+BIRD can also keep routes itself (graceful restart, RFC 4724, and long-lived
+graceful restart, RFC 9494). Tested with BIRD 2.14 at both ends:
+
+| Event | Routes in BIRD |
+|-------|----------------|
+| ISP router crashes, both options on | kept (52 s observed) |
+| ISP shuts the session down on purpose | **removed at once** |
+| Options off, or not supported by the ISP | removed at once |
+
+So it is not enough alone, and it hides the age: BIRD goes on exporting the kept
+routes with a new timestamp. Leave both options off in the template, and in any
+case build only while the session is `Established`.
+
+**D11 — received routes go through an import policy.** It is an ordinary BIRD
+filter in its own file, `import-policy.conf`, included by the template. The
+administrator edits it and runs `birdc configure`; routes are re-evaluated without
+dropping the session (tested).
+
+### Process layout
+
+    ISP router ─BGP─ BIRD ─MRT─┐          ┌─ live.mmdb ────┐
+                               ├ asnfeedd ┤                ├─ dnsd, resolverd
+    RouteViews, RIS ─HTTPS─────┘          └─ online.mmdb ──┤  (pick the first
+    administrator ───────────────────────── offline.mmdb ──┘   usable one)
+
+`asnfeedd` runs as its own user. It has no DNS role, may run on another host, and
+is not needed if only `offline` is listed. It can write only the database
+directory, which the DNS daemons can only read. **The daemons choose the source**,
+so the switch still happens if `asnfeedd` itself has stopped.
+
+### Settings
+
+| Key | Default |
+|-----|---------|
+| `config:policy_asn_priority` | `db` |
+| `config:policy_bgp_dir` | — |
+| `config:policy_bgp_live_max_age` | 6 h |
+| `config:policy_bgp_online_max_age` | 48 h |
+| `config:policy_bgp_offline_max_age` | 0 (never) |
+| `config:policy_bgp_live_interval` | 15 min |
+| `config:policy_bgp_online_interval` | 2 h |
+| `config:policy_bgp_live_min_peers` | 1 |
+| `config:policy_bgp_online_min_peers` | 3 |
+| `config:policy_bgp_collectors` (`online`) | `routeviews:route-views2,ris:rrc00` |
+| `config:policy_bgp_mrt_dir` (`live`) | `/var/lib/asnfeedd/mrt` |
+| `config:policy_bgp_own_asn` (`live`) | — |
+| `config:policy_bgp_rpki_file` (`live`, `online`) | — |
+
+- `policy_asn_priority` is applied live. An empty list, an unknown name or a
+  duplicate is rejected and logged, and the current list stays.
+- Changing the list deletes no file. A source removed from it stops updating and is
+  ignored, also by policies that name it. Log which ones.
+- Warn if a source can never be reached because one before it never expires, such as
+  `offline,live` with the default age.
+- Warn if the file in use lists fewer than half the prefixes of the next one. A
+  short hand-made `offline` file placed first would hide all other routing data; it
+  is a full database, not a list of corrections.
+- The peer address, ASNs and session password are in BIRD's configuration, not in
+  Valkey.
+
+### What to build
+
+1. **`tools/bgp-rib-extract`** (C): reads MRT `TABLE_DUMP_V2` (RFC 6396) and
+   writes, per prefix, each origin, the number of peers that see it, and the
+   direct upstreams. It streams: collector files can exceed 1 GB. It also accepts
+   plain `prefix asn` lines.
+2. **`tools/bgp-asn-build`** (Python, `mmdb_writer`): turns that into an MMDB. Used
+   by `asnfeedd`, and by hand for `offline`.
+   - `autonomous_system_number`: the origin most peers see, so existing readers
+     work.
+   - `origins`: up to 8 of `{asn, rpki, peers}`; `upstreams`: up to 8.
+   - Optional RPKI input: the validated list exported by Routinator or
+     rpki-client (JSON). States follow RFC 6811 §2. With no such file, the state
+     is absent, which reads as `unknown`, not as `not-found`.
+   - `build_epoch` is the time of the **oldest routing table used**, not the time
+     of the build.
+3. **Filtering.** Ignore an origin seen by fewer than `min_peers`. Ignore default
+   routes, reserved addresses, private and reserved ASNs, and prefixes longer than
+   `/24` or `/48` (`--allow-long`). A path ending in an AS_SET has no origin.
+4. **Refuse to publish** a file if: it is empty, or lacks a family the last one from
+   **the same source** had; a family's prefix count changed by more than 10 % since
+   the last one; or a prefix listed in `--expect prefix=asn` is wrong. Keep the old
+   file and report it. After an intended change, such as a new import policy, the
+   administrator accepts the next build once with `bgp-asn-build --accept-next`.
+   Publish by writing a new file and renaming it.
+5. **`asnfeedd`** (Python): keeps every listed source up to date, independently of
+   each other, and writes the status of each to `stats:asnfeed:<source>:*`.
+   - **`offline`:** does nothing but report the file's age. The administrator
+     copies a finished MMDB to the path, or runs `bgp-asn-build --publish`, which
+     applies step 4.
+   - **`online`:** downloads the newest table of each collector over verified
+     HTTPS, from the two projects' fixed host names only, with size and time
+     limits on both the compressed and the unpacked data. If one collector fails,
+     use the others; if all fail, keep the file. Add a random delay so that
+     installations do not all download together, and never fetch the same table
+     twice. RIS has terms for commercial use, including attribution: link to them
+     in the README.
+   - **`live`:** takes the newest complete MRT files from BIRD and deletes older
+     ones. After the session comes up, wait 10 minutes for the full table before
+     building. While the session is not
+     `Established`, build nothing, even if BIRD still exports routes.
+6. **Import policy** (`tools/asnfeed/import-policy.conf.example`), for IPv4 and
+   IPv6. The shipped default rejects the default route, reserved addresses, private
+   and reserved origin ASNs, and paths longer than 50. Commented examples: select
+   by the ISP's communities, by prefix length, by ASN in the path.
+
+   **Rejecting a specific route changes the answer; it does not remove it.** The
+   address then matches the wider route that covers it. In the test,
+   `185.0.7.0/24` announced by AS666 was rejected inside `185.0.0.0/16` of AS3257,
+   so its clients would have counted as **AS3257**: a rejected hijack gets the
+   victim's identity. Therefore:
+
+   - To distrust a route, **mark it** instead: add the large community
+     `(<own ASN>, 1, 0)`. `bgp-asn-build` writes the prefix as `unknown`, so the
+     covering route does not apply. BIRD exports the mark in MRT (tested).
+   - Do not reject RPKI-invalid routes. The builder labels them, and `rpki=invalid`
+     can only match if they are present.
+   - `reject` is right for routes with no covering route, or where falling back to
+     it is intended.
+
+   The filtering in step 3 still applies afterwards, whatever the policy says.
+   `config:policy_bgp_own_asn` tells the builder which community to look for.
+7. **BIRD template** (`tools/asnfeed/bird.conf.example`): import everything,
+   **export nothing**, an import limit, a session password or TCP-AO if the ISP
+   supports it, TTL security, routes never installed in the kernel, and the `mrt`
+   protocol writing to the shared directory.
+8. **Lookup.** `asn-source` is parsed beside `default` and stored per policy. Look up
+   each source at most once per client, and only when a policy that needs it is
+   reached. Add the three files to the enum (`policy_geo.c:54`), choose one by
+   list, presence and age once a second and when a file changes, and fill `origins`,
+   `upstreams` and the source in `pol_geo_t` (`policy.h:56`). Read the path, source
+   and maximum age in `reload_geo` (`policy_live.c:154`).
+9. **Conditions**, beside `asn=` (`policy.c:378`, matched at `:968`):
+
+   | Condition | Matches |
+   |-----------|---------|
+   | `asn=` | any listed origin of the longest matching prefix |
+   | `rpki=valid\|invalid\|not-found\|unknown` | the state of an origin. With `asn=` on the same line, **the same origin** must satisfy both |
+   | `upstream=` | a direct upstream of the origin |
+
+   `rpki=` and `upstream=` need a BGP database: reject the policy otherwise, as
+   `asn=` is rejected without a location database.
+10. **Freshness**, checked in the daemons: compare each source's maximum age with its
+    `build_epoch`. Beyond it, the source is skipped. With none left, the ASN is
+    `unknown`. An `offline` file never expires
+    by default, but warn once it is 30 days old.
+    **Switching** changes answers without a policy change: discard identification
+    results kept for open connections (Add 1, step 1), log the old and new source
+    with the reason, and set `policy_bgp_source{source="…"}`.
+11. **Warnings** at activation: `asn=` in a policy that allows something the default
+    denies, without `rpki=valid`; and a policy that refuses or hides something and
+    names a single source, because clients get past it when that source is
+    unavailable.
+12. **`tools/policy-test`** prints the matched prefix, origins, RPKI states,
+    upstreams, source and age. The dashboard shows the list, the source
+    in use and why, any policy with its own `asn-source`, and for each source its age, last error and, for `live`, the
+    session state.
+
+### Notes on `live`
+
+- **Ask the ISP for a full table.** Many send only a default route, which is useless
+  here; the empty-file check reports it.
+- It shows one network's view. A prefix with several origins appears with the one
+  the ISP chose, so `online` detects such conflicts better.
+- `upstream=` is meaningful, but always along the ISP's path.
+- The DNS host does not need to run BIRD. A separate host that copies the finished
+  file is safer.
+
+### Guardrail (do NOT)
+
+- **Do NOT** speak BGP, download, parse MRT or validate RPKI inside a DNS daemon.
+- **Do NOT** announce any route to the ISP, or install learned routes.
+- **Do NOT** publish while the BGP session is down or still loading.
+- **Do NOT** ship an import policy that rejects RPKI-invalid routes.
+- **Do NOT** switch to a source that is not in the policy's `asn-source` or, without
+  one, in `policy_asn_priority`; nor in another order.
+- **Do NOT** combine sources in one lookup or in one file.
+- **Do NOT** treat a missing RPKI file as `not-found` or `valid`.
+- **Do NOT** pick one origin silently when there are several.
+- **Do NOT** let `rpki=invalid` default to `drop` or `refuse`. Misconfigured
+  networks are common; that is the operator's choice.
+- **Do NOT** use `upstream=` for access decisions. Document it as informational or
+  for `filter` rules.
+- **Do NOT** run `asnfeedd` or the builder as root or as the daemons' user. MRT is untrusted
+  binary input.
+
+### Acceptance
+
+- The evidence table above, as tests in `check-policy-geo`.
+- Two origins, one valid and one invalid: `asn=<invalid one> rpki=valid` does not
+  match; `asn=<valid one> rpki=valid` does.
+- Every RFC 6811 state, including a prefix longer than the permitted maximum.
+- `db` last in the list answers for addresses missing from the source in use; `db`
+  elsewhere does not.
+- `asn-source`: one source, a list and none, with the address having a different ASN
+  in each file. A named source that expires stops matching and does not use the
+  global list. A source missing from the global list is refused at activation, as
+  are `asn-source` twice in a policy and `rpki=` with only `db`.
+- An expired file falls back as in step 10, without a restart. An `offline` file
+  never expires by default.
+- `live,online,offline`: each source is used in turn as the ones before it expire or
+  are removed, and `live` is used again after its next build. With `asnfeedd`
+  stopped, the switch still happens.
+- Every order of one, two and three sources picks the first usable file. Invalid
+  lists leave the current one active.
+- A `/24` present only in `online` is **not** used while `live` is in use.
+- An open DoH connection gets the new result after a switch.
+- `live`, with two BIRD instances in CI: a new route appears within one interval;
+  dropping the session leaves the file untouched; so does an ISP that sends only a
+  default route; nothing is announced back.
+- Session dropped by a crash, by an ISP shutdown, and by restarting BIRD: the file
+  stays in use until its maximum age, counted from the last build with the session up,
+  then falls back. With graceful restart on, the result is the same.
+- Import policy: each default rejection; a marked `/24` inside a trusted `/16` gives
+  `unknown`, not the `/16`'s ASN; editing the policy does not drop the session.
+- `online`, against a local HTTPS stub: one collector down, all down, an oversized
+  file, a bad certificate, and an unchanged table that is not fetched again.
+- A truncated MRT file, a 20 % drop in prefixes and a wrong `--expect` each leave
+  the published file untouched.
+- `make fuzz-mrt` on the extractor, in CI.
+- One run by hand on a real RouteViews or RIS table and, if available, a real ISP
+  session, recording prefix counts,
+  memory, build time and lookup time.
+
+---
+
+## Add 9: several instances
+
+### What it is
+
+Each instance reads policy from its own Valkey. `tools/sync-policy.sh` copies the
+whole active policy from one to the others, so rules that belong to one site would
+be overwritten or spread everywhere. An "instance" here is one Valkey and the
+daemons that read it.
+
+**D13 — one policy text for all instances, with an optional `only-on` line.**
+
+    instances paris,bucharest
+
+    policy paris-peers
+      only-on     paris
+      asn-source  live
+      identify    upstream=64496
+      filter      name=www.example.com  keep=192.0.2.0/24
+
+    policy everyone                           # no only-on: applies everywhere
+      identify    any
+      refuse      zone=corp.example.com
+
+- `config:policy_instance` is this instance's name. It is set on each instance and
+  never copied.
+- A policy whose `only-on` does not name this instance is skipped, as if it were not
+  in the text.
+- `instances` lists every valid name. It is required if any policy uses `only-on`. A
+  name that is not in it is an error, so a typing mistake cannot switch a policy off
+  unnoticed.
+
+Rejected: separate local policy files beside the shared one. They are not visible in
+one place, and they drift.
+
+### Which data to use when instances differ
+
+The policy text is shared; ASN data is local. The same client can therefore have a
+different `upstream=`, and sometimes a different `asn=`, at each site. The origin
+differs when a prefix has several, during a hijack, or when an ISP sends only part
+of the table.
+
+| Goal | Use |
+|------|-----|
+| Follow this site's own peerings | `asn-source live`, normally with `only-on` |
+| The same result everywhere | `asn-source online`, with **one** `online.mmdb` built once and copied to every instance |
+| Block or protect something | the same result everywhere, or better `token=` or `cert=` |
+
+Separate downloads do not give the same result: tables can be hours apart.
+
+This matters most for `dnsd`. A resolver may ask any name server of a zone and
+caches what it gets, so when two servers disagree, a client's result depends on
+which one was asked. Use different results in `dnsd` only if each is acceptable to
+every client, such as a choice between nearby addresses. With anycast, one client
+can also move between sites.
+
+### What to build
+
+1. **Parser:** `instances` before the first policy; `only-on` once per policy, a
+   comma-separated list. Names are 1 to 32 characters of `a-z`, `0-9` and `-`.
+2. **Compile for one instance.** Drop skipped policies before the other checks, so
+   that these look only at what applies here: `asn-source` against
+   `config:policy_asn_priority`, location databases, and unreachable policies.
+   Tokens listed only in skipped policies are unknown here and give a 404.
+3. **Check every instance at activation.** `put` and `activate` compile the text once
+   for each name in `instances`, and report warnings per name. "Restrictions that do
+   not carry over" (D2) must be checked this way: a policy that is last at one site
+   may not be at another.
+4. **No name set:** if the text uses `only-on` and `config:policy_instance` is unset
+   or not in `instances`, apply only the policies without `only-on`, log an error
+   every minute, and set the metric `policy_instance_unknown 1`.
+5. **`tools/policy-test --instance <name>`** answers as that instance would. With
+   `--all-instances` it prints the result for each and marks differences. ASN data is
+   that of the host it runs on; `--asn` and `--upstream` override it.
+6. **Dashboard:** show the instance name, and which policies are skipped here.
+7. **`tools/sync-policy.sh`.** Found on 2026-12-28:
+   - It reports "updated" for a peer where policy is disabled, or where a rule needs
+     a location database that is missing. After copying, check on the peer:
+     `config:policy_enabled` is `1`; the policy default equals the source's; the
+     databases that its policies need exist and open; and `config:policy_instance` is
+     a different name from every other peer and is in `instances`. Report each
+     problem and exit non-zero. The daemons publish what they loaded in
+     `stats:policy:<daemon>` (version, instance, time, missing databases), so that
+     this tests the running state, not only the settings.
+   - It reads `2001:db8::5` as host `2001:db8:` and port `5`. Accept `[address]:port`
+     and a plain IPv6 address.
+   - Nothing runs it automatically. Document a cron entry with a lock, from **one**
+     instance only: two that push to each other can restore an older policy.
+
+### Guardrail (do NOT)
+
+- **Do NOT** copy `config:policy_instance` between instances.
+- **Do NOT** guess the instance from the host name or from `config:nsid`.
+- **Do NOT** ignore an unknown name, or treat it as "applies everywhere".
+- **Do NOT** let a skipped policy affect matching, warnings or token checks here.
+
+### Acceptance
+
+- One text, two Valkeys: each instance applies its own policies and the shared ones.
+- The same client with a different `live.mmdb` at each site gets a different result
+  with `asn-source live`, and the same one with a shared `online.mmdb`.
+- `only-on` with an undeclared name, `only-on` without `instances`, and a duplicate
+  `only-on` are rejected with a line number.
+- With no instance name, shared policies apply, others do not, and the metric is set.
+- Changing `config:policy_instance` takes effect without a restart.
+- Sync fails, naming the reason, for each problem in step 7, and for two peers with
+  the same name.
+- Every daemon must be upgraded first: an older one rejects the text (Add 8, D12).
 
 ---
 
