@@ -433,15 +433,20 @@ keeps the others building on older distros.
 Config (Valkey, **read-only** — `doqd` writes nothing):
 `config:doq_enabled` (must be `"1"`, default off — never on by accident),
 `config:doq_port` (default 8853), `config:doq_dns_port` (dnsd's loopback DNS
-port), `config:doq_max_conns`. TLS material: `cert:current` (written by
-`certd`), falling back to `config:tls_cert_pem`/`config:tls_key_pem` — same
-contract as `dnsd`/`apid`. Live-reloads on a `cert:current`/`config:doq_*`
-keyspace-notification watcher, mirroring `apid`'s; certificate rotation
-mutates the one long-lived QUIC `SSL_CTX` in place (`SSL_CTX_use_certificate`)
-rather than swapping the pointer, because `SSL_new_listener` takes its own
-reference to the ctx at listener-creation time and never re-reads a global —
-swapping which object a variable points to would not reach the running
-listener.
+port), `config:doq_max_conns`, `config:doq_max_streams` (streams being
+answered, all connections together; default 2048). TLS material: `cert:current`
+(written by `certd`), falling back to
+`config:tls_cert_pem`/`config:tls_key_pem` — same contract as `dnsd`/`apid`.
+Live-reloads on a `cert:current`/`config:doq_*` keyspace-notification watcher,
+mirroring `apid`'s. A rotation never touches the `SSL_CTX` the listeners hold:
+a certificate callback gives each new connection the current leaf, chain and
+key, and an unusable update leaves the previous ones.
+
+It listens on IPv4 and IPv6 (one socket each). Each stream is answered on its
+own thread (16 per connection) with a 5 s read and write deadline; a non-zero
+message ID or bad framing closes the connection (RFC 9250 §4.3). Known
+deviation: an edns-tcp-keepalive option is not detected, since `doqd` never
+parses the DNS payload. Guarded by `make check-doq-behaviour`.
 
 `dnsd`'s only DoQ-related duty: it publishes TLSA `3 1 1` for
 `_853._udp.<name>` on cert change (`cert_publish_tlsa`), alongside DoT's

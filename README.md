@@ -227,6 +227,8 @@ glance:
   the same pattern `apid` uses for DoH. Needs OpenSSL ≥ 4.0 to build (only
   this binary; the rest of the fleet stays on 3.0+). `dnsd` publishes TLSA
   `3 1 1` for `_853._udp.<name>` on cert change, alongside DoT's `_853._tcp`.
+  Listens on IPv4 and IPv6. Limits: `config:doq_max_conns` (1024) and
+  `config:doq_max_streams` (2048).
 - **SIG(0) + SRP**: RFC 2931 transaction-signature verification for UPDATE
   (an asymmetric alternative to TSIG, per-zone `KEY` RR trust store) and RFC
   9665 SRP + RFC 9664 Update Leases — opt-in (`config:srp_enabled`) device

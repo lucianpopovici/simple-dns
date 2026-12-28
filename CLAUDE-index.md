@@ -47,7 +47,7 @@ reference-only RFCs. Keep this in sync when adding or promoting items.
 | `CLAUDE-medium-fixes.md` | dnsd, resolverd, apid, mdnsd, certd, doqd, dashboard, libsandbox | Audit fixes: Phase 0b step 7, the remaining Medium findings — **done 2026-11-15** |
 | `CLAUDE-low-fixes.md` | certd, dnsd, resolverd, dashboard, eppd | Audit fixes: Phase 0b step 8, the Low findings — **done 2026-11-16** |
 | `CLAUDE-perf.md` | libdnswire, dnsd, resolverd (+ sidecars' Valkey wrappers) | PERF-001..007 + the `vkc_` repoint of dnsd/resolverd — **done 2026-11-16** (PERF-004 decided against) |
-| `CLAUDE-doq-fixes.md` | doqd (+Makefile, CI) | OpenSSL 4.0 floor, DoQ in CI, IPv6, certificate reload, stream handling, protocol errors — **specced 2026-12-27** |
+| `CLAUDE-doq-fixes.md` | doqd (+Makefile, CI) | OpenSSL 4.0 floor, DoQ in CI, IPv6, certificate reload, stream handling, protocol errors — **done** |
 | `CLAUDE-DoH3.md` | doh3d (new), resolverd, libdnswire, libquicsrv + relay_pool (new) | PROXY v2 in resolverd, DoH over HTTP/3 to resolverd, `dohpath`, DDR — **specced 2026-12-27** |
 | `CLAUDE-apid-http2.md` | apid (+dashboard) | HTTP/2 by default, HTTP/1.0 on its own port, public DoH port with `doh_backend` — **done** |
 | `CLAUDE-policy.md` | libpolicy (new), dnsd, resolverd, apid, doh3d, dashboard | Answers filtered by network, ASN, location, person or device — **specced 2026-12-27** |
@@ -238,10 +238,10 @@ Makefile gate requires. The rest of the fleet stays on the 3.0+ floor.
 |----:|---------|--------|
 | 1 | Build broken on 3.5/3.6; raise the floor to 4.0 (D1 decided) | **Done** |
 | 2 | Not in CI; `check-doq` cannot build out of tree and skips silently | **Done** |
-| 3 | IPv4 only | Specced |
-| 4 | Certificate chain grows on each reload | Specced |
-| 5 | One unfinished stream blocks the connection | Specced |
-| 6 | Non-zero message ID accepted | Specced |
+| 3 | IPv4 only | **Done** |
+| 4 | Certificate chain grows on each reload | **Done** |
+| 5 | One unfinished stream blocks the connection | **Done** |
+| 6 | Non-zero message ID accepted | **Done** |
 
 Full detail: `CLAUDE-doq-fixes.md`.
 

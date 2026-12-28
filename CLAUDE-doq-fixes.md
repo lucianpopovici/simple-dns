@@ -8,10 +8,10 @@ Fix spec for `doqd` (RFC 9250). Anchors are against `main` @ `0460878`
 |----:|---------|----------|----------|--------|
 | 1 | `doqd` does not build on OpenSSL 3.5 / 3.6, the documented floor | High (feature unusable) | Reproduced on 3.5.7 | **Done** |
 | 2 | No CI job builds or tests `doqd`; `check-doq` cannot compile out of tree | High (hid Fix 1) | Reproduced | **Done** |
-| 3 | IPv4 only: IPv6 clients cannot reach DoQ | Medium | By reading | Specced |
-| 4 | CA chain grows on every certificate reload; live `SSL_CTX` mutated | Medium | Growth reproduced; race by reading | Specced, prototyped |
-| 5 | One unfinished stream blocks every later stream on the connection | Medium | Reproduced | Specced, prototyped |
-| 6 | Non-zero Message ID accepted; framing errors only reset the stream | Low | ID reproduced; reset by reading | Specced, prototyped |
+| 3 | IPv4 only: IPv6 clients cannot reach DoQ | Medium | By reading | **Done** |
+| 4 | CA chain grows on every certificate reload; live `SSL_CTX` mutated | Medium | Growth reproduced; race by reading | **Done** |
+| 5 | One unfinished stream blocks every later stream on the connection | Medium | Reproduced | **Done** |
+| 6 | Non-zero Message ID accepted; framing errors only reset the stream | Low | ID reproduced; reset by reading | **Done** |
 
 Order: 1, 2, then 3–6 in any order. Fix 2 must land with or before 3–6 so that
 each arrives with a test that runs.
@@ -337,6 +337,17 @@ The global cap (step 2) and the failure paths (step 5) were not prototyped.
 - A query with a non-zero ID closes the connection with code `0x2`, including
   while other streams are in flight (prototype: 10 of 10, ASan clean).
 - Resetting one stream leaves other queries on the connection unaffected.
+
+---
+
+## Notes from the implementation
+
+- The response write has a 5 s deadline too, so a client that grants no flow
+  control cannot hold a stream worker.
+- `SSL_stream_reset` only queues the frame while the connection thread is
+  blocked accepting; `doqd` calls `SSL_handle_events` after a reset.
+- Fix 3: `::1` is exercised in CI; the development container has no IPv6, where
+  the warn-once path was checked instead.
 
 ---
 

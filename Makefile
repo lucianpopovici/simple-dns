@@ -3933,7 +3933,8 @@ check-doq: $(BIN_DEBUG) doqd_debug
 # End-to-end DoQ behaviour with a scriptable QUIC client (aioquic, pinned in
 # tests/requirements-doq.txt). dnsd must judge the DoQ client's own address:
 # an unsigned UPDATE from 127.1.0.1 is accepted when that address is listed and
-# REFUSED when only 127.0.0.1 (doqd's own relay address) is.
+# REFUSED when only 127.0.0.1 (doqd's own relay address) is. Then the suite in
+# doq_probe.py: IPv6, certificate rotation, stream handling, protocol errors.
 check-doq-behaviour: $(BIN_DEBUG) doqd_debug
 	@echo "  CHECK  DoQ client identity end to end (Valkey + openssl + python3 aioquic)"
 	@VC=$$(command -v valkey-cli || command -v redis-cli);                             \
@@ -3966,6 +3967,10 @@ check-doq-behaviour: $(BIN_DEBUG) doqd_debug
 	 test "$$A" = "RCODE 0" -a "$$R" = "RCODE 5" || { echo "  FAIL  dnsd did not judge the DoQ client's own address"; cat /tmp/doqd_behaviour.log; exit 1; }; \
 	 test "$$SAN" -eq 0 || { echo "  FAIL  sanitizer report"; exit 1; };               \
 	 echo "  OK  DoQ clients keep their own identity"
+	@python3 -c 'import aioquic, dns.update' 2>/dev/null || exit 0;                   \
+	 command -v openssl >/dev/null 2>&1 || exit 0;                                     \
+	 command -v valkey-cli >/dev/null 2>&1 || command -v redis-cli >/dev/null 2>&1 || exit 0; \
+	 python3 tests/doq_probe.py suite ./$(BIN_DEBUG) ./doqd_debug $(TPORT) 18855
 
 # eppd Phase 1 (RFC 5730/5734/5731/5732/5733) + Phase 2 (RFC 3915 RGP, RFC
 # 5910 DS mapping, RFC 5731 §3.2.4 transfer, RFC 9154 secure authInfo):
