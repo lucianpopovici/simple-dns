@@ -41,7 +41,11 @@ KEYS = ["config:" + k for k in (
     "apid_policy_default", "policy_log", "policy_log_identity", "policy_token_key", "dns_port",
     "dot_port", "dot_ask_client_cert", "dot_require_client_cert", "mtls_ca_pem", "tls_cert_pem",
     "tls_key_pem", "http_port", "http1_port", "https_port", "doh_tls_port", "doh_backend",
-    "doh_resolver_port", "forward_enabled", "zone_name")] + ["cert:current"]
+    "doh_resolver_port", "forward_enabled", "zone_name", "policy_geo_country_db")] + [
+    "cert:current"]
+# set when dnsd and resolverd can read location databases: the policy then has a
+# rule apid, which cannot, must still load to check tokens
+GEO = os.environ.get("GEO_TEST") == "1"
 RECORDS = {
     "zone_table:" + ZONE: "ns1.id.test|hostmaster.id.test|1|3600|900|604800|300||",
     "zone:%s:NS:%s" % (ZONE, ZONE): "300|ns1.id.test",
@@ -66,6 +70,8 @@ def policy(cert_hash, phone=True):
               "  refuse name=%s" % WHO,
               "  refuse name=guest.polr.test",
               "  allow"]
+    if GEO:
+        lines += ["policy far", "  identify country=ZZ", "  allow"]
     return "\n".join(lines) + "\n"
 
 
@@ -267,6 +273,8 @@ def main():
             vk("del", k)
         for k, v in RECORDS.items():
             vk("set", k, v)
+        if GEO:
+            vk("set", "config:policy_geo_country_db", "/nonexistent/country.mmdb")
         for k, v in {"policy_enabled": "1", "policy_token_key": KEY.hex(),
                      "policy_log_identity": "1", "policy_log": "all", "dns_port": str(DNSD),
                      "dot_port": str(DOT), "dot_ask_client_cert": "1", "http_port": str(H2C),

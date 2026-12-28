@@ -235,8 +235,31 @@ static int put_part(const pol_store_t *s, long ver, const part_t *p, char *manif
     return rc;
 }
 
+int pol_store_geo_configured(const pol_store_t *s) {
+    static const char *const keys[] = {"config:policy_geo_country_db", "config:policy_geo_asn_db"};
+    vkc_reply_t *r = malloc(sizeof(*r));
+    int set = 0;
+    for (int i = 0; r && i < 2; i++)
+        set |= kv_get(s, keys[i], r) == 1 && r->str[0];
+    free(r);
+    return set;
+}
+
+/* A writer cannot know how a daemon was built: location rules are accepted
+ * once a database is configured, and each daemon still checks for itself. */
+static pol_env_t writer_env(const pol_store_t *s, const pol_env_t *env) {
+    pol_env_t out = {0};
+    if (env)
+        out = *env;
+    if (!out.have_geo)
+        out.have_geo = pol_store_geo_configured(s);
+    return out;
+}
+
 long pol_store_put(const pol_store_t *s, const char *bundle, const pol_env_t *env, char *err,
                    size_t errlen) {
+    pol_env_t writer = writer_env(s, env);
+    env = &writer;
     bundle_t b;
     policy_t *p = NULL;
     long ver = -1;
@@ -399,6 +422,8 @@ static void delete_version(const pol_store_t *s, long ver, vkc_reply_t *r, char 
 
 int pol_store_activate(const pol_store_t *s, long ver, const pol_env_t *env, char *err,
                        size_t errlen) {
+    pol_env_t writer = writer_env(s, env);
+    env = &writer;
     policy_t *p = NULL;
     if (pol_store_load(s, ver, env, &p, err, errlen) != 0)
         return -1;

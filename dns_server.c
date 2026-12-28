@@ -255,6 +255,9 @@
  *   config:policy_enabled      "1" turns policy on (default 0).
  *   config:policy_default      allow (default) | deny; per-daemon override in
  *                              config:{dnsd,resolverd}_policy_default.
+ *   config:policy_geo_country_db, config:policy_geo_asn_db
+ *                              MaxMind DB paths for country=/continent= and
+ *                              asn= (CLAUDE-policy.md Add 5).
  *   config:policy_token_key    Hex, 32-64 octets, provisioned out of band: apid
  *                              signs the token it passes on; dnsd and resolverd
  *                              verify it (PROXY v2 TLV 0xE0).
@@ -13396,6 +13399,14 @@ int main(int argc, char **argv) {
     sb.seccomp_default = SANDBOX_SECCOMP_ENFORCE; /* whitelist audit-validated for dnsd */
     sb.log = dns_log;
     sb.tag = "dnsd";
+    {
+        /* the location databases are opened while their paths can be seen */
+        char country[1024] = "";
+        char asn[1024] = "";
+        vk_get("config:policy_geo_country_db", country, sizeof(country));
+        vk_get("config:policy_geo_asn_db", asn, sizeof(asn));
+        pol_live_geo_preload(country, asn, dns_log);
+    }
     sandbox_apply(&sb);
     {
         /* Loaded before any query is served; then kept current by a thread of

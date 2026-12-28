@@ -57,6 +57,10 @@ int pol_store_served(const pol_store_t *s, pol_served_t *out);
 int pol_bundle_compile(const char *bundle, const pol_env_t *env, policy_t **out, char *err,
                        size_t errlen);
 
+/* 1 if config:policy_geo_country_db or _asn_db is set. put and activate then
+ * accept asn=, country= and continent= whatever env->have_geo says. */
+int pol_store_geo_configured(const pol_store_t *s);
+
 /* Compile the bundle and store it as a new version, not yet active.
  * Returns the version, or -1 with err. */
 long pol_store_put(const pol_store_t *s, const char *bundle, const pol_env_t *env, char *err,

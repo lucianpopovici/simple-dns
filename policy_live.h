@@ -44,6 +44,10 @@ typedef struct {
     struct pol_snapshot *snap;
 } pol_decision_t;
 
+/* Open the location databases config:policy_geo_* names. Call it before the
+ * sandbox; the polling thread then picks up new files. */
+void pol_live_geo_preload(const char *country_path, const char *asn_path, pol_log_fn log);
+
 /* Load once, then start the polling thread. */
 void pol_live_start(const pol_live_cfg_t *cfg);
 /* Read the settings and the active version now. */

@@ -532,7 +532,7 @@ then add transports, then add rules that depend on the client.
 | 9 | **Done** — Remaining DoQ fixes: IPv6, certificate reload, streams, protocol errors | doq-fixes, Fixes 3–6 | 1 |
 | 10 | **Done** — QUIC helpers, `doh3d` | DoH3, Add 2 (QUIC half) + Add 3 | 1–3, 9 |
 | 11 | **Done** — `dohpath`, DDR for HTTP/2 and HTTP/3 | DoH3, Adds 4 + 5 | 5, 10 |
-| 12 | ASN and location | policy, Add 5 | 7 |
+| 12 | **Done** — ASN and location | policy, Add 5 | 7 |
 | 13 | EDNS Client Subnet — **optional**, only if location rules in dnsd prove too coarse | policy, Add 7 | 12 |
 
 Steps 1, 2, 3 and 6 are independent and can run in parallel. Step 9 may move

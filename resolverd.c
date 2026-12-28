@@ -4903,6 +4903,14 @@ static void *proxy_run(void *arg) {
 
     /* All listeners are bound. Drop root, confine the filesystem, and install the
      * syscall filter before the loop touches untrusted query/response bytes. */
+    if (g_cfg.valkey_enabled) {
+        /* the location databases are opened while their paths can be seen */
+        char country[1024] = "";
+        char asn[1024] = "";
+        vk_get("config:policy_geo_country_db", country, sizeof(country));
+        vk_get("config:policy_geo_asn_db", asn, sizeof(asn));
+        pol_live_geo_preload(country, asn, resolverd_log);
+    }
     apply_sandbox();
 
     /* Loaded before any query is served, then kept current by a thread of its

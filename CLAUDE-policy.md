@@ -11,7 +11,7 @@ against `main` @ `0460878` (2026-11-16). **Status: D1–D6 decided
 | 2 | Policy storage, activation, rollback, test tool | Valkey, apid, dashboard | **Done** |
 | 3 | Enforcement in dnsd | dnsd | **Done** (`make check-policy-dnsd`) |
 | 4 | Enforcement in resolverd | resolverd | **Done** (`make check-policy-resolverd`), including the token exception |
-| 5 | ASN and location | libpolicy | Specced; lookup cost measured |
+| 5 | ASN and location | libpolicy | **Done** (`make check-policy-geo`) |
 | 6 | Identifying people and devices | apid, doh3d, dnsd, libdnswire | **Done** (`make check-policy-identity`, `check-doh3`) |
 | 7 | EDNS Client Subnet | dnsd | Optional, last |
 
@@ -475,6 +475,19 @@ names. That is correct; document it.
 - **Do NOT** overwrite a database file in place. It is memory-mapped, so a
   shortened file crashes the daemon. Write a new file and rename it.
 - **Do NOT** download databases from the daemon.
+
+### Notes from the implementation
+
+- `policy_geo.{c,h}` holds the databases. Only `dnsd`, `resolverd` and
+  `tools/policy-test` are linked with libmaxminddb.
+- `apid` and `doh3d` load policies only to check tokens, so a location rule does
+  not stop them. `put` and `activate` accept location rules once a database
+  path is configured; each daemon still checks for itself when it loads.
+- A configured database that does not open leaves its conditions matching
+  nothing, and is logged. Rejecting the policy instead would leave `dnsd`
+  answering unfiltered under the default `allow`.
+- `POLICY_GEO_CHECK_SECS` shortens the one-minute check, for tests.
+- `resolverd` has no `/metrics`, so the database metrics are `dnsd`'s only.
 
 ### Acceptance
 

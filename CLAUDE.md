@@ -87,6 +87,7 @@ unreachable the server opens a config portal on `CONFIG_PORT` (default 8080).
 | `mdnsd.c` | **`mdnsd`** — mDNS/DNS-SD responder (migration Step 3, done). Link-local only; explicit interface allowlist via `config:mdns_interfaces`. |
 | `policy.{c,h}` | **libpolicy** — compiles a response policy and answers which rule a client and question get. No I/O, no packets (`make check-policy`, `make fuzz-policy`). |
 | `policy_store.{c,h}` | The one place that knows the `policy:*` key layout: put, check, load, activate (`make check-policy-store`). `tools/policy-test` is its command line. |
+| `policy_geo.{c,h}` | Location lookups from MaxMind DB files (`CLAUDE-policy.md` Add 5, `make check-policy-geo`). libmaxminddb is optional; only `dnsd`, `resolverd` and `policy-test` link it. |
 | `policy_live.{c,h}` | The policy runtime `dnsd` and `resolverd` share: load, poll, evaluate, apply to an answer (`make check-policy-dnsd`, `check-policy-resolverd`). |
 | `relay_pool.{c,h}` | Worker threads that run loopback DNS relays for an event loop (bounded queue, eventfd completion). |
 | `apid.c` (+ `apid_req.{c,h}`, `apid_h2.{c,h}`) | **`apid`** — HTTP/2 front for DoH + management (migration Step 4, done). Forwards DoH to `dnsd`; all writes go to Valkey. |

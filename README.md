@@ -496,6 +496,33 @@ change within a second. Blocked queries are logged, and `dnsd` counts hits per
 rule in `/metrics`, which the Policy page shows. `resolverd` has no metrics, and
 with `--no-valkey` it has no policy.
 
+### Location rules
+
+`asn=`, `country=` and `continent=` identify a client by where its address is,
+from MaxMind DB files you provide. Build with libmaxminddb
+(`libmaxminddb-dev`; `GEO=0` leaves it out) and set:
+
+| Key | Meaning |
+|---|---|
+| `config:policy_geo_country_db` | Path of a country database (`country.iso_code`, `continent.code`) |
+| `config:policy_geo_asn_db` | Path of an ASN database (`autonomous_system_number`) |
+
+- Without the library, or with neither key set, a policy that uses these
+  conditions is rejected.
+- Private, loopback and unlisted addresses are unknown and match no condition.
+- The daemons check once a minute for a new file. **Write a new file and rename
+  it over the old one.** A file overwritten in place crashes the daemon, because
+  it is memory-mapped.
+- The files are opened before the sandbox. Updating without a restart needs
+  their directory readable after privileges are dropped, and inside the chroot
+  if one is set.
+- The daemons never download databases.
+- `dnsd`'s `/metrics` has the databases' age, lookups, failures and unknown
+  clients (`policy_geo_*`).
+- `tools/policy-test eval --country-db F --asn-db F --client IP ...` shows what
+  an address resolves to.
+- `dnsd` sees the address of the resolver that asks, not of its users.
+
 ### Identifying people and devices
 
 - **Address bindings** (`user=`, `device=`, `role=`): a DHCP or VPN hook records

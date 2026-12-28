@@ -11,6 +11,7 @@
 #include "dns_wire.h"
 #include "policy.h"
 #include "policy_store.h"
+#include "policy_geo.h"
 
 #define WARN_MAX 16384
 
@@ -24,7 +25,8 @@ static void usage(void) {
                     "       policy-test eval [-f FILE|--version N] [--client IP] [--verified]\n"
                     "                   [--token T] [--user U] [--device D] [--role R]\n"
                     "                   [--asn N] [--country CC] [--continent CC] NAME TYPE\n"
-                    "       --zone APEX (repeatable) names served zones without Valkey\n");
+                    "       --zone APEX (repeatable) names served zones without Valkey\n"
+                    "                        [--country-db FILE] [--asn-db FILE]\n");
     exit(2);
 }
 
@@ -87,6 +89,8 @@ int main(int argc, char **argv) {
     const char *zones[POL_MAX_APEXES];
     int nzones = 0;
     const char *file = NULL;
+    const char *country_db = NULL;
+    const char *asn_db = NULL;
     const char *token = NULL;
     const char *pos[2] = {NULL, NULL};
     int npos = 0;
@@ -129,6 +133,10 @@ int main(int argc, char **argv) {
             } else if (!strcmp(a, "--role")) {
                 safe_strcpy(bind.role, v, sizeof(bind.role));
                 cl.binding = &bind;
+            } else if (!strcmp(a, "--country-db")) {
+                country_db = v;
+            } else if (!strcmp(a, "--asn-db")) {
+                asn_db = v;
             } else if (!strcmp(a, "--asn")) {
                 geo.asn = (uint32_t) strtoul(v, NULL, 10);
                 cl.geo = &geo;
@@ -166,6 +174,8 @@ int main(int argc, char **argv) {
                      .napexes = nzones ? nzones : (have_served ? served.n : 0),
                      .warnings = warnings,
                      .warnlen = sizeof(warnings)};
+    env.have_geo = pol_geo_built() || country_db || asn_db ||
+                   (conn.fd >= 0 && pol_store_geo_configured(&st));
     char err[512] = "";
     policy_t *p = NULL;
     int rc = 0;
@@ -226,6 +236,23 @@ int main(int argc, char **argv) {
         if (rc == 0) {
             if (token && hash_token(token, thash))
                 cl.token = thash;
+            if ((country_db || asn_db) && !pol_geo_built()) {
+                fprintf(stderr, "built without libmaxminddb\n");
+                return 1;
+            }
+            if (country_db || asn_db) {
+                /* what the daemons would read for this --client */
+                pol_geo_configure(country_db ? country_db : "", asn_db ? asn_db : "", NULL);
+                if (pol_geo_missing()) {
+                    fprintf(stderr, "a location database did not open\n");
+                    return 1;
+                }
+                pol_geo_lookup(&cl.addr, &geo);
+                cl.geo = &geo;
+                printf("location: asn=%u country=%s continent=%s\n", geo.asn,
+                       geo.country[0] ? geo.country : "unknown",
+                       geo.continent[0] ? geo.continent : "unknown");
+            }
             pol_identity_t id;
             pol_verdict_t v;
             policy_identify(p, &cl, &id);

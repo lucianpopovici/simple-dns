@@ -45,7 +45,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential libssl-dev libseccomp-dev clang dnsutils python3 python3-dnspython python3-cryptography redis-tools curl libnghttp2-dev pkg-config python3-h2
+          sudo apt-get install -y build-essential libssl-dev libseccomp-dev clang dnsutils python3 python3-dnspython python3-cryptography redis-tools curl libnghttp2-dev libmaxminddb-dev pkg-config python3-h2
           # redis-cli: nearly every integration check gates on valkey-cli|redis-cli and
           # SKIPs (exit 0) without one — they all silently skipped here until this line.
           redis-cli -h 127.0.0.1 ping
@@ -519,6 +519,13 @@ jobs:
           DNS_VALKEY_PORT: 6379
         run: make check-policy-identity OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
+      - name: Location rules with generated databases (CLAUDE-policy.md Add 5)
+        if: ${{ !cancelled() }}
+        env:
+          DNS_VALKEY_HOST: 127.0.0.1
+          DNS_VALKEY_PORT: 6379
+        run: make check-policy-geo CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
       - name: mdnsd direct lookups + on-link check (CSA-DOS-005, CSA-INJ-001)
         if: ${{ !cancelled() }}
         env:
@@ -735,7 +742,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y build-essential libssl-dev libseccomp-dev libnghttp2-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y build-essential libssl-dev libseccomp-dev libnghttp2-dev libmaxminddb-dev pkg-config
       - name: Build with the curated warning set promoted to errors
         # EXTRA_WARN=-Werror keeps the project's curated WARN flags (incl. the
         # intentional -Wno-* for the legacy dense code) and turns them fatal —
@@ -766,7 +773,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-tools clang-tidy cppcheck libssl-dev libseccomp-dev libnghttp2-dev pkg-config
+          sudo apt-get install -y clang-tools clang-tidy cppcheck libssl-dev libseccomp-dev libnghttp2-dev libmaxminddb-dev pkg-config
       - name: clang static analyzer (scan-build)
         # resolverd is not listed: its remaining reports are all in the vendored
         # object_graph.c, which is fixed upstream only (see CLAUDE.md). certd was

@@ -1,5 +1,6 @@
 /* policy_live.c — see policy_live.h. */
 #include "policy_live.h"
+#include "policy_geo.h"
 
 #include <openssl/evp.h>
 
@@ -145,6 +146,20 @@ static void reload_default(void) {
         g.cfg.log(LOG_NOTICE, "[policy] default is now %s\n", deny ? "deny" : "allow");
 }
 
+void pol_live_geo_preload(const char *country_path, const char *asn_path, pol_log_fn log) {
+    pol_geo_configure(country_path, asn_path, log);
+}
+
+/* config:policy_geo_*; a value that cannot be read leaves things as they are. */
+static void reload_geo(void) {
+    char country[1024] = "";
+    char asn[1024] = "";
+    int c = get_setting("config:policy_geo_country_db", country, sizeof(country));
+    int a = get_setting("config:policy_geo_asn_db", asn, sizeof(asn));
+    if (c >= 0 && a >= 0)
+        pol_geo_configure(country, asn, g.cfg.log);
+}
+
 static void reload_version(void) {
     char val[32] = "";
     if (get_setting("policy:active", val, sizeof(val)) != 1)
@@ -163,8 +178,10 @@ static void reload_version(void) {
     struct pol_snapshot *s = NULL;
     if (served && warnings && vkc_ensure_to(&g.conn, st.host, st.port, st.pass) >= 0 &&
         pol_store_served(&st, served) == 0) {
+        /* a front end only checks tokens: a location rule must not stop it */
         pol_env_t env = {.apexes = served->ptrs,
                          .napexes = served->n,
+                         .have_geo = g.cfg.lookup_only || pol_geo_configured(),
                          .warnings = warnings,
                          .warnlen = 4096};
         if (pol_store_load(&st, ver, &env, &p, err, sizeof(err)) == 0)
@@ -179,6 +196,9 @@ static void reload_version(void) {
         g.refused_version = 0;
         g.cfg.log(LOG_NOTICE, "[policy] version %ld is in use (%d policies)\n", ver,
                   policy_count(p));
+        if (policy_uses_geo(p) && !g.cfg.lookup_only && pol_geo_missing())
+            g.cfg.log(LOG_ERR, "[policy] a location database is not open: its conditions match "
+                               "nothing\n");
     } else {
         policy_free(p);
         if (ver != g.refused_version)
@@ -401,6 +421,8 @@ void pol_live_reload(void) {
         int on = got == 1 && !strcmp(val, "1");
         reload_default();
         reload_token_key();
+        if (!g.cfg.lookup_only)
+            reload_geo();
         if (on)
             reload_version();
         if (on != atomic_exchange(&g.enabled, on))
@@ -519,6 +541,11 @@ int pol_live_eval(const pol_client_t *c, const char *qname, uint16_t qtype, int 
         bound.binding = &binding;
     if (bound.binding)
         d->binding = *bound.binding;
+    pol_geo_t geo;
+    if (!bound.geo && policy_uses_geo(s->p)) {
+        pol_geo_lookup(&c->addr, &geo);
+        bound.geo = &geo;
+    }
     c = &bound;
     policy_identify(s->p, c, &d->id);
     policy_decide(s->p, &d->id, qname, qtype, &v);
@@ -824,5 +851,5 @@ int pol_live_metrics(char *buf, size_t cap) {
         }
     }
     snapshot_put(s);
-    return n;
+    return n + pol_geo_metrics(buf + n, cap - (size_t) n);
 }
