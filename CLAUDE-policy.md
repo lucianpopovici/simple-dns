@@ -13,7 +13,7 @@ against `main` @ `0460878` (2026-11-16). **Status: D1–D6 decided
 | 4 | Enforcement in resolverd | resolverd | **Done** (`make check-policy-resolverd`), including the token exception |
 | 5 | ASN and location | libpolicy | **Done** (`make check-policy-geo`) |
 | 6 | Identifying people and devices | apid, doh3d, dnsd, libdnswire | **Done** (`make check-policy-identity`, `check-doh3`) |
-| 7 | EDNS Client Subnet | dnsd | Optional, last |
+| 7 | EDNS Client Subnet | dnsd | **Done** (`make check-policy-geo`) |
 | 8 | ASN from BGP routing data, with RPKI | tools (new), libpolicy | **Done** (`make check-bgp-asn`, `check-policy-geo`, `check-asnfeedd`); not yet run on a real table or ISP session |
 | 9 | Several instances: `only-on`, sync checks | libpolicy, tools, dashboard | **Done** (`make check-policy`, `check-policy-dnsd`, `check-sync-policy`) |
 
@@ -583,6 +583,8 @@ HMAC, ignore the token and keep the address.
 
 ## Add 7: EDNS Client Subnet (optional)
 
+**Done.** Built 2026-12-28 on request; as built, below the list.
+
 Lets `dnsd` see part of the end user's address when a resolver sends it (RFC
 7871). It is on the skipped list as "privacy-fraught" (`CLAUDE-rfc-skipped.md:152`),
 and the RFC itself recommends leaving it off by default. Do it only if location
@@ -598,6 +600,21 @@ rules at `dnsd` prove too coarse without it.
    all their users. If a filter would leave nothing, ignore ECS for that query.
 5. Malformed option: FORMERR. Private address in it: ignore it and use the
    resolver's address (§10).
+
+As built:
+
+- Only queries from a listed resolver are checked, so a malformed option from
+  anyone else is ignored, like any unknown option.
+- The policy is evaluated for the resolver and for the subnet; the subnet's
+  result is used only if both are `allow` or `filter`. So a subnet can neither
+  cause nor lift a `refuse`, `drop`, `tcp`, `nxdomain` or `nodata`.
+- Only answers from a zone use it. `rpki=` and `upstream=` follow `asn=`.
+- "Considered" means: the active version has location or ASN conditions and the
+  answer holds records. Negative answers carry scope 0.
+- "A filter would leave nothing": every address collected was removed; the query
+  is then built again without the subnet. Policy hit counts and log lines for
+  such a query show the rule the subnet matched.
+- `resolverd` does not send or read the option.
 
 ---
 

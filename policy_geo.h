@@ -62,6 +62,8 @@ int pol_geo_missing(void);
 /* The databases that are open, as a POL_GEO_* mask; POL_GEO_ASN means that a
  * source of the list is usable. */
 int pol_geo_open(void);
+/* 1 for a public unicast address: one that can say something about a place. */
+int pol_geo_public(const client_addr_t *a);
 
 /* Fill *out. Private, loopback and unlisted addresses are unknown. Safe from
  * any thread. */

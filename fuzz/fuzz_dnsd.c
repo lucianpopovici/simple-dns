@@ -39,6 +39,7 @@ int LLVMFuzzerInitialize(int *argc, char ***argv) {
     g_tsig_secret_len = (int) sizeof(key) - 1;
     safe_strcpy(g_tsig_key_name, "tsig-key", sizeof(g_tsig_key_name));
     safe_strcpy(g_update_unsigned_allow, "127.0.0.1", sizeof(g_update_unsigned_allow));
+    safe_strcpy(g_ecs_allow, "127.0.0.1", sizeof(g_ecs_allow)); /* RFC 7871 paths */
     memset(&g_fuzz_client, 0, sizeof(g_fuzz_client));
     g_fuzz_client.family = AF_INET;
     g_fuzz_client.u.v4.s_addr = htonl(INADDR_LOOPBACK);

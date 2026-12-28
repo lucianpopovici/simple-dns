@@ -149,7 +149,7 @@ left out on purpose, but is a credible future item:
 | 7479 | Ed25519 SSHFP | dnsd, small SSHFP extension |
 | 6604 | xNAME RCODE/status clarification | dnsd CNAME/DNAME correctness |
 | 7314 | EDNS EXPIRE option | dnsd, complements AXFR/IXFR |
-| 7871 | EDNS Client Subnet (ECS) | dnsd/resolverd — privacy-fraught; pairs with 1794 |
+| 7871 | EDNS Client Subnet (ECS) | **done** in `dnsd` for policy `filter` rules, off by default (`CLAUDE-policy.md` Add 7); `resolverd` does not send it — privacy-fraught |
 | 8162 | SMIMEA (DANE for S/MIME) | dnsd, DANE sibling record |
 | 7929 | OPENPGPKEY (DANE for PGP) | dnsd, DANE sibling record |
 | 4398 | CERT records | dnsd, ties to certd PKI |

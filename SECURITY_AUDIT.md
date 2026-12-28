@@ -816,3 +816,27 @@ Residual: an announcement is a claim (RFC 6811 §6); `asn=`, even with
 something denied by default without it. `asnfeedd` and the builder refuse or must
 not run as root (`asnfeedd` refuses; the builder relies on the operator). A
 collector or ISP that lies changes identification within the limits above.
+
+## EDNS Client Subnet (2026-12-28, `CLAUDE-policy.md` Add 7)
+
+A new option parsed from untrusted queries, and data a sender chooses that
+steers an answer. Hostile inputs considered:
+
+- **Malformed option** (short header, unknown family, over-long prefix, address
+  octets not matching the prefix, bits beyond it, a set scope, an option cut off
+  by the packet, the option twice): rejected by `edns_parse`; FORMERR for a
+  listed resolver (`make check-wire`, `check-policy-geo`, seeds for
+  `make fuzz-dnsd`).
+- **Forged subnet:** read only from `config:ecs_allow`, empty by default, matched
+  against the query's source (or the client a loopback relay names). Over plain
+  UDP that source can be spoofed; a forger then gets the reply sent to the
+  resolver, not to itself.
+- **A user behind a listed resolver claims any subnet:** resolvers may pass a
+  client's own option on. It can only choose which of a `filter` rule's address
+  sets is returned: do not use location or ASN rules as access control.
+- **Cache poisoning of other users:** a subnet never causes or lifts a negative
+  or refused answer; scope limits the reuse of positive ones.
+- **Privacy:** the subnet is not stored or logged.
+
+Cost: up to four evaluations instead of one for a listed resolver's query, and
+a second build when the filter would leave nothing.

@@ -99,6 +99,8 @@
  *              question match; random ephemeral source port) — anti-spoofing
  *   6762       mDNS RFC 6762 (Multicast DNS, dual-stack IPv4+IPv6)
  *   6763       DNS-SD RFC 6763 (Service Discovery / Bonjour browsing)
+ *   7871       EDNS Client Subnet – response policy `filter` rules only, from
+ *              the resolvers in config:ecs_allow (off by default)
  *   7030       EST  RFC 7030 (Enrollment over Secure Transport, mTLS)
  *   8555       ACME RFC 8555 (DNS-01 challenge, cert auto-renewal, mTLS)
  *
@@ -252,6 +254,11 @@
  *   policy:<ver>:list:<name>[:<n>]  A CIDR list of that version, likewise.
  *   policy:<ver>:manifest      Chunks, octets and SHA-256 of each part.
  *   policy:active              The version in use. policy:seq: the last number.
+ *   config:ecs_allow           IPs/CIDRs of resolvers whose EDNS Client Subnet
+ *                              (RFC 7871) data policy uses for asn=, country=
+ *                              and continent= in zone answers (empty =
+ *                              disabled, the default). See CLAUDE-policy.md
+ *                              Add 7.
  *   config:policy_enabled      "1" turns policy on (default 0).
  *   config:policy_default      allow (default) | deny; per-daemon override in
  *                              config:{dnsd,resolverd}_policy_default.
@@ -376,6 +383,7 @@
 #include <openssl/bn.h>
 #include <openssl/bio.h>
 #include "dns_wire.h"
+#include "policy_geo.h"
 #include "policy_live.h"
 
 /* ==========================================================================
@@ -532,6 +540,11 @@ static __thread zone_entry_t *t_zone = NULL;
  * query came with a PROXY v2 header (a relayed, hence proven, address). */
 static __thread pol_decision_t t_pol;
 static __thread int t_pol_hid_a, t_pol_hid_aaaa;
+static __thread int t_pol_kept; /* addresses a filter let through */
+/* EDNS Client Subnet (Add 7): the decision was taken for the client's subnet;
+ * and, on the second pass for a query, it must not be. */
+static __thread int t_ecs_used, t_ecs_ignore;
+#define DNSD_ECS_RETRY (-2) /* the filter would leave nothing: answer again without */
 static __thread int t_relayed;
 /* Proven credentials of the query (Add 6): the token a relay vouched for, and
  * the public key of this DoT connection's verified certificate. */
@@ -552,9 +565,12 @@ static void relay_note(const uint8_t *hdr, int hl, const uint8_t *q, int qlen) {
     }
 }
 static int pol_addr_hidden(uint16_t type, const uint8_t *addr) {
-    if (t_pol.action != POL_FILTER ||
-        policy_filter_keeps(t_pol.filter, type == DNS_TYPE_A ? AF_INET : AF_INET6, addr))
+    if (t_pol.action != POL_FILTER)
         return 0;
+    if (policy_filter_keeps(t_pol.filter, type == DNS_TYPE_A ? AF_INET : AF_INET6, addr)) {
+        t_pol_kept++;
+        return 0;
+    }
     if (type == DNS_TYPE_A)
         t_pol_hid_a = 1;
     else
@@ -811,6 +827,7 @@ static int g_rrl_slip = 2;   /* send TC every slip-th excess response */
 static int g_forward_enabled = 0;       /* config:forward_enabled */
 static char g_forwarders[1024] = "";    /* config:forwarders — ip[:port],... (port 53 default) */
 static char g_forward_allow[1024] = ""; /* config:forward_allow — IPs/CIDRs allowed recursion */
+static char g_ecs_allow[1024] = "";     /* config:ecs_allow — whose Client Subnet is used */
 static int g_forward_timeout_ms = 1500; /* config:forward_timeout_ms — per-upstream wait */
 /* Cap concurrent forward worker threads so a dead/slow upstream cannot
  * accumulate threads under load; over the cap we answer SERVFAIL immediately. */
@@ -2544,6 +2561,14 @@ static void config_load_from_valkey(void) {
     /* Out-of-zone forwarding (CLAUDE-forwarder.md). */
     GSD("forwarders", g_forwarders, "");
     GSD("forward_allow", g_forward_allow, "");
+    GSD("ecs_allow", g_ecs_allow, "");
+    {
+        static char s_ecs_checked[sizeof(g_ecs_allow)];
+        if (strcmp(s_ecs_checked, g_ecs_allow) != 0) {
+            safe_strcpy(s_ecs_checked, g_ecs_allow, sizeof(s_ecs_checked));
+            ip_list_check("config:ecs_allow", g_ecs_allow);
+        }
+    }
     {
         int ft = 1500;
         if (vk_get("config:forward_timeout_ms", val, sizeof(val)) && val[0])
@@ -7157,6 +7182,31 @@ static int pol_apex_keeps(const zone_entry_t *z, const char *qname, uint16_t qty
             qtype == DNS_TYPE_CDS || qtype == DNS_TYPE_CDNSKEY || qtype == DNS_TYPE_DS);
 }
 
+/* The client subnet as an address to look up, or family 0 if it says nothing:
+ * not from an allowed resolver, no prefix, or not a public address (RFC 7871
+ * §11.1: then the resolver's own address is used). */
+static client_addr_t dnsd_ecs_addr(const edns_info_t *ei) {
+    client_addr_t a = {0};
+    if (ei->has_ecs && ei->ecs_source) {
+        if (ei->ecs_family == 1) {
+            a.family = AF_INET;
+            memcpy(&a.u.v4, ei->ecs_addr, 4);
+        } else if (ei->ecs_family == 2) {
+            a.family = AF_INET6;
+            memcpy(&a.u.v6, ei->ecs_addr, 16);
+        }
+        if (!pol_geo_public(&a))
+            a.family = 0;
+    }
+    return a;
+}
+
+/* 1 if the verdict gives the client records: only then may it depend on the
+ * subnet. A resolver takes a negative answer as true for all its users. */
+static int pol_positive(const pol_decision_t *d) {
+    return !d->not_ready && (d->action == POL_ALLOW || d->action == POL_FILTER);
+}
+
 /* Evaluate policy for one query. A secondary checks a zone's serial before it
  * transfers it, and policy does not affect transfers. */
 static void dnsd_policy_eval(const char *qname, uint16_t qtype, const client_addr_t *cip,
@@ -7168,7 +7218,30 @@ static void dnsd_policy_eval(const char *qname, uint16_t qtype, const client_add
     }
     pol_client_t c;
     dnsd_policy_client(&c, cip, is_tcp, ei);
-    pol_live_eval(&c, qname, qtype, 1, &t_pol);
+    /* ecs_echo: the sender is allowed. Only answers from a zone use it. */
+    if (ei && ei->ecs_echo && !t_ecs_ignore && t_zone) {
+        client_addr_t subnet = dnsd_ecs_addr(ei);
+        if (subnet.family) {
+            pol_decision_t own, moved;
+            pol_live_eval(&c, qname, qtype, 0, &own);
+            c.geo_addr = subnet;
+            pol_live_eval(&c, qname, qtype, 0, &moved);
+            /* only the addresses a filter keeps may differ */
+            t_ecs_used = pol_positive(&own) && pol_positive(&moved);
+            pol_live_release(&own);
+            pol_live_release(&moved);
+            if (!t_ecs_used)
+                memset(&c.geo_addr, 0, sizeof(c.geo_addr));
+        }
+    }
+    pol_live_eval(&c, qname, qtype, !t_ecs_ignore, &t_pol);
+    if (t_ecs_used && !pol_positive(&t_pol)) {
+        /* the policy changed between the two */
+        pol_live_release(&t_pol);
+        t_ecs_used = 0;
+        memset(&c.geo_addr, 0, sizeof(c.geo_addr));
+        pol_live_eval(&c, qname, qtype, 0, &t_pol);
+    }
 }
 
 static void dnsd_policy_reset(void) {
@@ -7176,6 +7249,8 @@ static void dnsd_policy_reset(void) {
     memset(&t_pol, 0, sizeof(t_pol));
     t_pol.action = POL_ALLOW;
     t_pol_hid_a = t_pol_hid_aaaa = 0;
+    t_pol_kept = 0;
+    t_ecs_used = 0;
 }
 
 static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int resp_len,
@@ -7194,7 +7269,8 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
         rh->qdcount = rh->ancount = rh->nscount = rh->arcount = 0;
         return 12;
     }
-    STAT_INC(g_stat_queries);
+    if (!t_ecs_ignore)
+        STAT_INC(g_stat_queries);
     rh->id = qh->id;
     rh->flags = htons(DNS_QR | DNS_AA | DNS_RCODE_NOERROR);
     rh->qdcount = htons(1);
@@ -7234,6 +7310,16 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
         return off;
     }
     int dnssec_ok = ei.do_bit;
+    /* RFC 7871: only for the resolvers config:ecs_allow names. For the others
+     * the option is unknown: not read, not echoed. */
+    if ((ei.has_ecs || ei.ecs_bad) && g_ecs_allow[0] && cip && ip_list_allowed(g_ecs_allow, cip)) {
+        if (ei.ecs_bad) {
+            rh->flags = htons(DNS_QR | DNS_RCODE_FORMERR);
+            rh->ancount = rh->nscount = htons(0);
+            return dnsd_edns_opt(resp, off, resp_len, is_tcp, dnssec_ok, 0, &ei, cip, -1, NULL);
+        }
+        ei.ecs_echo = 1;
+    }
     /* RFC 9824 §3.5: NXNAME is a meta-type, never a valid QTYPE. */
     if (qtype == DNS_TYPE_NXNAME) {
         rh->flags = htons(DNS_QR | DNS_RCODE_FORMERR);
@@ -8053,6 +8139,8 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
 
 #undef QNAME_EXISTS
 finish_answer:
+    if (t_ecs_used && (t_pol_hid_a || t_pol_hid_aaaa) && !t_pol_kept)
+        return DNSD_ECS_RETRY;
     off = rrset_flush(resp, off, resp_len);
     rh->ancount = htons((uint16_t) answers);
     /* RFC 4035 §3.1.6: set AD bit when DO=1 and we returned signed answers */
@@ -8189,6 +8277,11 @@ finish_answer:
         }
     }
     /* EDNS OPT in response */
+    /* The scope is the source prefix when the policy has rules the subnet
+     * could decide and this answer holds records; negative answers are true
+     * for everyone (RFC 7871 §7.4). */
+    if (ei.ecs_echo && t_zone && (answers > 0 || is_referral) && pol_live_places(&t_pol))
+        ei.ecs_scope = ei.ecs_source;
     off = dnsd_edns_opt(resp, off, resp_len, is_tcp, dnssec_ok, 0, &ei, cip, ede_code, ede_text);
     return off;
 }
@@ -8197,6 +8290,12 @@ static int build_query_resp(const uint8_t *query, int qlen, uint8_t *resp, int r
                             const client_addr_t *cip) {
     dnsd_policy_reset();
     int rc = build_query_inner(query, qlen, resp, resp_len, is_tcp, cip);
+    if (rc == DNSD_ECS_RETRY) {
+        dnsd_policy_reset();
+        t_ecs_ignore = 1;
+        rc = build_query_inner(query, qlen, resp, resp_len, is_tcp, cip);
+        t_ecs_ignore = 0;
+    }
     dnsd_policy_reset();
     return rc;
 }
