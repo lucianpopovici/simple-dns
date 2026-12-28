@@ -121,7 +121,9 @@ static void respond(h2_conn_t *c, h2_stream_t *s) {
     h[n++] = nv("content-type", s->rs.ctype);
     h[n++] = nv("content-length", length);
     if (!strcmp(s->rs.ctype, "application/dns-message"))
-        h[n++] = nv("cache-control", "max-age=0"); /* RFC 8484 §5.1 */
+        h[n++] = nv("cache-control", c->cfg->answers_private && c->cfg->answers_private()
+                                         ? "no-store"
+                                         : "max-age=0"); /* RFC 8484 §5.1 */
     if (s->alt_svc) {
         snprintf(alt, sizeof(alt), "h3=\":%d\"; ma=3600", c->cfg->alt_svc_port);
         h[n++] = nv("alt-svc", alt);
@@ -157,6 +159,17 @@ static void dispatch(h2_conn_t *c, h2_stream_t *s) {
         return;
     }
     s->alt_svc = c->cfg->alt_svc_port && api_authority_is(s->req.authority, c->cfg->alt_svc_host);
+    /* A token is a credential: it is not accepted in clear. */
+    const char *token = api_doh_token(rq.path);
+    proxy_identity_t id;
+    if (token && (!c->ssl || !c->cfg->identify)) {
+        refuse(c, s, 404, "unknown endpoint\n");
+        return;
+    }
+    if (token && c->cfg->identify(token, &id, &s->rs) != 0) {
+        respond(c, s);
+        return;
+    }
     uint8_t pkt[APID_MAX_DNS];
     int len = doh_extract(&rq, pkt, c->cfg->max_dns, &s->rs);
     if (len < 0) {
@@ -164,9 +177,9 @@ static void dispatch(h2_conn_t *c, h2_stream_t *s) {
         return;
     }
     if (c->relays >= H2_MAX_STREAMS ||
-        relay_pool_submit(c->cfg->pool, c->cq, (uint64_t) s->id, c->cfg->dns_port,
-                          (const struct sockaddr *) &c->peer, pkt, len,
-                          c->cfg->relay_timeout_ms) != 0) {
+        relay_pool_submit_id(c->cfg->pool, c->cq, (uint64_t) s->id, c->cfg->dns_port,
+                             (const struct sockaddr *) &c->peer, token ? &id : NULL, pkt, len,
+                             c->cfg->relay_timeout_ms) != 0) {
         refuse(c, s, 503, "busy\n");
         return;
     }

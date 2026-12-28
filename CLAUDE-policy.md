@@ -10,9 +10,9 @@ against `main` @ `0460878` (2026-11-16). **Status: D1–D6 decided
 | 1 | Policy engine: policies, identification, rules | libpolicy (new) | **Done** |
 | 2 | Policy storage, activation, rollback, test tool | Valkey, apid, dashboard | **Done** |
 | 3 | Enforcement in dnsd | dnsd | **Done** (`make check-policy-dnsd`) |
-| 4 | Enforcement in resolverd | resolverd | **Done** (`make check-policy-resolverd`), except the token exception (with Add 6) |
+| 4 | Enforcement in resolverd | resolverd | **Done** (`make check-policy-resolverd`), including the token exception |
 | 5 | ASN and location | libpolicy | Specced; lookup cost measured |
-| 6 | Identifying people and devices | apid, doh3d, dnsd, libdnswire | Specced |
+| 6 | Identifying people and devices | apid, doh3d, dnsd, libdnswire | **Done** (`make check-policy-identity`); `doh3d` when it exists |
 | 7 | EDNS Client Subnet | dnsd | Optional, last |
 
 Adds 1–3 are useful alone, for networks and address bindings. Add 4
@@ -545,6 +545,22 @@ HMAC, ignore the token and keep the address.
 - A revoked token gets 404; other devices of the same person keep working.
 - A certificate from another CA, or an unlisted one, does not match.
 - A forged TLV from another local process gives no identity.
+
+---
+
+### Notes from the implementation
+
+- The TLV value is version, time, token hash and HMAC-SHA256. The MAC covers a
+  label, the client address, the hash, the time and the query, and is accepted
+  10 s either way. The key is `config:policy_token_key`.
+- Tokens are accepted on apid's TLS listeners only; on a cleartext port the path
+  is a 404.
+- With a token but no key configured, apid answers 503 rather than relaying the
+  query without the identity.
+- A binding is cached 500 ms. If Valkey is away it is kept, never past its TTL.
+- With `dot_ask_client_cert`, a certificate that does not verify fails the
+  handshake; presenting none is accepted.
+- A certificate identifies only on dnsd's DoT listener.
 
 ---
 

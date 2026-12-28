@@ -283,9 +283,9 @@ Full detail: `CLAUDE-apid-http2.md`.
 | 1 | Policy engine | libpolicy | **Done** (`make check-policy`, `make fuzz-policy`) |
 | 2 | Storage, activation, rollback, test tool | Valkey, apid, dashboard | **Done** (`make check-policy-store`) |
 | 3 | Enforcement in dnsd | dnsd | **Done** (`make check-policy-dnsd`) |
-| 4 | Enforcement in resolverd | resolverd | **Done** (`make check-policy-resolverd`); token exception with Add 6 |
+| 4 | Enforcement in resolverd | resolverd | **Done** (`make check-policy-resolverd`); including the token exception |
 | 5 | ASN and location (MMDB) | libpolicy | Specced |
-| 6 | People and devices: bindings, tokens, certificates | apid, doh3d, dnsd, libdnswire | Specced |
+| 6 | People and devices: bindings, tokens, certificates | apid, doh3d, dnsd, libdnswire | **Done** (`make check-policy-identity`); `doh3d` with step 10 |
 | 7 | EDNS Client Subnet (7871) | dnsd | Optional |
 
 Full detail: `CLAUDE-policy.md`.

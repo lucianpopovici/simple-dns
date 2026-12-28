@@ -67,6 +67,7 @@
 #include "dns_wire.h"
 #include "policy_store.h"
 #include "relay_pool.h"
+#include "policy_live.h"
 #include "sandbox.h"
 
 #define HTTP_BUF 16384
@@ -532,6 +533,10 @@ static int api_digits_ok(const char *v) {
  * HTTP client's address, so dnsd's RRL, cookies and ACLs see the real DoH
  * client, not apid's 127.0.0.1 (CSA-AUTH-006). Shared relay: libdnswire. */
 static void handle_doh(const api_req_t *rq, api_resp_t *rs) {
+    if (api_doh_token(rq->path)) {
+        api_send(rs, 404, "unknown endpoint\n"); /* cleartext: no tokens */
+        return;
+    }
     uint8_t pkt[DNS_BUF];
     int plen = doh_extract(rq, pkt, sizeof(pkt), rs);
     if (plen < 0)
@@ -1431,9 +1436,10 @@ static void conn_write_all(int fd, SSL *ssl, const uint8_t *p, int len) {
 
 static void http1_write(int fd, SSL *ssl, const api_resp_t *rs) {
     char hdr[256];
-    const char *cache = !strcmp(rs->ctype, "application/dns-message")
-                            ? "Cache-Control: max-age=0\r\n" /* RFC 8484 §5.1 */
-                            : "";
+    const char *cache = "";
+    if (!strcmp(rs->ctype, "application/dns-message"))
+        cache = pol_live_enabled() ? "Cache-Control: no-store\r\n"
+                                   : "Cache-Control: max-age=0\r\n"; /* RFC 8484 §5.1 */
     int hl = snprintf(
         hdr, sizeof(hdr),
         "HTTP/1.0 %d %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n%sConnection: close\r\n\r\n",
@@ -1574,6 +1580,29 @@ static int expect_h2_preface(int fd) {
     return 0;
 }
 
+/* A DoH token (CLAUDE-policy.md Add 6): hashed here, looked up in the active
+ * policy, and vouched for to the backend. Neither it nor its hash is logged.
+ * An unknown one is a 404, so that a revoked device fails visibly. */
+static int doh_identify(const char *token, proxy_identity_t *id, api_resp_t *rs) {
+    memset(id, 0, sizeof(*id));
+    unsigned int hl = 0;
+    if (EVP_Digest(token, strlen(token), id->token, &hl, EVP_sha256(), NULL) != 1) {
+        api_send(rs, 500, "error\n");
+        return -1;
+    }
+    if (!pol_live_has_token(id->token)) {
+        api_send(rs, 404, "unknown endpoint\n");
+        return -1;
+    }
+    id->keylen = pol_live_token_key(id->key);
+    if (!id->keylen) {
+        dns_log(LOG_ERR, "[apid] a token was used but config:policy_token_key is not set\n");
+        api_send(rs, 503, "tokens are not configured\n");
+        return -1;
+    }
+    return 0;
+}
+
 static void h2_cfg(apid_h2_cfg_t *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     cfg->handle = api_handle;
@@ -1581,6 +1610,8 @@ static void h2_cfg(apid_h2_cfg_t *cfg) {
     cfg->dns_port = g_dns_port;
     cfg->relay_timeout_ms = DNS_RELAY_TIMEOUT_MS;
     cfg->max_dns = APID_MAX_DNS;
+    cfg->identify = doh_identify;
+    cfg->answers_private = pol_live_enabled;
 }
 
 /* The public port: its own backend, DoH and /health only. No fallback from one
@@ -1922,6 +1953,11 @@ int main(int argc, char **argv) {
                 g_doh_resolver ? g_doh_resolver_port : g_dns_port);
     /* Every thread starts after this, so all of them run confined. */
     apply_apid_sandbox();
+    /* The active policy, for the DoH tokens it names; apid judges no query. */
+    static const char *const policy_daemon = "apid";
+    pol_live_cfg_t pc = {policy_daemon, g_valkey_host, g_valkey_port,
+                         g_valkey_pass, dns_log,       1 /* lookup_only */};
+    pol_live_start(&pc);
     g_relay_pool = relay_pool_new(RELAY_WORKERS, RELAY_QUEUE);
     if (!g_relay_pool) {
         dns_log(LOG_ERR, "[apid] FATAL: cannot start the relay workers\n");

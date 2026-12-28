@@ -447,6 +447,24 @@ change within a second. Blocked queries are logged, and `dnsd` counts hits per
 rule in `/metrics`, which the Policy page shows. `resolverd` has no metrics, and
 with `--no-valkey` it has no policy.
 
+### Identifying people and devices
+
+- **Address bindings** (`user=`, `device=`, `role=`): a DHCP or VPN hook records
+  who holds an address with `tools/policy-bind add 10.0.0.7 --ttl 3600 --user
+  alice`. Examples are in `tools/hooks/`. Give the hook its own Valkey user
+  (the ACL line is in `tools/policy-bind`). A binding without a TTL is ignored.
+  Plain UDP does not prove an address, so use `verified=yes` and a `tcp` rule.
+- **Tokens** (`token=`): `tools/policy-test token` or the Policy page makes one.
+  The device uses `https://<host>/dns-query/<token>`. Set a relay key first, the
+  same for every daemon: `config:policy_token_key`, 32 to 64 random octets in
+  hex, for example from `openssl rand -hex 32`. Tokens are accepted over TLS
+  only. To revoke one, activate a version without its hash. With `resolverd`, a
+  valid token is served from any address, past `RESOLVERD_ALLOW`.
+- **Certificates** (`cert=`, DoT to `dnsd`): set `config:dot_ask_client_cert=1`
+  and `config:mtls_ca_pem`. The value is the SHA-256 of the public key:
+  `openssl x509 -in client.pem -pubkey -noout | openssl pkey -pubin -outform der
+  | sha256sum`.
+
 Before you rely on it:
 
 - Every name server of a zone needs the same policy, and a daemon from an older

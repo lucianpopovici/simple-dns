@@ -4270,7 +4270,7 @@ static int policy_response(const uint8_t *pkt, int plen, int is_tcp, uint8_t *re
  * enough that nothing should be sent back at all.
  */
 static int build_dns_response(const uint8_t *pkt, int plen, int is_tcp, const client_addr_t *client,
-                              int relayed, uint8_t *resp, int cap) {
+                              int relayed, const uint8_t *token, uint8_t *resp, int cap) {
     if (plen < 12)
         return -1;
     const dns_hdr_t *qh = (const dns_hdr_t *) pkt;
@@ -4333,6 +4333,7 @@ static int build_dns_response(const uint8_t *pkt, int plen, int is_tcp, const cl
         memset(&c, 0, sizeof(c));
         c.addr = *client;
         c.verified = is_tcp || relayed;
+        c.token = token;
         pol = pol_live_eval(&c, qname, qtype, 1, &pd);
         if (pol && policy_stops(&pd, is_tcp)) {
             int n = policy_response(pkt, plen, is_tcp, resp, qend, cap, flags, &pd);
@@ -4487,6 +4488,21 @@ static int acl_refused_response(const uint8_t *pkt, int plen, uint8_t *resp, int
     return qend;
 }
 
+/* The token hash a relay vouched for with query q, or 0. */
+static int relayed_token(const uint8_t *hdr, int hl, const uint8_t *q, int qlen,
+                         uint8_t token[PROXY_ID_HASH_LEN]) {
+    uint8_t key[PROXY_ID_KEY_MAX];
+    int kl = hl > 0 && pol_live_enabled() ? pol_live_token_key(key) : 0;
+    return kl && proxy_v2_identity(hdr, hl, q, qlen, key, kl, (uint64_t) time(NULL), token);
+}
+
+/* RESOLVERD_ALLOW, with one exception (CLAUDE-policy.md Add 4): a token a relay
+ * vouched for and the active policy names, so that a roaming device is served
+ * from any address. */
+static int client_admitted(const client_addr_t *ca, const uint8_t *token) {
+    return acl_allows(g_cfg.client_allow, ca) || (token && pol_live_has_token(token));
+}
+
 static void proxy_handle(int srv_fd, const uint8_t *pkt, int plen, const struct sockaddr *src,
                          socklen_t srclen) {
     uint8_t resp[DNS_BUF * 2];
@@ -4496,14 +4512,16 @@ static void proxy_handle(int srv_fd, const uint8_t *pkt, int plen, const struct 
     const uint8_t *wire = pkt;
     if (proxy_v2_resolve_dgram(&pkt, &plen, src, &ca, 1) != 0)
         return;
-    if (!acl_allows(g_cfg.client_allow, &ca)) {
+    uint8_t hash[PROXY_ID_HASH_LEN];
+    const uint8_t *token = relayed_token(wire, (int) (pkt - wire), pkt, plen, hash) ? hash : NULL;
+    if (!client_admitted(&ca, token)) {
         int r = acl_refused_response(pkt, plen, resp, (int) sizeof(resp));
         if (r > 0)
             sendto(srv_fd, resp, r, 0, src, srclen);
         return;
     }
-    int off =
-        build_dns_response(pkt, plen, 0 /* is_tcp */, &ca, pkt != wire, resp, (int) sizeof(resp));
+    int off = build_dns_response(pkt, plen, 0 /* is_tcp */, &ca, pkt != wire, token, resp,
+                                 (int) sizeof(resp));
     if (off < 0)
         return;
     sendto(srv_fd, resp, off, 0, src, srclen);
@@ -4605,7 +4623,9 @@ static void proxy_handle_tcp(int cfd) {
         goto done;
     client_addr_t ca;
     client_from_sockaddr(&ca, (struct sockaddr *) &ss);
-    if (proxy_v2_resolve_stream(cfd, &ca, 1) != 0)
+    uint8_t ph[PROXY_V2_MAX_HDR];
+    int phl = 0;
+    if (proxy_v2_resolve_stream_hdr(cfd, &ca, 1, ph, &phl) != 0)
         goto done;
     while (got < 2) {
         int n = (int) recv(cfd, lb + got, 2 - got, 0);
@@ -4628,8 +4648,11 @@ static void proxy_handle_tcp(int cfd) {
     if (pkt[2] & 0x80)
         goto done; /* ignore responses */
     uint8_t resp[DNS_BUF * 2];
-    int off = acl_allows(g_cfg.client_allow, &ca)
-                  ? build_dns_response(pkt, qlen, 1 /* is_tcp */, &ca, 0, resp, (int) sizeof(resp))
+    uint8_t hash[PROXY_ID_HASH_LEN];
+    const uint8_t *token = relayed_token(ph, phl, pkt, qlen, hash) ? hash : NULL;
+    int off = client_admitted(&ca, token)
+                  ? build_dns_response(pkt, qlen, 1 /* is_tcp */, &ca, phl > 0, token, resp,
+                                       (int) sizeof(resp))
                   : acl_refused_response(pkt, qlen, resp, (int) sizeof(resp));
     if (off < 0)
         goto done;
@@ -4698,10 +4721,10 @@ static void proxy_handle_dot(int cfd) {
             goto done;
         client_addr_t ca;
         client_from_sockaddr(&ca, (struct sockaddr *) &ss);
-        int off =
-            acl_allows(g_cfg.client_allow, &ca)
-                ? build_dns_response(pkt, qlen, 1 /* is_tcp */, &ca, 0, resp, (int) sizeof(resp))
-                : acl_refused_response(pkt, qlen, resp, (int) sizeof(resp));
+        int off = acl_allows(g_cfg.client_allow, &ca)
+                      ? build_dns_response(pkt, qlen, 1 /* is_tcp */, &ca, 0, NULL, resp,
+                                           (int) sizeof(resp))
+                      : acl_refused_response(pkt, qlen, resp, (int) sizeof(resp));
         if (off < 0)
             goto done;
         uint8_t hdr[2] = {(uint8_t) (off >> 8), (uint8_t) (off & 0xFF)};

@@ -23,6 +23,8 @@
 #include <netdb.h>        /* getaddrinfo — vkc_connect_to */
 #include <arpa/inet.h>    /* inet_pton — RFC 9460 ipv4hint/ipv6hint */
 #include <openssl/evp.h>  /* nsec3_hash_raw */
+#include <openssl/hmac.h> /* relayed identity */
+#include <openssl/crypto.h>
 #include <openssl/x509.h> /* tls_server_ctx_from_pem */
 #include <openssl/pem.h>
 #include <openssl/bio.h>
@@ -1504,6 +1506,103 @@ int proxy_v2_parse(const uint8_t *buf, int len, client_addr_t *src) {
     return total; /* TLVs after the addresses are skipped */
 }
 
+/* ── Relayed identity ────────────────────────────────────────────────────── */
+#define PROXY_ID_VERSION 1
+#define PROXY_ID_TIME_LEN 8
+#define PROXY_ID_MAC_LEN 32
+#define PROXY_ID_VALUE_LEN (1 + PROXY_ID_TIME_LEN + PROXY_ID_HASH_LEN + PROXY_ID_MAC_LEN)
+
+/* HMAC over a domain label, the client, the hash, the time and the query. */
+static int identity_mac(const uint8_t *key, int keylen, const client_addr_t *client,
+                        const uint8_t *token, const uint8_t *when, const uint8_t *q, int qlen,
+                        uint8_t mac[PROXY_ID_MAC_LEN]) {
+    static const char label[] = "simple-dns/policy-identity/1";
+    size_t n = sizeof(label) + 1 + 16 + PROXY_ID_HASH_LEN + PROXY_ID_TIME_LEN + (size_t) qlen;
+    uint8_t *msg = calloc(1, n);
+    if (!msg)
+        return -1;
+    uint8_t *p = msg;
+    memcpy(p, label, sizeof(label));
+    p += sizeof(label);
+    *p++ = client->family == AF_INET6 ? 6 : 4;
+    if (client->family == AF_INET6)
+        memcpy(p, &client->u.v6, 16);
+    else
+        memcpy(p, &client->u.v4, 4);
+    p += 16;
+    memcpy(p, token, PROXY_ID_HASH_LEN);
+    p += PROXY_ID_HASH_LEN;
+    memcpy(p, when, PROXY_ID_TIME_LEN);
+    p += PROXY_ID_TIME_LEN;
+    memcpy(p, q, (size_t) qlen);
+    unsigned int ml = 0;
+    int ok = HMAC(EVP_sha256(), key, keylen, msg, n, mac, &ml) && ml == PROXY_ID_MAC_LEN;
+    free(msg);
+    return ok ? 0 : -1;
+}
+
+int proxy_v2_build_identity(uint8_t *out, int cap, const struct sockaddr *src, int dgram,
+                            const proxy_identity_t *id, const uint8_t *q, int qlen, uint64_t now) {
+    int hl = proxy_v2_build(out, cap, src, dgram);
+    if (hl < 0 || !id || !q || qlen < 0 || id->keylen < PROXY_ID_KEY_MIN ||
+        id->keylen > PROXY_ID_KEY_MAX || hl + 3 + PROXY_ID_VALUE_LEN > cap)
+        return -1;
+    client_addr_t client; /* as the receiver will read it */
+    if (proxy_v2_parse(out, hl, &client) != hl || !client.family)
+        return -1;
+    uint8_t *tlv = out + hl;
+    tlv[0] = PROXY_V2_TLV_IDENTITY;
+    tlv[1] = 0;
+    tlv[2] = PROXY_ID_VALUE_LEN;
+    uint8_t *v = tlv + 3;
+    v[0] = PROXY_ID_VERSION;
+    for (int i = 0; i < PROXY_ID_TIME_LEN; i++)
+        v[1 + i] = (uint8_t) (now >> (56 - 8 * i));
+    memcpy(v + 1 + PROXY_ID_TIME_LEN, id->token, PROXY_ID_HASH_LEN);
+    if (identity_mac(id->key, id->keylen, &client, id->token, v + 1, q, qlen,
+                     v + 1 + PROXY_ID_TIME_LEN + PROXY_ID_HASH_LEN) != 0)
+        return -1;
+    int total = hl + 3 + PROXY_ID_VALUE_LEN;
+    out[14] = (uint8_t) ((total - 16) >> 8);
+    out[15] = (uint8_t) ((total - 16) & 0xFF);
+    return total;
+}
+
+int proxy_v2_identity(const uint8_t *hdr, int hl, const uint8_t *q, int qlen, const uint8_t *key,
+                      int keylen, uint64_t now, uint8_t token[PROXY_ID_HASH_LEN]) {
+    client_addr_t client;
+    if (!q || qlen < 0 || !key || keylen < PROXY_ID_KEY_MIN || keylen > PROXY_ID_KEY_MAX ||
+        proxy_v2_parse(hdr, hl, &client) != hl || hl < 16 || !client.family)
+        return 0;
+    int off = 16 + ((hdr[13] >> 4) == 2 ? 36 : 12);
+    const uint8_t *v = NULL;
+    while (off + 3 <= hl) {
+        int len = (hdr[off + 1] << 8) | hdr[off + 2];
+        if (len > hl - off - 3)
+            return 0;
+        if (hdr[off] == PROXY_V2_TLV_IDENTITY) {
+            if (v || len != PROXY_ID_VALUE_LEN)
+                return 0; /* two, or of another shape */
+            v = hdr + off + 3;
+        }
+        off += 3 + len;
+    }
+    if (!v || v[0] != PROXY_ID_VERSION)
+        return 0;
+    uint64_t when = 0;
+    for (int i = 0; i < PROXY_ID_TIME_LEN; i++)
+        when = (when << 8) | v[1 + i];
+    if ((when > now ? when - now : now - when) > PROXY_ID_MAX_AGE)
+        return 0;
+    const uint8_t *hash = v + 1 + PROXY_ID_TIME_LEN;
+    uint8_t mac[PROXY_ID_MAC_LEN];
+    if (identity_mac(key, keylen, &client, hash, v + 1, q, qlen, mac) != 0 ||
+        CRYPTO_memcmp(mac, hash + PROXY_ID_HASH_LEN, PROXY_ID_MAC_LEN) != 0)
+        return 0;
+    memcpy(token, hash, PROXY_ID_HASH_LEN);
+    return 1;
+}
+
 int proxy_v2_resolve_dgram(const uint8_t **pkt, int *len, const struct sockaddr *src,
                            client_addr_t *out, int unnamed_is_unknown) {
     client_from_sockaddr(out, src);
@@ -1522,10 +1621,11 @@ int proxy_v2_resolve_dgram(const uint8_t **pkt, int *len, const struct sockaddr 
     return 0;
 }
 
-int proxy_v2_resolve_stream(int fd, client_addr_t *client, int unnamed_is_unknown) {
+int proxy_v2_resolve_stream_hdr(int fd, client_addr_t *client, int unnamed_is_unknown, uint8_t *ph,
+                                int *hl) {
+    *hl = 0;
     if (!client_is_loopback(client))
         return 0;
-    uint8_t ph[PROXY_V2_MAX_HDR];
     /* Peek only the signature: the shortest DNS-over-TCP message (2 + 12) is
      * longer than it, so plain DNS never stalls here. */
     if (recv(fd, ph, PROXY_V2_SIG_LEN, MSG_PEEK | MSG_WAITALL) != PROXY_V2_SIG_LEN)
@@ -1536,13 +1636,20 @@ int proxy_v2_resolve_stream(int fd, client_addr_t *client, int unnamed_is_unknow
     if (recv(fd, ph, 16, MSG_WAITALL) != 16)
         return -1;
     int total = 16 + ((ph[14] << 8) | ph[15]);
-    if (total > (int) sizeof(ph) ||
+    if (total > PROXY_V2_MAX_HDR ||
         (total > 16 && recv(fd, ph + 16, (size_t) (total - 16), MSG_WAITALL) != total - 16) ||
         proxy_v2_parse(ph, total, &pc) != total)
         return -1;
     if (pc.family || unnamed_is_unknown)
         *client = pc;
+    *hl = total;
     return 0;
+}
+
+int proxy_v2_resolve_stream(int fd, client_addr_t *client, int unnamed_is_unknown) {
+    uint8_t ph[PROXY_V2_MAX_HDR];
+    int hl;
+    return proxy_v2_resolve_stream_hdr(fd, client, unnamed_is_unknown, ph, &hl);
 }
 
 int dns_relay_loopback(int port, const struct sockaddr *client, const uint8_t *q, int qlen,
@@ -1552,6 +1659,23 @@ int dns_relay_loopback(int port, const struct sockaddr *client, const uint8_t *q
 
 int dns_relay_loopback_to(int port, const struct sockaddr *client, const uint8_t *q, int qlen,
                           uint8_t *resp, int rmax, int timeout_ms) {
+    return dns_relay_loopback_id(port, client, NULL, q, qlen, resp, rmax, timeout_ms);
+}
+
+/* The header for one leg of a relay: 0 for none, -1 if an identity was asked
+ * for and cannot be vouched for. */
+static int relay_header(uint8_t *hdr, int cap, const struct sockaddr *client, int dgram,
+                        const proxy_identity_t *id, const uint8_t *q, int qlen) {
+    if (id)
+        return client ? proxy_v2_build_identity(hdr, cap, client, dgram, id, q, qlen,
+                                                (uint64_t) time(NULL))
+                      : -1;
+    int hl = client ? proxy_v2_build(hdr, cap, client, dgram) : 0;
+    return hl < 0 ? 0 : hl;
+}
+
+int dns_relay_loopback_id(int port, const struct sockaddr *client, const proxy_identity_t *id,
+                          const uint8_t *q, int qlen, uint8_t *resp, int rmax, int timeout_ms) {
     if (qlen < 12 || qlen > 65535 || timeout_ms <= 0)
         return -1;
     struct sockaddr_in sa;
@@ -1559,10 +1683,10 @@ int dns_relay_loopback_to(int port, const struct sockaddr *client, const uint8_t
     sa.sin_family = AF_INET;
     sa.sin_port = htons((uint16_t) port);
     sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    uint8_t hdr[64];
-    int hl = client ? proxy_v2_build(hdr, sizeof(hdr), client, 1) : 0;
+    uint8_t hdr[192];
+    int hl = relay_header(hdr, sizeof(hdr), client, 1, id, q, qlen);
     if (hl < 0)
-        hl = 0;
+        return -1;
     uint8_t *dg = malloc((size_t) (hl + qlen));
     if (!dg)
         return -1;
@@ -1597,7 +1721,11 @@ int dns_relay_loopback_to(int port, const struct sockaddr *client, const uint8_t
         close(tfd);
         return rlen;
     }
-    int thl = client ? proxy_v2_build(hdr, sizeof(hdr), client, 0) : 0;
+    int thl = relay_header(hdr, sizeof(hdr), client, 0, id, q, qlen);
+    if (thl < 0) {
+        close(tfd);
+        return rlen;
+    }
     uint8_t lp[2] = {(uint8_t) (qlen >> 8), (uint8_t) (qlen & 0xFF)};
     if ((thl > 0 && send(tfd, hdr, (size_t) thl, MSG_NOSIGNAL) != thl) ||
         send(tfd, lp, 2, MSG_NOSIGNAL) != 2 || send(tfd, q, (size_t) qlen, MSG_NOSIGNAL) != qlen) {

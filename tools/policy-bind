@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Record which user or device holds an address (CLAUDE-policy.md Add 6).
+
+  policy-bind add ADDRESS --ttl SECONDS [--user U] [--device D] [--role R] [--source S]
+  policy-bind remove ADDRESS
+  policy-bind list
+
+The key is policy:bind:<address>. Give the TTL of the lease or session: a
+binding without one would follow the address to its next holder, so the daemons
+ignore it. Remove the binding at disconnect as well.
+
+Valkey: DNS_VALKEY_HOST, DNS_VALKEY_PORT, DNS_VALKEY_USER, DNS_VALKEY_PASSWORD.
+Give a hook its own user, limited to these keys:
+
+  ACL SETUSER policy-hook on >PASSWORD resetkeys ~policy:bind:* \
+      -@all +set +get +del +pttl +scan
+"""
+import argparse
+import ipaddress
+import os
+import re
+import socket
+import sys
+
+PREFIX = "policy:bind:"
+VALUE = re.compile(r"[^;=\x00-\x20\x7f]{1,63}\Z")
+
+
+class Valkey:
+    def __init__(self):
+        self.s = socket.create_connection(
+            (os.getenv("DNS_VALKEY_HOST", "127.0.0.1"),
+             int(os.getenv("DNS_VALKEY_PORT", "6379"))), timeout=5)
+        self.f = self.s.makefile("rb")
+        password = os.getenv("DNS_VALKEY_PASSWORD", "")
+        user = os.getenv("DNS_VALKEY_USER", "")
+        if password:
+            self.call("AUTH", user, password) if user else self.call("AUTH", password)
+
+    def call(self, *args):
+        out = b"*%d\r\n" % len(args)
+        for a in args:
+            b = str(a).encode()
+            out += b"$%d\r\n%s\r\n" % (len(b), b)
+        self.s.sendall(out)
+        return self.read()
+
+    def read(self):
+        line = self.f.readline()
+        if not line.endswith(b"\r\n"):
+            sys.exit("policy-bind: Valkey closed the connection")
+        kind, rest = line[:1], line[1:-2]
+        if kind == b"-":
+            sys.exit("policy-bind: Valkey: " + rest.decode(errors="replace"))
+        if kind == b":":
+            return int(rest)
+        if kind == b"$":
+            n = int(rest)
+            return None if n < 0 else self.f.read(n + 2)[:-2].decode(errors="replace")
+        if kind == b"*":
+            return [self.read() for _ in range(max(int(rest), 0))]
+        return rest.decode()
+
+
+def address(text):
+    """The form the daemons look up: canonical, a v4-mapped address as IPv4."""
+    try:
+        a = ipaddress.ip_address(text)
+    except ValueError:
+        sys.exit("policy-bind: not an IP address: %r" % text)
+    if getattr(a, "scope_id", None):
+        sys.exit("policy-bind: give the address without a zone id")
+    mapped = getattr(a, "ipv4_mapped", None)
+    return str(mapped or a)
+
+
+def main():
+    p = argparse.ArgumentParser(prog="policy-bind")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    add = sub.add_parser("add")
+    add.add_argument("address")
+    add.add_argument("--ttl", type=int, required=True, help="seconds")
+    for f in ("user", "device", "role", "source"):
+        add.add_argument("--" + f)
+    sub.add_parser("remove").add_argument("address")
+    sub.add_parser("list")
+    args = p.parse_args()
+
+    if args.cmd == "add":
+        if not 0 < args.ttl <= 30 * 86400:
+            sys.exit("policy-bind: --ttl must be 1 to 2592000 seconds")
+        if not (args.user or args.device or args.role):
+            sys.exit("policy-bind: give --user, --device or --role")
+        fields = []
+        for f in ("user", "device", "role", "source"):
+            v = getattr(args, f)
+            if v is None:
+                continue
+            if not VALUE.match(v) or len(v.encode()) > 63:
+                sys.exit("policy-bind: --%s: 1 to 63 octets, no space, ';' or '='" % f)
+            fields.append("%s=%s" % (f, v))
+        Valkey().call("SET", PREFIX + address(args.address), ";".join(fields), "EX", args.ttl)
+    elif args.cmd == "remove":
+        Valkey().call("DEL", PREFIX + address(args.address))
+    else:
+        v = Valkey()
+        cursor, keys = "0", set()
+        while True:
+            cursor, batch = v.call("SCAN", cursor, "MATCH", PREFIX + "*", "COUNT", 500)
+            keys.update(batch)
+            if cursor == "0":
+                break
+        for k in sorted(keys):
+            value, ttl = v.call("GET", k), v.call("PTTL", k)
+            if value is not None:
+                left = "%ds" % (ttl // 1000) if ttl >= 0 else "no TTL (ignored)"
+                print("%s\t%s\t%s" % (k[len(PREFIX):], value, left))
+
+
+if __name__ == "__main__":
+    main()

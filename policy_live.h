@@ -27,6 +27,7 @@ typedef struct {
     int port;
     const char *pass;
     pol_log_fn log;
+    int lookup_only; /* asks about tokens, never answers queries (apid) */
 } pol_live_cfg_t;
 
 struct pol_snapshot;
@@ -38,6 +39,7 @@ typedef struct {
     uint32_t ttl_max;    /* 0 = no cap */
     const pol_filter_t *filter;
     pol_identity_t id;
+    pol_binding_t binding; /* of the client's address, all empty if none */
     struct pol_snapshot *snap;
 } pol_decision_t;
 
@@ -53,6 +55,12 @@ int pol_live_eval(const pol_client_t *c, const char *qname, uint16_t qtype, int 
 /* What the same client would get for another name or type, not counted. */
 pol_action_t pol_live_peek(const pol_decision_t *d, const char *qname, uint16_t qtype);
 void pol_live_release(pol_decision_t *d);
+
+/* 1 while enabled and the loaded version names this token hash. */
+int pol_live_has_token(const uint8_t hash[POL_HASH_LEN]);
+/* config:policy_token_key (hex, 32 to 64 octets) into out, which holds
+ * PROXY_ID_KEY_MAX. Its length, or 0 if unset or malformed. */
+int pol_live_token_key(uint8_t *out);
 
 /* 1 if the verdict needs the answer looked at: a filter, a TTL cap, or CNAME
  * targets to check. */

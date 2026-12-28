@@ -17,6 +17,9 @@
 #define UNLOADED_LOG_SECS 60
 #define HIT_LOG_BIT 8 /* added to the action of a mode=log rule */
 #define ANSWER_CNAME_MAX 16
+#define BIND_SLOTS 1024
+#define BIND_FRESH_MS 500
+#define BIND_VALUE_MAX 512
 
 struct pol_snapshot {
     atomic_int refs;
@@ -44,6 +47,9 @@ static struct {
     int started_once;
     long refused_version; /* the last one that did not load, to log it once */
     time_t unloaded_logged;
+    uint8_t token_key[PROXY_ID_KEY_MAX]; /* under lock */
+    int token_keylen;
+    int key_complained;
 } g = {.reload_mtx = PTHREAD_MUTEX_INITIALIZER,
        .lock = PTHREAD_RWLOCK_INITIALIZER,
        .conn = {.fd = -1},
@@ -181,6 +187,199 @@ static void reload_version(void) {
     free(warnings);
 }
 
+static int hex_nibble(char c) {
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    c |= 0x20;
+    return c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+}
+
+static void reload_token_key(void) {
+    char val[2 * PROXY_ID_KEY_MAX + 2] = "";
+    int got = get_setting("config:policy_token_key", val, sizeof(val));
+    if (got < 0)
+        return;
+    uint8_t key[PROXY_ID_KEY_MAX];
+    int len = 0;
+    size_t n = got == 1 ? strlen(val) : 0;
+    if (n >= 2 * PROXY_ID_KEY_MIN && n <= 2 * PROXY_ID_KEY_MAX && n % 2 == 0) {
+        for (size_t i = 0; i < n; i += 2) {
+            int hi = hex_nibble(val[i]);
+            int lo = hex_nibble(val[i + 1]);
+            if (hi < 0 || lo < 0) {
+                len = 0;
+                break;
+            }
+            key[len++] = (uint8_t) ((hi << 4) | lo);
+        }
+    }
+    if (n && !len && !g.key_complained)
+        g.cfg.log(LOG_ERR,
+                  "[policy] config:policy_token_key is not %d to %d octets in hex: "
+                  "tokens are ignored\n",
+                  PROXY_ID_KEY_MIN, PROXY_ID_KEY_MAX);
+    g.key_complained = n && !len;
+    pthread_rwlock_wrlock(&g.lock);
+    memcpy(g.token_key, key, (size_t) len);
+    g.token_keylen = len;
+    pthread_rwlock_unlock(&g.lock);
+}
+
+int pol_live_token_key(uint8_t *out) {
+    pthread_rwlock_rdlock(&g.lock);
+    int len = g.token_keylen;
+    memcpy(out, g.token_key, (size_t) len);
+    pthread_rwlock_unlock(&g.lock);
+    return len;
+}
+
+int pol_live_has_token(const uint8_t hash[POL_HASH_LEN]) {
+    if (!pol_live_enabled())
+        return 0;
+    struct pol_snapshot *s = snapshot_get();
+    int has = s && policy_has_token(s->p, hash);
+    snapshot_put(s);
+    return has;
+}
+
+/* ── Address bindings (CLAUDE-policy.md Add 6) ───────────────────────────── */
+struct bind_slot {
+    client_addr_t addr; /* family 0 = empty */
+    long long fetched_ms;
+    long long expires_ms; /* when Valkey would drop the key */
+    int present;
+    pol_binding_t b;
+};
+
+static struct {
+    pthread_mutex_t cache_mtx; /* slot */
+    pthread_mutex_t conn_mtx;  /* conn and complained */
+    vkc_conn_t conn;
+    time_t complained;
+    struct bind_slot slot[BIND_SLOTS];
+} bnd = {.cache_mtx = PTHREAD_MUTEX_INITIALIZER,
+         .conn_mtx = PTHREAD_MUTEX_INITIALIZER,
+         .conn = {.fd = -1}};
+
+static long long now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long long) t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+static int same_addr(const client_addr_t *a, const client_addr_t *b) {
+    return a->family == b->family &&
+           memcmp(&a->u, &b->u, a->family == AF_INET ? sizeof(a->u.v4) : sizeof(a->u.v6)) == 0;
+}
+
+/* "user=alice;device=laptop7;role=staff;source=vpn". Unknown keys are ignored;
+ * an over-long or malformed value spoils the whole binding. */
+static int parse_binding(char *val, pol_binding_t *b) {
+    memset(b, 0, sizeof(*b));
+    char *save = NULL;
+    for (char *f = strtok_r(val, ";", &save); f; f = strtok_r(NULL, ";", &save)) {
+        char *eq = strchr(f, '=');
+        if (!eq)
+            return -1;
+        *eq++ = 0;
+        char *dst = !strcmp(f, "user")     ? b->user
+                    : !strcmp(f, "device") ? b->device
+                    : !strcmp(f, "role")   ? b->role
+                                           : NULL;
+        if (!dst)
+            continue;
+        if (dst[0] || !eq[0] || strlen(eq) >= sizeof(b->user))
+            return -1;
+        safe_strcpy(dst, eq, sizeof(b->user));
+    }
+    return b->user[0] || b->device[0] || b->role[0] ? 0 : -1;
+}
+
+/* 1 and *slot filled, 0 no usable binding, -1 Valkey cannot be asked. */
+static int fetch_binding(const client_addr_t *a, struct bind_slot *slot) {
+    char ip[INET6_ADDRSTRLEN];
+    char key[INET6_ADDRSTRLEN + 16];
+    if (!inet_ntop(a->family, &a->u, ip, sizeof(ip)))
+        return 0;
+    snprintf(key, sizeof(key), "policy:bind:%s", ip);
+    char val[BIND_VALUE_MAX];
+    long ttl = 0;
+    int rc = -1;
+    vkc_reply_t *r = malloc(sizeof(*r));
+    pthread_mutex_lock(&bnd.conn_mtx);
+    if (r && vkc_call_to(&bnd.conn, g.cfg.host, g.cfg.port, g.cfg.pass, 1, r, 2, "GET", key) == 0 &&
+        r->type != 1) {
+        if (r->type == 4) {
+            rc = 0;
+        } else if (strlen(r->str) >= sizeof(val)) {
+            rc = 0;
+        } else {
+            safe_strcpy(val, r->str, sizeof(val));
+            if (vkc_call_to(&bnd.conn, g.cfg.host, g.cfg.port, g.cfg.pass, 1, r, 2, "PTTL", key) ==
+                    0 &&
+                r->type == 3) {
+                ttl = r->integer;
+                rc = 1;
+            }
+        }
+    }
+    if (rc == 1 && ttl <= 0) {
+        rc = 0;
+        time_t now = time(NULL);
+        if (ttl == -1 && now - bnd.complained >= UNLOADED_LOG_SECS) {
+            bnd.complained = now;
+            g.cfg.log(LOG_WARNING, "[policy] %s has no TTL and is ignored\n", key);
+        }
+    }
+    pthread_mutex_unlock(&bnd.conn_mtx);
+    free(r);
+    if (rc != 1)
+        return rc;
+    if (parse_binding(val, &slot->b) != 0)
+        return 0;
+    slot->expires_ms = now_ms() + ttl;
+    return 1;
+}
+
+static int lookup_binding(const client_addr_t *a, pol_binding_t *out) {
+    if (a->family != AF_INET && a->family != AF_INET6)
+        return 0;
+    const uint8_t *bytes = (const uint8_t *) &a->u;
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < (a->family == AF_INET ? 4u : 16u); i++)
+        h = (h ^ bytes[i]) * 16777619u;
+    struct bind_slot *s = &bnd.slot[h % BIND_SLOTS];
+    long long now = now_ms();
+
+    pthread_mutex_lock(&bnd.cache_mtx);
+    struct bind_slot old = *s;
+    pthread_mutex_unlock(&bnd.cache_mtx);
+    int known = same_addr(&old.addr, a);
+    if (!known || now - old.fetched_ms >= BIND_FRESH_MS) {
+        struct bind_slot fresh;
+        memset(&fresh, 0, sizeof(fresh));
+        fresh.addr = *a;
+        fresh.fetched_ms = now;
+        int got = fetch_binding(a, &fresh);
+        if (got < 0) {
+            if (!known)
+                return 0;
+            fresh = old; /* Valkey is away: keep it, never past its TTL */
+            fresh.fetched_ms = now;
+        } else {
+            fresh.present = got;
+        }
+        pthread_mutex_lock(&bnd.cache_mtx);
+        *s = fresh;
+        pthread_mutex_unlock(&bnd.cache_mtx);
+        old = fresh;
+    }
+    if (!old.present || now_ms() >= old.expires_ms)
+        return 0;
+    *out = old.b;
+    return 1;
+}
+
 void pol_live_reload(void) {
     pthread_mutex_lock(&g.reload_mtx);
     char val[32] = "";
@@ -188,6 +387,7 @@ void pol_live_reload(void) {
     if (got >= 0) {
         int on = got == 1 && !strcmp(val, "1");
         reload_default();
+        reload_token_key();
         if (on)
             reload_version();
         if (on != atomic_exchange(&g.enabled, on))
@@ -202,7 +402,7 @@ void pol_live_reload(void) {
             atomic_store(&g.log_identity, got == 1 && !strcmp(val, "1"));
         g.started_once = 1;
     }
-    if (atomic_load(&g.enabled) && !atomic_load(&g.deny)) {
+    if (atomic_load(&g.enabled) && !atomic_load(&g.deny) && !g.cfg.lookup_only) {
         struct pol_snapshot *s = snapshot_get();
         time_t now = time(NULL);
         if (!s && now - g.unloaded_logged >= UNLOADED_LOG_SECS) {
@@ -256,17 +456,26 @@ static void count_hit(struct pol_snapshot *s, const char *policy, uint32_t line,
                               memory_order_relaxed);
 }
 
-static void log_hit(const pol_verdict_t *v, pol_action_t action, uint32_t line, int logged,
-                    const char *qname, uint16_t qtype) {
+static void log_hit(const pol_verdict_t *v, const pol_binding_t *b, pol_action_t action,
+                    uint32_t line, int logged, const char *qname, uint16_t qtype) {
     int level = atomic_load(&g.log_level);
     if (level == 0 || (level == 1 && action == POL_ALLOW && !logged))
         return;
     char name[1100];
-    char who[200] = "";
+    char who[700] = "";
     json_escape(qname, name, sizeof(name));
-    if (v->as && atomic_load(&g.log_identity)) {
-        char as[160];
-        snprintf(who, sizeof(who), " as=\"%s\"", json_escape(v->as, as, sizeof(as)));
+    if (atomic_load(&g.log_identity)) {
+        char a[200];
+        size_t n = 0;
+        if (v->as)
+            n +=
+                (size_t) snprintf(who, sizeof(who), " as=\"%s\"", json_escape(v->as, a, sizeof(a)));
+        if (b && b->user[0] && n < sizeof(who))
+            n += (size_t) snprintf(who + n, sizeof(who) - n, " user=\"%s\"",
+                                   json_escape(b->user, a, sizeof(a)));
+        if (b && b->device[0] && n < sizeof(who))
+            snprintf(who + n, sizeof(who) - n, " device=\"%s\"",
+                     json_escape(b->device, a, sizeof(a)));
     }
     g.cfg.log(LOG_INFO, "[policy] %spolicy=%s line=%u action=%s name=\"%s\" type=%s%s\n",
               logged ? "mode=log " : "", v->policy ? v->policy : "-", line,
@@ -291,6 +500,13 @@ int pol_live_eval(const pol_client_t *c, const char *qname, uint16_t qtype, int 
         return 1;
     }
     pol_verdict_t v;
+    pol_binding_t binding;
+    pol_client_t bound = *c;
+    if (!bound.binding && policy_uses_bindings(s->p) && lookup_binding(&c->addr, &binding))
+        bound.binding = &binding;
+    if (bound.binding)
+        d->binding = *bound.binding;
+    c = &bound;
     policy_identify(s->p, c, &d->id);
     policy_decide(s->p, &d->id, qname, qtype, &v);
     d->snap = s;
@@ -301,12 +517,12 @@ int pol_live_eval(const pol_client_t *c, const char *qname, uint16_t qtype, int 
     if (count) {
         if (v.log_line) {
             count_hit(s, v.policy, v.log_line, v.log_action, 1);
-            log_hit(&v, v.log_action, v.log_line, 1, qname, qtype);
+            log_hit(&v, &d->binding, v.log_action, v.log_line, 1, qname, qtype);
         }
         if (v.line) {
             count_hit(s, v.policy, v.line, d->action, 0);
         }
-        log_hit(&v, d->action, v.line, 0, qname, qtype);
+        log_hit(&v, &d->binding, d->action, v.line, 0, qname, qtype);
     }
     return 1;
 }
@@ -420,7 +636,7 @@ static int check_targets(pol_decision_t *d, const uint8_t *msg, int len, int off
         if (a != POL_ALLOW && a != POL_FILTER) {
             if (v.line)
                 count_hit(d->snap, v.policy, v.line, a, 0);
-            log_hit(&v, a, v.line, 0, target, qtype);
+            log_hit(&v, &d->binding, a, v.line, 0, target, qtype);
             d->action = a;
             d->ede = v.ede;
             return 0;

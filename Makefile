@@ -34,14 +34,14 @@ WIRE_SRC   := dns_wire.c
 # daemons that confine themselves after binding (dnsd, resolverd).
 SANDBOX_SRC := sandbox.c
 # apid: HTTP front end; nghttp2 (HTTP/2) is its only extra dependency.
-APID_SRC   := apid.c apid_req.c apid_h2.c relay_pool.c policy.c policy_store.c $(WIRE_SRC) $(SANDBOX_SRC)
-APID_HDR   := apid_req.h apid_h2.h relay_pool.h policy.h policy_store.h dns_wire.h sandbox.h
-NGHTTP2_MIN := 1.59.0
-NGHTTP2_CFLAGS = $(shell pkg-config --cflags libnghttp2 2>/dev/null)
-NGHTTP2_LIBS   = $(shell pkg-config --libs libnghttp2 2>/dev/null || echo -lnghttp2)
 # libpolicy and its runtime: dnsd and resolverd enforce the same code.
 POLICY_SRC := policy.c policy_store.c policy_live.c
 POLICY_HDR := policy.h policy_store.h policy_live.h
+APID_SRC   := apid.c apid_req.c apid_h2.c relay_pool.c $(POLICY_SRC) $(WIRE_SRC) $(SANDBOX_SRC)
+APID_HDR   := apid_req.h apid_h2.h relay_pool.h $(POLICY_HDR) dns_wire.h sandbox.h
+NGHTTP2_MIN := 1.59.0
+NGHTTP2_CFLAGS = $(shell pkg-config --cflags libnghttp2 2>/dev/null)
+NGHTTP2_LIBS   = $(shell pkg-config --libs libnghttp2 2>/dev/null || echo -lnghttp2)
 SRC        := dns_server.c $(POLICY_SRC) $(WIRE_SRC) $(SANDBOX_SRC)
 BIN        := dns_server
 BIN_DEBUG  := dns_server_debug
@@ -139,7 +139,7 @@ VERSION_FLAGS := -DBUILD_VERSION='"$(GIT_SHA)"' -DBUILD_DATE='"$(BUILD_DATE)"'
 # Phony targets
 # =============================================================================
 .PHONY: all prod debug clean sign sign-openssl verify install uninstall \
-        check check-cds check-catalog check-scan-equivalence check-axfr-concurrency check-resolverd check-resolverd-cache check-resolverd-pog check-resolverd-cookie check-dnssec check-dnssec-live check-dnssec-validate check-ent check-tcp-plain check-resolverd-stress check-resolverd-tsan check-client-identity check-xfr-tsig-required check-qlog-escape check-sandbox-threads check-resolverd-acl check-resolverd-proxy check-relay-pool check-apid-concurrency check-mdnsd-lookup check-dashboard-csrf check-sidecar-sandbox check-oob-reads check-dashboard-throttle check-notify-secondary check-reload-serial check-reload-tsan check-dnsd-serve-stale check-valkey-reconnect check-rrsig-signer check-axfr check-ixfr check-ixfr-wrap check-ixfr-client check-xfr-client check-xfr-refresh check-xfr-tsig check-dot-mtls check-ddns-acl check-ddns-sweeper check-notify check-ptr check-role check-sig0 check-update-auth check-srp check-forwarder check-lb check-lb-health check-wire check-conformance check-frag check-negttl check-svcb check-zonemd check-csync check-dnsxl check-rr-rotate check-enum check-enum-provision check-apid-auth check-classless-atomic check-rollover-txn check-txn-atomicity check-2317 check-zoneversion check-xot check-parent-notify check-error-reporting check-id-server check-ari check-acme-challenges check-caa check-star check-dns0x20 check-serve-stale check-aggressive-nsec check-ede check-ddr check-dns64 check-dp check-dso check-doq check-doq-behaviour check-eppd fuzz-wire fuzz-response fuzz-dnsd fuzz-tlv fuzz-doq fuzz-eppd gen-signing-key help ossl-sanity doqd-ossl-sanity apid-deps-sanity check-apid-http2 fuzz-apid-h2 check-policy fuzz-policy policy-tools check-policy-store check-policy-dnsd check-policy-resolverd \
+        check check-cds check-catalog check-scan-equivalence check-axfr-concurrency check-resolverd check-resolverd-cache check-resolverd-pog check-resolverd-cookie check-dnssec check-dnssec-live check-dnssec-validate check-ent check-tcp-plain check-resolverd-stress check-resolverd-tsan check-client-identity check-xfr-tsig-required check-qlog-escape check-sandbox-threads check-resolverd-acl check-resolverd-proxy check-relay-pool check-apid-concurrency check-mdnsd-lookup check-dashboard-csrf check-sidecar-sandbox check-oob-reads check-dashboard-throttle check-notify-secondary check-reload-serial check-reload-tsan check-dnsd-serve-stale check-valkey-reconnect check-rrsig-signer check-axfr check-ixfr check-ixfr-wrap check-ixfr-client check-xfr-client check-xfr-refresh check-xfr-tsig check-dot-mtls check-ddns-acl check-ddns-sweeper check-notify check-ptr check-role check-sig0 check-update-auth check-srp check-forwarder check-lb check-lb-health check-wire check-conformance check-frag check-negttl check-svcb check-zonemd check-csync check-dnsxl check-rr-rotate check-enum check-enum-provision check-apid-auth check-classless-atomic check-rollover-txn check-txn-atomicity check-2317 check-zoneversion check-xot check-parent-notify check-error-reporting check-id-server check-ari check-acme-challenges check-caa check-star check-dns0x20 check-serve-stale check-aggressive-nsec check-ede check-ddr check-dns64 check-dp check-dso check-doq check-doq-behaviour check-eppd fuzz-wire fuzz-response fuzz-dnsd fuzz-tlv fuzz-doq fuzz-eppd gen-signing-key help ossl-sanity doqd-ossl-sanity apid-deps-sanity check-apid-http2 fuzz-apid-h2 check-policy fuzz-policy policy-tools check-policy-store check-policy-dnsd check-policy-resolverd check-policy-identity \
         certd certd_debug mdnsd mdnsd_debug apid apid_debug resolverd resolverd_debug doqd doqd_debug eppd eppd_debug
 
 # Fail fast, with an actionable message, if the OpenSSL paths are wrong —
@@ -978,6 +978,12 @@ check-policy-dnsd: $(BIN_DEBUG) tools/policy-test tests/test_policy_dnsd.py
 check-policy-resolverd: resolverd_debug tools/policy-test tests/test_policy_resolverd.py
 	@python3 -c 'import dns.message' 2>/dev/null || { echo "  SKIP  python3 dnspython not installed"; exit 0; }; \
 	 python3 tests/test_policy_resolverd.py ./resolverd_debug ./tools/policy-test
+
+# People and devices (CLAUDE-policy.md Add 6): bindings, tokens through apid,
+# forged identity headers, DoT client certificates.
+check-policy-identity: $(BIN_DEBUG) apid_debug resolverd_debug tools/policy-test tests/test_policy_identity.py
+	@python3 -c 'import dns.message, h2' 2>/dev/null || { echo "  SKIP  python3 dnspython/h2 not installed"; exit 0; }; \
+	 python3 tests/test_policy_identity.py ./$(BIN_DEBUG) ./apid_debug ./resolverd_debug ./tools/policy-test
 
 check-relay-pool: tests/test_relay_pool.c relay_pool.c relay_pool.h $(WIRE_SRC) dns_wire.h | ossl-sanity
 	@echo "  CC [TEST]  tests/test_relay_pool"

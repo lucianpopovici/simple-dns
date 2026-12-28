@@ -9,7 +9,7 @@ and D3 decided 2026-12-27. Adds 1–6 are implemented.**
 | 1 | Separate request handling from HTTP/1.0 I/O | **Done** |
 | 2 | HTTP/2 front end (nghttp2) | **Done** |
 | 3 | One protocol per port; `config:http1_port` | **Done** |
-| 4 | Public DoH port; `config:doh_tls_port`, `config:doh_backend` | **Done** (token paths come with `CLAUDE-policy.md` Add 6) |
+| 4 | Public DoH port; `config:doh_tls_port`, `config:doh_backend` | **Done**, token paths included |
 | 5 | DoH request-handling fixes | **Done** |
 | 6 | Move existing HTTP/1.x callers | **Done** |
 

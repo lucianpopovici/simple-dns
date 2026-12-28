@@ -31,6 +31,8 @@ typedef struct relay_job {
     int timeout_ms;
     int qlen;
     struct sockaddr_storage client;
+    int has_id;
+    proxy_identity_t id;
     uint8_t q[];
 } relay_job_t;
 
@@ -143,8 +145,9 @@ static void *relay_worker(void *arg) {
 
         int len = -1;
         if (resp)
-            len = dns_relay_loopback_to(j->port, (const struct sockaddr *) &j->client, j->q,
-                                        j->qlen, resp, RELAY_MAX_MSG, j->timeout_ms);
+            len = dns_relay_loopback_id(j->port, (const struct sockaddr *) &j->client,
+                                        j->has_id ? &j->id : NULL, j->q, j->qlen, resp,
+                                        RELAY_MAX_MSG, j->timeout_ms);
         relay_result_t *r = calloc(1, sizeof(*r));
         if (r) {
             r->tag = j->tag;
@@ -190,6 +193,12 @@ relay_pool_t *relay_pool_new(int workers, int queue_len) {
 
 int relay_pool_submit(relay_pool_t *p, relay_cq_t *cq, uint64_t tag, int port,
                       const struct sockaddr *client, const uint8_t *q, int qlen, int timeout_ms) {
+    return relay_pool_submit_id(p, cq, tag, port, client, NULL, q, qlen, timeout_ms);
+}
+
+int relay_pool_submit_id(relay_pool_t *p, relay_cq_t *cq, uint64_t tag, int port,
+                         const struct sockaddr *client, const proxy_identity_t *id,
+                         const uint8_t *q, int qlen, int timeout_ms) {
     if (!p || !cq || !client || !q || qlen < 12 || qlen > RELAY_MAX_MSG)
         return -1;
     socklen_t cl;
@@ -209,6 +218,10 @@ int relay_pool_submit(relay_pool_t *p, relay_cq_t *cq, uint64_t tag, int port,
     j->qlen = qlen;
     memcpy(&j->client, client, cl);
     memcpy(j->q, q, (size_t) qlen);
+    if (id) {
+        j->has_id = 1;
+        j->id = *id;
+    }
 
     pthread_mutex_lock(&p->mutex);
     if (p->queued >= p->queue_len) {

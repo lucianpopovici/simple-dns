@@ -51,7 +51,10 @@ void api_send(api_resp_t *rs, int code, const char *body);
  * value into out. 0 if absent. */
 int qs_get(const char *qs, const char *key, char *out, int olen);
 
+/* 1 for /dns-query and /dns-query/<token>. */
 int api_doh_path(const char *path);
+/* The token of /dns-query/<token> (base64url, 128 bits or more), else NULL. */
+const char *api_doh_token(const char *path);
 /* Does an :authority value name `host`? A port and a trailing dot are
  * ignored. An IPv6 literal never matches. */
 int api_authority_is(const char *authority, const char *host);

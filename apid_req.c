@@ -76,8 +76,20 @@ int qs_get(const char *qs, const char *key, char *out, int olen) {
     return 1;
 }
 
+#define DOH_TOKEN_MIN 22 /* base64url of 128 bits */
+#define DOH_TOKEN_MAX 128
+
+const char *api_doh_token(const char *path) {
+    static const char prefix[] = "/dns-query/";
+    if (strncasecmp(path, prefix, sizeof(prefix) - 1) != 0)
+        return NULL;
+    const char *t = path + sizeof(prefix) - 1;
+    size_t n = strspn(t, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_");
+    return !t[n] && n >= DOH_TOKEN_MIN && n <= DOH_TOKEN_MAX ? t : NULL;
+}
+
 int api_doh_path(const char *path) {
-    return !strcasecmp(path, "/dns-query");
+    return !strcasecmp(path, "/dns-query") || api_doh_token(path) != NULL;
 }
 
 int api_authority_is(const char *authority, const char *host) {
@@ -190,7 +202,7 @@ void apid_h2req_header(apid_h2req_t *r, const uint8_t *name, size_t nlen, const 
 /* The body limit depends on where the request is going. */
 static int body_limit(const apid_h2req_t *r) {
     if (r->target && !strncasecmp(r->target, "/dns-query", 10) &&
-        (r->target[10] == 0 || r->target[10] == '?'))
+        (r->target[10] == 0 || r->target[10] == '?' || r->target[10] == '/'))
         return APID_MAX_DNS;
     if (r->mgmt && r->target && !strncmp(r->target, "/policy/", 8))
         return APID_MAX_POLICY_BODY;

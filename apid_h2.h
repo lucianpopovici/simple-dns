@@ -21,6 +21,11 @@ typedef struct {
      * alt_svc_port 0 turns it off. */
     int alt_svc_port;
     const char *alt_svc_host;
+    /* For /dns-query/<token>, over TLS: 0 and the identity to relay, or -1 with
+     * the refusal in rs. NULL = no tokens. */
+    int (*identify)(const char *token, proxy_identity_t *id, api_resp_t *rs);
+    /* 1 while answers depend on who asks: they must not be cached. */
+    int (*answers_private)(void);
 } apid_h2_cfg_t;
 
 /* Serve one connection until it ends. ssl is NULL for cleartext prior

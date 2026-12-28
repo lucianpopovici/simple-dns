@@ -16,6 +16,8 @@
 #include <stdint.h>
 #include <sys/socket.h>
 
+#include "dns_wire.h"
+
 typedef struct relay_pool relay_pool_t;
 typedef struct relay_cq relay_cq_t;
 
@@ -45,5 +47,9 @@ void relay_result_free(relay_result_t *r);
  * queue is full, the arguments are bad or memory ran out. */
 int relay_pool_submit(relay_pool_t *p, relay_cq_t *cq, uint64_t tag, int port,
                       const struct sockaddr *client, const uint8_t *q, int qlen, int timeout_ms);
+/* The same, vouching for a token (dns_relay_loopback_id); id is copied. */
+int relay_pool_submit_id(relay_pool_t *p, relay_cq_t *cq, uint64_t tag, int port,
+                         const struct sockaddr *client, const proxy_identity_t *id,
+                         const uint8_t *q, int qlen, int timeout_ms);
 
 #endif

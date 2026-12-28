@@ -198,6 +198,7 @@
  *                              lb_mode takes precedence when set. Local serving
  *                              policy only — not zone data, never travels in AXFR.
  *   config:dot_require_client_cert  "1" to require a verified client cert (mTLS)
+ *   config:dot_ask_client_cert      "1" to ask for one and accept its absence
  *                              on the DoT/transfer listener (needs
  *                              config:mtls_ca_pem). Default 0 — keep OFF on
  *                              public instances; ON on a hidden master to gate
@@ -254,6 +255,11 @@
  *   config:policy_enabled      "1" turns policy on (default 0).
  *   config:policy_default      allow (default) | deny; per-daemon override in
  *                              config:{dnsd,resolverd}_policy_default.
+ *   config:policy_token_key    Hex, 32-64 octets, provisioned out of band: apid
+ *                              signs the token it passes on; dnsd and resolverd
+ *                              verify it (PROXY v2 TLV 0xE0).
+ *   policy:bind:<ip>           "user=..;device=..;role=..;source=.." with a TTL
+ *                              (tools/policy-bind); ignored without one.
  *   zidx:<zone>                Zone name index (schema 1.1, written ONLY by dnsd):
  *                              sorted set, one member per zone:/ddns:/srp: record
  *                              key, "rev(owner)\x01<key>" (rev = labels reversed,
@@ -524,6 +530,24 @@ static __thread zone_entry_t *t_zone = NULL;
 static __thread pol_decision_t t_pol;
 static __thread int t_pol_hid_a, t_pol_hid_aaaa;
 static __thread int t_relayed;
+/* Proven credentials of the query (Add 6): the token a relay vouched for, and
+ * the public key of this DoT connection's verified certificate. */
+static __thread uint8_t t_token[PROXY_ID_HASH_LEN];
+static __thread uint8_t t_cert[PROXY_ID_HASH_LEN];
+static __thread int t_token_ok;
+static __thread int t_cert_ok;
+
+/* Note how query q arrived: behind the PROXY header hdr[0..hl), or not. */
+static void relay_note(const uint8_t *hdr, int hl, const uint8_t *q, int qlen) {
+    t_relayed = hl > 0;
+    t_token_ok = 0;
+    if (hl > 0 && pol_live_enabled()) {
+        uint8_t key[PROXY_ID_KEY_MAX];
+        int kl = pol_live_token_key(key);
+        t_token_ok =
+            kl && proxy_v2_identity(hdr, hl, q, qlen, key, kl, (uint64_t) time(NULL), t_token);
+    }
+}
 static int pol_addr_hidden(uint16_t type, const uint8_t *addr) {
     if (t_pol.action != POL_FILTER ||
         policy_filter_keeps(t_pol.filter, type == DNS_TYPE_A ? AF_INET : AF_INET6, addr))
@@ -925,6 +949,9 @@ static char g_mtls_ca_pem[MAX_PEM] = "";
  * that present no cert. On a hidden master (only secondaries connect) it can be
  * switched on globally to lock down AXFR/IXFR (hidden-master plan Gap 1). */
 static int g_dot_require_client_cert = 0;
+/* config:dot_ask_client_cert — ask for a certificate and accept its absence,
+ * so that a policy can identify those who have one. */
+static int g_dot_ask_client_cert = 0;
 
 /* Secondary transfer-client config (hidden-master plan Gap 3). A secondary
  * (config:zone_role=secondary) pulls each zone from this master at startup. */
@@ -2644,6 +2671,7 @@ static void config_load_from_valkey(void) {
     vk_get("config:tls_key_pem", g_tls_key_pem, sizeof(g_tls_key_pem));
     vk_get("config:mtls_ca_pem", g_mtls_ca_pem, sizeof(g_mtls_ca_pem));
     GID("dot_require_client_cert", g_dot_require_client_cert, 0);
+    GID("dot_ask_client_cert", g_dot_ask_client_cert, 0);
     /* Console (stdout/stderr) level — env CONSOLE_LEVEL overrides config. */
     if (vk_get("config:console_level", val, sizeof(val)) && val[0])
         g_console_level = syslog_level_from_str(val);
@@ -2898,10 +2926,20 @@ static void tls_reload(void) {
      * otherwise stay open for ordinary RFC 7858 clients (fail safe: a missing CA
      * never silently locks out clients). */
     int dot_mtls = (g_dot_require_client_cert && g_mtls_ca_pem[0]);
+    int dot_ask = !dot_mtls && g_dot_ask_client_cert && g_mtls_ca_pem[0];
     if (!g_tls_cert_pem[0] || !g_tls_key_pem[0])
         dns_log(LOG_ERR, "[TLS] No cert/key PEM\n");
-    g_dot_ctx = tls_server_ctx_from_pem(g_tls_cert_pem, g_tls_key_pem,
-                                        dot_mtls ? g_mtls_ca_pem : NULL, dot_mtls);
+    g_dot_ctx =
+        tls_server_ctx_from_pem(g_tls_cert_pem, g_tls_key_pem,
+                                dot_mtls || dot_ask ? g_mtls_ca_pem : NULL, dot_mtls || dot_ask);
+    if (g_dot_ctx && (dot_mtls || dot_ask)) {
+        static const unsigned char sid[] = "dnsd-dot"; /* resumption needs one */
+        SSL_CTX_set_session_id_context(g_dot_ctx, sid, sizeof(sid) - 1);
+    }
+    if (g_dot_ctx && dot_ask) {
+        SSL_CTX_set_verify(g_dot_ctx, SSL_VERIFY_PEER, NULL);
+        dns_log(LOG_NOTICE, "[DoT] client certificates are asked for, not required\n");
+    }
     if (g_dot_require_client_cert && !g_mtls_ca_pem[0])
         dns_log(LOG_WARNING, "[DoT] dot_require_client_cert=1 but config:mtls_ca_pem is empty — "
                              "client-cert verification NOT enforced (no CA to verify against)\n");
@@ -3397,7 +3435,8 @@ static void keyspace_apply(const char *key) {
         seed_primary_zone(); /* propagate SOA/zone config edits to the primary zone */
         zones_post_load();   /* re-apply per-zone NSEC3 config; load keys for new zones */
         catalog_scan_all();  /* per-zone catalog config may have changed (RFC 9432) */
-        if (strstr(key, "tls_") || strstr(key, "mtls_") || strstr(key, "dot_require_client_cert"))
+        if (strstr(key, "tls_") || strstr(key, "mtls_") || strstr(key, "dot_require_client_cert") ||
+            strstr(key, "dot_ask_client_cert"))
             tls_reload();
         dns_log(LOG_INFO, "[Reload] config applied after %s change\n", key);
     } else if (strncmp(key, "zone_table:", 11) == 0) {
@@ -7042,6 +7081,8 @@ static void dnsd_policy_client(pol_client_t *c, const client_addr_t *cip, int is
     c->verified =
         is_tcp || t_relayed ||
         (ei && cip && ei->has_client_cookie && ei->has_server_cookie && cookie_verify(ei, cip));
+    c->token = t_token_ok ? t_token : NULL;
+    c->cert = t_cert_ok ? t_cert : NULL;
 }
 
 /* 1 if the decision stops the query here, without looking at any record. */
@@ -12303,6 +12344,25 @@ static void stream_accept(int cfd, const client_addr_t *addr, int is_tls) {
     pthread_attr_destroy(&attr);
 }
 
+/* The SHA-256 of the public key of the certificate the client proved it holds,
+ * if it chains to config:mtls_ca_pem (policy cert=). */
+static int dot_client_key_hash(SSL *ssl, uint8_t hash[PROXY_ID_HASH_LEN]) {
+    X509 *cert = SSL_get1_peer_certificate(ssl);
+    if (!cert)
+        return 0;
+    int ok = 0;
+    unsigned char *der = NULL;
+    int len = SSL_get_verify_result(ssl) == X509_V_OK
+                  ? i2d_X509_PUBKEY(X509_get_X509_PUBKEY(cert), &der)
+                  : -1;
+    unsigned int hl = 0;
+    if (len > 0 && EVP_Digest(der, (size_t) len, hash, &hl, EVP_sha256(), NULL) == 1)
+        ok = hl == PROXY_ID_HASH_LEN;
+    OPENSSL_free(der);
+    X509_free(cert);
+    return ok;
+}
+
 static void dot_thread_body(dot_conn_t *cp) {
     dot_conn_t c = *cp;
     SSL *ssl = NULL;
@@ -12328,10 +12388,13 @@ static void dot_thread_body(dot_conn_t *cp) {
     /* CSA-AUTH-006: apid/doqd prefix a PROXY v2 header carrying the real
      * client. Honoured only on the plain listener and only from loopback; a
      * malformed header from loopback closes the connection, as does silence. */
-    if (!c.is_tls && proxy_v2_resolve_stream(c.fd, &c.addr, 0) != 0) {
+    uint8_t ph[PROXY_V2_MAX_HDR];
+    int phl = 0;
+    if (!c.is_tls && proxy_v2_resolve_stream_hdr(c.fd, &c.addr, 0, ph, &phl) != 0) {
         close(c.fd);
         return;
     }
+    t_cert_ok = ssl ? dot_client_key_hash(ssl, t_cert) : 0;
     char cip[INET6_ADDRSTRLEN];
     client_ntop(&c.addr, cip, sizeof(cip));
     int first_msg = 1;
@@ -12356,6 +12419,7 @@ static void dot_thread_body(dot_conn_t *cp) {
                 goto dot_done;
             got += n;
         }
+        relay_note(ph, phl, pkt, ml);
         if (first_msg) {
             /* Past the handshake / first-query window: normal idle timeout. A
              * transfer in progress is not idle (each send gets its own
@@ -12700,6 +12764,8 @@ typedef struct {
     client_addr_t cip; /* client identity for RRL keying (v4 or v6) */
     int plen;
     int relayed; /* came with a PROXY header */
+    int token_ok;
+    uint8_t token[PROXY_ID_HASH_LEN];
     uint8_t pkt[BUF_SIZE];
 } fwd_work_t;
 
@@ -12720,6 +12786,8 @@ static void fwd_handle(fwd_work_t *w) {
     int rlen = forward_query(w->pkt, w->plen, resp, sizeof(resp), 0);
     dnsd_policy_reset();
     t_relayed = w->relayed;
+    t_token_ok = w->token_ok;
+    memcpy(t_token, w->token, sizeof(t_token));
     if (rlen > 0 && pol_live_enabled()) {
         edns_info_t ei;
         edns_parse(w->pkt, w->plen, &ei);
@@ -12861,6 +12929,8 @@ static int forward_dispatch_udp(int sock, const uint8_t *pkt, int plen, const st
     w->clen = clen;
     w->cip = *cip;
     w->relayed = t_relayed;
+    w->token_ok = t_token_ok;
+    memcpy(w->token, t_token, sizeof(w->token));
     w->plen = plen;
     memcpy(w->pkt, pkt, (size_t) plen);
     pthread_mutex_lock(&g_fwd_mutex);
@@ -12927,7 +12997,7 @@ static void *udp_worker_thread(void *arg) {
             client_addr_t ca;
             if (proxy_v2_resolve_dgram(&qp, &nn, (struct sockaddr *) &cli, &ca, 0) < 0)
                 continue;
-            t_relayed = qp != pkt;
+            relay_note(pkt, (int) (qp - pkt), qp, nn);
             /* Out-of-zone forward → off-thread, so a slow upstream cannot stall
              * this worker's recv queue. */
             if (forward_dispatch_udp(w->sock, qp, nn, (struct sockaddr *) &cli, clen, &ca))
@@ -12985,7 +13055,7 @@ static void *udp_worker_thread(void *arg) {
             client_addr_t ca;
             if (proxy_v2_resolve_dgram(&qp, &nn, (struct sockaddr *) &addrs[i], &ca, 0) < 0)
                 continue;
-            t_relayed = qp != rxbuf[i];
+            relay_note(rxbuf[i], (int) (qp - rxbuf[i]), qp, nn);
             /* Forwardable queries are dispatched off-thread (they reply
              * themselves) and excluded from this sendmmsg batch. */
             if (forward_dispatch_udp(w->sock, qp, nn, (struct sockaddr *) &addrs[i],
@@ -13494,7 +13564,7 @@ int main(int argc, char **argv) {
             client_addr_t ca;
             if (nr > 0 && proxy_v2_resolve_dgram(&qp, &nn, (struct sockaddr *) &cli, &ca, 0) < 0)
                 nn = 0; /* malformed PROXY header from loopback: drop */
-            t_relayed = qp != pkt;
+            relay_note(pkt, (int) (qp - pkt), qp, nn);
             if (nn > 0 &&
                 forward_dispatch_udp(dns_sock, qp, nn, (struct sockaddr *) &cli, clen, &ca)) {
                 /* forwarded off-thread; nothing more to do in the select loop */
@@ -13535,7 +13605,7 @@ int main(int argc, char **argv) {
             if (nr6 > 0 &&
                 proxy_v2_resolve_dgram(&qp6, &nn6, (struct sockaddr *) &cli6, &ca6, 0) < 0)
                 nn6 = 0;
-            t_relayed = qp6 != pkt6;
+            relay_note(pkt6, (int) (qp6 - pkt6), qp6, nn6);
             if (nn6 > 0) {
                 char cip6[INET6_ADDRSTRLEN];
                 client_ntop(&ca6, cip6, sizeof(cip6));
