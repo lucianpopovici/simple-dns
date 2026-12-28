@@ -122,6 +122,38 @@ static void negatives(void) {
     CHECK(present_to_wire("1 . ipv4hint=not.an.ip", w, sizeof(w)) < 0, "reject: bad ipv4hint");
 }
 
+/* dohpath (RFC 9461 §5): round trip, key order, and what is refused. */
+static void dohpath(void) {
+    uint8_t w[256];
+    int n = present_to_wire("1 . dohpath=/dns-query{?dns} port=443 alpn=h2,h3", w, sizeof(w));
+    static const uint8_t tail[] = {0x00, 0x07, 0x00, 0x10, '/', 'd', 'n', 's', '-', 'q',
+                                   'u',  'e',  'r',  'y',  '{', '?', 'd', 'n', 's', '}'};
+    CHECK(n > (int) sizeof(tail) && !memcmp(w + n - (int) sizeof(tail), tail, sizeof(tail)),
+          "dohpath is key 7, after port and alpn, with its template verbatim");
+    CHECK(present_to_wire("1 . dohpath=/q{?x,dns}", w, sizeof(w)) > 0, "dns among other variables");
+    CHECK(present_to_wire("1 . dohpath=/dns-query", w, sizeof(w)) < 0, "reject: no dns variable");
+    CHECK(present_to_wire("1 . dohpath=/q{?dnsx}", w, sizeof(w)) < 0, "reject: another variable");
+    CHECK(present_to_wire("1 . dohpath=https://h/q{?dns}", w, sizeof(w)) < 0,
+          "reject: an absolute URI");
+    CHECK(present_to_wire("1 . dohpath=//h/q{?dns}", w, sizeof(w)) < 0,
+          "reject: a network-path reference");
+    CHECK(present_to_wire("1 . dohpath=/q{?dns", w, sizeof(w)) < 0, "reject: unclosed expression");
+    CHECK(present_to_wire("1 . dohpath=/\xff{?dns}", w, sizeof(w)) < 0, "reject: not UTF-8");
+    CHECK(present_to_wire("1 . dohpath", w, sizeof(w)) < 0, "reject: no value");
+    char big[1100];
+    snprintf(big, sizeof(big), "1 . dohpath=/q{?dns}%01060d", 0);
+    CHECK(present_to_wire(big, w, sizeof(w)) < 0, "reject: a record too long to hold");
+    uint8_t tlv[512];
+    CHECK(svcb_present_to_tlv_at("_dns.example.", "1 . alpn=h3", tlv, sizeof(tlv)) < 0,
+          "reject at a _dns name: h3 without dohpath");
+    CHECK(svcb_present_to_tlv_at("_8853._dns.example.", "1 . alpn=h2", tlv, sizeof(tlv)) < 0,
+          "reject at _port._dns: h2 without dohpath");
+    CHECK(svcb_present_to_tlv_at("_dns.example.", "1 . alpn=dot", tlv, sizeof(tlv)) > 0,
+          "a _dns record for DoT needs no dohpath");
+    CHECK(svcb_present_to_tlv_at("www.example.", "1 . alpn=h2,h3", tlv, sizeof(tlv)) > 0,
+          "nor does an ordinary HTTPS record");
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--encode") == 0) {
         uint8_t tlv[512];
@@ -139,6 +171,7 @@ int main(int argc, char **argv) {
     kat_parse_back();
     kat_alias();
     negatives();
+    dohpath();
     if (g_failures) {
         printf("\n%d FAILURE(S)\n", g_failures);
         return 1;

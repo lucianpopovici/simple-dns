@@ -173,6 +173,25 @@ a port number with `apid` only if that port also answers from `resolverd`
 (`doh_tls_port` with `doh_backend=resolverd`). `resolverd` judges each client by
 its own address: `RESOLVERD_ALLOW` applies, or a policy token.
 
+### Telling clients about DoH (DDR)
+
+`resolverd` answers `_dns.resolver.arpa SVCB` (RFC 9462) with one record per
+way to reach it encrypted: its DoT listener; HTTP/3 when `config:doh3_enabled`
+is `1`; HTTP/2 when `config:doh_backend` is `resolverd` and
+`config:doh_tls_port` is set. The DoH records name `config:doh3_adn` (required),
+carry `dohpath=/dns-query{?dns}`, and become one `alpn=h2,h3` record when the
+two ports are the same. They never carry a token.
+
+Limits:
+
+- Clients upgrade automatically on a public address only if the certificate
+  holds the resolver's **IP address** (RFC 9462 §4.2). On private addresses
+  they may accept DoH3 without that, when it is on the same IP (§4.3).
+- DDR reports configuration, not health, and is read when `resolverd` starts.
+  If `doh3d` is down, clients keep trying it until the 300 s TTL ends.
+- Networks that block UDP 443 need `doh_backend=resolverd` for DoH to keep
+  working; without it clients fall back to DoT or plain DNS.
+
 ## Standards implemented
 
 `dnsd`'s header comment (`dns_server.c:1`) keeps the authoritative list. At a
@@ -373,7 +392,10 @@ e.g. `1 svc.example.net. alpn=h2,h3 port=8443 ipv4hint=192.0.2.1` — by
 `svcb_present_to_tlv` in `libdnswire` (the control plane's writer; the test
 helper `tests/test_svcb --encode "<presentation>"` emits the same hex). Supported
 SvcParamKeys: `mandatory`, `alpn`, `no-default-alpn`, `port`, `ipv4hint`, `ech`,
-`ipv6hint`.
+`ipv6hint`, `dohpath` (RFC 9461: a relative URI template with a `dns` variable,
+e.g. `dohpath=/dns-query{?dns}`). At a `_dns` or `_<port>._dns` name,
+`svcb_present_to_tlv_at` refuses a record whose `alpn` has `h2` or `h3` without
+`dohpath`. Zone `_dns` records are never published for you.
 
 The primary zone (`config:zone_name`) seeds itself from the legacy global
 `config:*`/`dnssec:*` keys, so a single-zone deployment keeps its existing

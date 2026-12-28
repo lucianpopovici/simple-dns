@@ -682,7 +682,58 @@ static int svcb_keyname(const char *s) {
         return SVCB_KEY_ECH;
     if (!strcasecmp(s, "ipv6hint"))
         return SVCB_KEY_IPV6HINT;
+    if (!strcasecmp(s, "dohpath"))
+        return SVCB_KEY_DOHPATH;
     return -1;
+}
+
+/* Is s well-formed UTF-8 (RFC 3629: no overlong forms, no surrogates)? */
+static int utf8_ok(const uint8_t *s, size_t n) {
+    for (size_t i = 0; i < n;) {
+        uint8_t c = s[i];
+        int len = c < 0x80 ? 1 : c >= 0xC2 && c <= 0xDF ? 2 : c >> 4 == 0xE ? 3 : 0;
+        if (!len && c >= 0xF0 && c <= 0xF4)
+            len = 4;
+        if (!len || i + (size_t) len > n)
+            return 0;
+        for (int k = 1; k < len; k++)
+            if (s[i + k] >> 6 != 2)
+                return 0;
+        if ((c == 0xE0 && s[i + 1] < 0xA0) || (c == 0xED && s[i + 1] > 0x9F) ||
+            (c == 0xF0 && s[i + 1] < 0x90) || (c == 0xF4 && s[i + 1] > 0x8F))
+            return 0;
+        i += (size_t) len;
+    }
+    return 1;
+}
+
+/* A dohpath value (RFC 9461 §5): a relative URI Template with a "dns"
+ * variable, e.g. "/dns-query{?dns}". */
+static int dohpath_ok(const char *v) {
+    if (v[0] != '/' || v[1] == '/' || !utf8_ok((const uint8_t *) v, strlen(v)))
+        return 0;
+    int has_dns = 0;
+    for (const char *p = v; *p; p++) {
+        if (*p == '}')
+            return 0;
+        if (*p != '{')
+            continue;
+        const char *end = strchr(p + 1, '}');
+        if (!end || end == p + 1)
+            return 0;
+        const char *q = p + 1;
+        if (strchr("+#./;?&", *q))
+            q++;
+        while (q < end) {
+            size_t n = strcspn(q, ",}");
+            size_t name = strcspn(q, ",}:*"); /* without a modifier */
+            if (name == 3 && !memcmp(q, "dns", 3))
+                has_dns = 1;
+            q += n + (q[n] == ',');
+        }
+        p = end;
+    }
+    return has_dns;
 }
 
 /* Build the RFC 9460 wire value for one SvcParam and store it as a TLV item.
@@ -747,6 +798,13 @@ static int svcb_param_to_tlv(uint8_t *tlv, int cap, int off, int key, const char
             if (vl == 0)
                 return -1;
             break;
+        case SVCB_KEY_DOHPATH: {
+            if (!value || strlen(value) > sizeof(v) || !dohpath_ok(value))
+                return -1;
+            vl = (int) strlen(value);
+            memcpy(v, value, (size_t) vl);
+            break;
+        }
         case SVCB_KEY_ECH: {
             if (!value)
                 return -1;
@@ -776,8 +834,36 @@ static int svcb_param_to_tlv(uint8_t *tlv, int cap, int off, int key, const char
     return tlv_put(tlv, cap, off, (uint8_t) (SVCB_TLV_PARAM_BASE + key), vl ? v : NULL, vl);
 }
 
+/* "_dns.example." or "_8853._dns.example." */
+static int is_dns_service_owner(const char *owner) {
+    if (owner[0] == '_' && owner[1] >= '0' && owner[1] <= '9') {
+        const char *dot = strchr(owner, '.');
+        if (dot)
+            owner = dot + 1;
+    }
+    return !strncasecmp(owner, "_dns", 4) && (owner[4] == '.' || !owner[4]);
+}
+
+/* Does a comma-separated alpn value name HTTP/2 or HTTP/3? */
+static int alpn_is_http(const char *v) {
+    while (*v) {
+        size_t n = strcspn(v, ",");
+        if (n == 2 && (!memcmp(v, "h2", 2) || !memcmp(v, "h3", 2)))
+            return 1;
+        v += n + (v[n] == ',');
+    }
+    return 0;
+}
+
 int svcb_present_to_tlv(const char *present, uint8_t *tlv, int cap) {
+    return svcb_present_to_tlv_at(NULL, present, tlv, cap);
+}
+
+int svcb_present_to_tlv_at(const char *owner, const char *present, uint8_t *tlv, int cap) {
+    int http = 0;
     char work[1024];
+    if (strlen(present) >= sizeof(work))
+        return -1; /* never encode a cut-off record */
     safe_strcpy(work, present, sizeof(work));
     char *sp = NULL;
     char *tok = strtok_r(work, " \t", &sp);
@@ -813,10 +899,14 @@ int svcb_present_to_tlv(const char *present, uint8_t *tlv, int cap) {
         if (prio == 0) /* AliasMode carries no SvcParams (RFC 9460 §2.4.2) */
             return -1;
         seen[key] = 1;
+        if (key == SVCB_KEY_ALPN && value)
+            http = alpn_is_http(value);
         off = svcb_param_to_tlv(tlv, cap, off, key, value);
         if (off < 0)
             return -1;
     }
+    if (owner && is_dns_service_owner(owner) && http && !seen[SVCB_KEY_DOHPATH])
+        return -1;
     return off;
 }
 

@@ -3737,6 +3737,10 @@ check-ddr: resolverd_debug
 	 rm -rf $$D; \
 	 test "$$NODDR_ANS" = "0" || { echo "  FAIL  DDR SVCB served with DOT_SERVER_ENABLED unset — advertised a non-existent endpoint"; exit 1; }; \
 	 echo "  OK  DoT server resolves, DDR advertises it correctly, and nothing is advertised when disabled"
+	@command -v valkey-cli >/dev/null 2>&1 || command -v redis-cli >/dev/null 2>&1 || \
+	   { echo "  SKIP  DDR for HTTP/2 and HTTP/3: no valkey-cli/redis-cli on PATH"; exit 0; }; \
+	 python3 -c 'import dns.query' 2>/dev/null || exit 0; \
+	 python3 tests/ddr_probe.py ./resolverd_debug
 
 # RFC 6147 DNS64: synthesize AAAA from A on a genuine AAAA NODATA, for
 # IPv6-only clients behind a NAT64 gateway. Two halves: a C known-answer

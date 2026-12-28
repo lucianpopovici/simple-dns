@@ -1,0 +1,1 @@
+1 doh.example. alpn=h2,h3 port=443 dohpath=/dns-query{?dns}

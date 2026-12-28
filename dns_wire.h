@@ -429,7 +429,8 @@ int tlv_next(const uint8_t *buf, int buflen, int *off, uint8_t *tag, const uint8
 #define SVCB_KEY_IPV4HINT 4
 #define SVCB_KEY_ECH 5
 #define SVCB_KEY_IPV6HINT 6
-#define SVCB_KEY_MAX 6
+#define SVCB_KEY_DOHPATH 7 /* RFC 9461 §5 */
+#define SVCB_KEY_MAX 7
 
 /* On-Valkey value is a TLV blob (ADR-003 — SvcParams off the pipe delimiter):
  *   SVCB_TLV_PRIORITY(u16)  SVCB_TLV_TARGET(presentation name)
@@ -438,13 +439,17 @@ int tlv_next(const uint8_t *buf, int buflen, int *off, uint8_t *tag, const uint8
 #define SVCB_TLV_VERSION 1
 #define SVCB_TLV_PRIORITY 0x01
 #define SVCB_TLV_TARGET 0x02
-#define SVCB_TLV_PARAM_BASE 0x10 /* 0x10..0x16 = SvcParamKey 0..6 */
+#define SVCB_TLV_PARAM_BASE 0x10 /* 0x10..0x17 = SvcParamKey 0..7 */
 
 /* Parse RFC 9460 §2.1 zone-file presentation (e.g.
  * "1 svc.example.net. alpn=h2,h3 port=8443 ipv4hint=192.0.2.1 ipv6hint=2001:db8::1")
  * into a TLV blob. AliasMode (priority 0) carries only the target. Returns the
  * blob length or -1 on malformed input / overflow. Used by the control plane. */
 int svcb_present_to_tlv(const char *present, uint8_t *tlv, int cap);
+
+/* The same for a record written at `owner`: at a _dns name (RFC 9461), one
+ * whose alpn has h2 or h3 is refused without dohpath. */
+int svcb_present_to_tlv_at(const char *owner, const char *present, uint8_t *tlv, int cap);
 
 /* Emit RFC 9460 §2.2 rdata (SvcPriority(2) | TargetName | SvcParams sorted by
  * key) from a TLV blob. Returns the rdata length or -1. Used by dnsd. */

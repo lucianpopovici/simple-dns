@@ -4215,8 +4215,29 @@ static void ede_for_resolve_failure(int rc, int *ede_code, const char **ede_text
  * ======================================================================= */
 #define DDR_OWNER "_dns.resolver.arpa"
 #define DDR_TTL 300u
-static uint8_t g_ddr_svcb_rdata[512];
-static int g_ddr_svcb_rdata_len = 0;
+#define DDR_MAX_RECORDS 3 /* DoT, HTTP/3, HTTP/2 */
+#define DDR_PLAIN_UDP 512
+static struct {
+    uint8_t rdata[512];
+    int len;
+} g_ddr[DDR_MAX_RECORDS];
+static int g_ddr_count = 0;
+
+/* Add one record, built by the encoder dnsd's zone data uses. */
+static void ddr_add(const char *present) {
+    uint8_t tlv[512];
+    if (g_ddr_count >= DDR_MAX_RECORDS)
+        return;
+    int tl = svcb_present_to_tlv_at(DDR_OWNER, present, tlv, sizeof(tlv));
+    int n = tl > 0 ? svcb_tlv_to_wire(tlv, tl, g_ddr[g_ddr_count].rdata,
+                                      sizeof(g_ddr[g_ddr_count].rdata))
+                   : -1;
+    if (n <= 0) {
+        fprintf(stderr, "[ddr] could not build the SVCB record '%s'\n", present);
+        return;
+    }
+    g_ddr[g_ddr_count++].len = n;
+}
 
 /* 1 if the decision means this query gets no records. */
 static int policy_stops(const pol_decision_t *d, int is_tcp) {
@@ -4297,12 +4318,16 @@ static int build_dns_response(const uint8_t *pkt, int plen, int is_tcp, const cl
     }
     int ancount = 0;
 
-    if (g_ddr_svcb_rdata_len > 0 && qtype == DNS_TYPE_SVCB && !strcasecmp(qname, DDR_OWNER)) {
+    if (g_ddr_count > 0 && qtype == DNS_TYPE_SVCB && !strcasecmp(qname, DDR_OWNER)) {
         /* Answer the discovery query directly — never touches dns_resolve,
          * the cache, or an upstream; this is data about resolverd itself. */
         rh->flags = htons(flags | 0 /* NOERROR */);
-        int n = name_to_wire(qname, resp + off, cap - off);
-        if (n > 0 && off + n + 10 + g_ddr_svcb_rdata_len <= cap) {
+        rh->arcount = 0;
+        int question_end = off;
+        for (int i = 0; i < g_ddr_count; i++) {
+            int n = name_to_wire(qname, resp + off, cap - off);
+            if (n <= 0 || off + n + 10 + g_ddr[i].len > cap)
+                break;
             off += n;
             put16(resp, off, DNS_TYPE_SVCB);
             off += 2;
@@ -4310,14 +4335,22 @@ static int build_dns_response(const uint8_t *pkt, int plen, int is_tcp, const cl
             off += 2;
             put32(resp, off, DDR_TTL);
             off += 4;
-            put16(resp, off, (uint16_t) g_ddr_svcb_rdata_len);
+            put16(resp, off, (uint16_t) g_ddr[i].len);
             off += 2;
-            memcpy(resp + off, g_ddr_svcb_rdata, (size_t) g_ddr_svcb_rdata_len);
-            off += g_ddr_svcb_rdata_len;
-            ancount = 1;
+            memcpy(resp + off, g_ddr[i].rdata, (size_t) g_ddr[i].len);
+            off += g_ddr[i].len;
+            ancount++;
+        }
+        /* Several records can outgrow a datagram: send the client to TCP. */
+        edns_info_t ei;
+        edns_parse(pkt, plen, &ei);
+        int limit = ei.present && ei.max_udp > DDR_PLAIN_UDP ? ei.max_udp : DDR_PLAIN_UDP;
+        if (!is_tcp && off > limit) {
+            rh->flags = htons(flags | DNS_TC);
+            off = question_end;
+            ancount = 0;
         }
         rh->ancount = htons((uint16_t) ancount);
-        rh->arcount = 0;
         return off;
     }
 
@@ -5340,7 +5373,7 @@ static int read_pem_file(const char *path, char *buf, int bufsz) {
  * plus the RFC 9462 DDR record that advertises it. Both are opt-in and only
  * activate together: a client must never be told about an encrypted
  * endpoint resolverd doesn't actually serve, so the DDR SVCB record
- * (g_ddr_svcb_rdata) is only populated when the DoT context itself loaded
+ * (g_ddr) is only populated when the DoT context itself loaded
  * successfully. Cert/key are read into memory HERE, before apply_sandbox()
  * confines the filesystem — same reasoning as dot_init's eager CA load
  * above (the chroot may not carry these files).
@@ -5373,21 +5406,50 @@ static void dot_server_init(void) {
     /* RFC 7858 §3.2: select "dot" ALPN (shared with dnsd — see dns_wire.c). */
     SSL_CTX_set_alpn_select_cb(g_dot_server_ctx, dot_alpn_select_cb, NULL);
 
-    /* RFC 9462 DDR: precompute the SVCB record advertising this listener,
-     * via the same presentation-format encoder dnsd uses for zone SVCB
-     * records (svcb_present_to_tlv + svcb_tlv_to_wire) — no second encoder. */
+    /* RFC 9462 DDR: advertise this listener. */
     char present[512];
     snprintf(present, sizeof(present), "1 %s alpn=dot port=%d", g_cfg.dot_server_adn,
              g_cfg.dot_server_port);
-    uint8_t tlv[512];
-    int tlvlen = svcb_present_to_tlv(present, tlv, sizeof(tlv));
-    if (tlvlen > 0)
-        g_ddr_svcb_rdata_len =
-            svcb_tlv_to_wire(tlv, tlvlen, g_ddr_svcb_rdata, sizeof(g_ddr_svcb_rdata));
-    if (g_ddr_svcb_rdata_len <= 0) {
-        fprintf(stderr, "[dot-server] failed to build the DDR SVCB record for ADN '%s'\n",
-                g_cfg.dot_server_adn);
-        g_ddr_svcb_rdata_len = 0;
+    ddr_add(present);
+}
+
+/* DDR for DNS over HTTPS (CLAUDE-DoH3.md Add 5): HTTP/3 through doh3d, and
+ * HTTP/2 through apid's public port when that answers from this resolver. Read
+ * once, at startup. It reports configuration, not health. */
+#define DOH3_PORT_DEFAULT 8444
+static int ddr_port(const char *key) {
+    char v[32] = "";
+    int port = vk_get(key, v, sizeof(v)) ? atoi(v) : 0;
+    return port > 0 && port <= 65535 ? port : 0;
+}
+
+static void ddr_doh_init(void) {
+    char adn[256] = "", v[32] = "", backend[32] = "", present[512];
+    if (!vk_get("config:doh3_adn", adn, sizeof(adn)) || !adn[0])
+        return;
+    if (strpbrk(adn, " \t") || !strcmp(adn, ".") || !strncasecmp(adn, "resolver.arpa", 13)) {
+        fprintf(stderr, "[ddr] config:doh3_adn is not a usable host name\n");
+        return;
+    }
+    int h3 = 0, h2 = 0;
+    if (vk_get("config:doh3_enabled", v, sizeof(v)) && !strcmp(v, "1")) {
+        h3 = ddr_port("config:doh3_port");
+        if (!h3)
+            h3 = DOH3_PORT_DEFAULT;
+    }
+    /* h2 only where apid answers it from resolverd (D4) */
+    if (vk_get("config:doh_backend", backend, sizeof(backend)) && !strcmp(backend, "resolverd"))
+        h2 = ddr_port("config:doh_tls_port");
+    static const char path[] = "dohpath=/dns-query{?dns}";
+    int prio = g_ddr_count + 1;
+    if (h3) {
+        snprintf(present, sizeof(present), "%d %s alpn=%s port=%d %s", prio++, adn,
+                 h2 == h3 ? "h2,h3" : "h3", h3, path);
+        ddr_add(present);
+    }
+    if (h2 && h2 != h3) {
+        snprintf(present, sizeof(present), "%d %s alpn=h2 port=%d %s", prio, adn, h2, path);
+        ddr_add(present);
     }
 }
 
@@ -5812,6 +5874,7 @@ int main(int argc, char **argv) {
     if (g_cfg.proto == PROTO_DOT || g_cfg.proto == PROTO_DOH)
         dot_init();
     dot_server_init(); /* no-op unless DOT_SERVER_ENABLED=1; must run before apply_sandbox() */
+    ddr_doh_init();
     /* One-shot modes never sandbox, so the embedded cache store can open
      * here; the daemon path opens it in proxy_run after apply_sandbox(). */
     if (mode_stats || mode_flush || mode_dump || query_name[0])

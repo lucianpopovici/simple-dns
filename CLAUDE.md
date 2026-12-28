@@ -376,6 +376,10 @@ client; a header naming no address matches nothing. The receiving helpers
 keeps the socket source for such a header. The DoT listener never reads one.
 Guarded by `make check-resolverd-proxy`.
 
+DDR (RFC 9462, `CLAUDE-DoH3.md` Add 5): the `_dns.resolver.arpa` answer lists
+the DoT listener and, from `config:doh3_*`/`doh_backend`/`doh_tls_port` read at
+startup, DoH over HTTP/3 and HTTP/2 (`make check-ddr`).
+
 Reads/writes Valkey: its persisted cache namespace only. It does not read the
 authoritative zone.
 
