@@ -46,6 +46,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <fcntl.h>
 #include <time.h>
 #include <errno.h>
 #include <unistd.h>
@@ -1456,14 +1457,20 @@ static void http1_write(int fd, SSL *ssl, const api_resp_t *rs) {
     free(out);
 }
 
-/* Close without losing the reply just written: an unread request body would
- * otherwise turn the close into a reset. */
+/* Close without losing the reply just written: unread input (a request body,
+ * frames behind a GOAWAY) would otherwise turn the close into a reset. A
+ * client that keeps sending is given up on after DRAIN_SECS. */
+#define DRAIN_SECS 2
 static void drain_before_close(int fd) {
     char sink[4096];
     struct timeval tv = {.tv_sec = 1};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0)
+        (void) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK); /* HTTP/2 left it set */
     shutdown(fd, SHUT_WR);
-    for (int i = 0; i < 32; i++)
+    time_t start = time(NULL);
+    for (int i = 0; i < 32 && time(NULL) - start < DRAIN_SECS; i++)
         if (recv(fd, sink, sizeof(sink), 0) <= 0)
             break;
 }
@@ -1700,6 +1707,8 @@ static void apid_serve_https(int cfd, int public_doh) {
     }
     SSL_shutdown(ssl);
     SSL_free(ssl);
+    if (alen == 2)
+        drain_before_close(cfd);
 }
 
 static void *apid_conn_thread(void *arg) {
@@ -1713,6 +1722,7 @@ static void *apid_conn_thread(void *arg) {
         apid_h2_cfg_t cfg;
         h2_cfg(&cfg);
         apid_h2_serve(c.fd, NULL, 0, &cfg);
+        drain_before_close(c.fd);
     }
     close(c.fd);
     atomic_fetch_sub(c.kind == LISTEN_DOH ? &g_doh_conns : &g_apid_conns, 1);

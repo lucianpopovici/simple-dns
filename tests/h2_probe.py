@@ -516,6 +516,27 @@ def main():
             check(" tests, " in r.stdout and not bad - known,
                   "h2spec, unlisted failures: %s" % sorted(bad - known))
 
+        # frames may follow a client's GOAWAY: they must not turn the close into
+        # a reset, which can lose what the client has not read yet
+        for port, ctx, how in ((H2C, None, "cleartext"), (TLS, tls_ctx(d, client=True), "TLS")):
+            c = H2(port, ctx)
+            c.pump()
+            c.conn.close_connection()
+            c.flush()
+            time.sleep(0.2)
+            ping = struct.pack("!I", 8)[1:] + b"\x06\x00" + b"\0" * 4 + b"h2spec  "
+            try:
+                c.sock.sendall(ping)
+                time.sleep(0.2)  # a reset for it would be here by now
+                clean = c.sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0
+                c.sock.sendall(ping)
+                c.sock.settimeout(5)
+                while c.sock.recv(4096):
+                    pass
+            except OSError:
+                clean = False
+            check(clean, "a PING after GOAWAY is not answered with a reset (%s)" % how)
+
         # an idle connection is sent GOAWAY after 30 s; a stalled request is reset
         idle = H2(H2C)
         idle.sock.settimeout(45)
