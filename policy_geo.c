@@ -26,6 +26,10 @@ int pol_geo_missing(void) {
     return 0;
 }
 
+int pol_geo_open(void) {
+    return 0;
+}
+
 void pol_geo_lookup(const client_addr_t *a, pol_geo_t *out) {
     (void) a;
     memset(out, 0, sizeof(*out));
@@ -212,6 +216,13 @@ int pol_geo_missing(void) {
         missing |= geo.path[i][0] && !geo.db[i];
     pthread_mutex_unlock(&geo.lock);
     return missing;
+}
+
+int pol_geo_open(void) {
+    pthread_mutex_lock(&geo.lock);
+    int open = (geo.db[GEO_COUNTRY] ? POL_GEO_COUNTRY : 0) | (geo.db[GEO_ASN] ? POL_GEO_ASN : 0);
+    pthread_mutex_unlock(&geo.lock);
+    return open;
 }
 
 static int v4_is_local(const uint8_t *b) {

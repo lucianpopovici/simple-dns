@@ -113,6 +113,9 @@ void policy_eval(const policy_t *p, const pol_client_t *c, const char *qname, ui
 int policy_filter_keeps(const pol_filter_t *f, int family, const uint8_t *addr);
 
 /* What a policy set needs from the caller, so lookups are made only when used. */
+/* The location databases it looks at: 0 or a mask. */
+#define POL_GEO_COUNTRY 1 /* country=, continent= */
+#define POL_GEO_ASN 2     /* asn= */
 int policy_uses_geo(const policy_t *p);
 int policy_uses_bindings(const policy_t *p);
 /* 1 if any identify line names this token hash (a revoked token does not). */

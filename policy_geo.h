@@ -31,6 +31,8 @@ void pol_geo_configure(const char *country_path, const char *asn_path, pol_geo_l
 int pol_geo_configured(void);
 /* 1 if a configured database has never opened. */
 int pol_geo_missing(void);
+/* The databases that are open, as a POL_GEO_* mask. */
+int pol_geo_open(void);
 
 /* Fill *out. Private, loopback and unlisted addresses are unknown. Safe from
  * any thread. */

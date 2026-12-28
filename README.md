@@ -554,12 +554,35 @@ Each instance reads policy from its own Valkey, and zone transfers do not carry
 it. Edit on one instance, then copy its active version to the others:
 
     make policy-tools
-    tools/sync-policy.sh ns2 ns3          # HOST or HOST:PORT of each peer's Valkey
+    tools/sync-policy.sh ns2 ns3
 
-The script stores and activates the version on every peer whose active text
-differs, so it is safe to run from cron. A rollback is copied the same way. It
-exits non-zero if any peer failed, and carries on with the rest. The source is
-`DNS_VALKEY_HOST`/`_PORT`; one `DNS_VALKEY_PASSWORD` serves source and peers.
+Each argument is a peer's Valkey: `HOST`, `HOST:PORT`, an IPv6 address, or
+`[IPv6]:PORT`. The script stores and activates the version on every peer whose
+active text differs, so it is safe to run again. A rollback is copied the same
+way. The source is `DNS_VALKEY_HOST`/`_PORT`; one `DNS_VALKEY_PASSWORD` serves
+source and peers.
+
+It then checks that each peer enforces the policy, and prints a `PROBLEM` line
+if:
+
+- policy is not enabled there;
+- the default for `dnsd` or `resolverd` differs from the one here;
+- a daemon runs another version, or refused this one;
+- a location database that the policy uses is not open;
+- neither `dnsd` nor `resolverd` reports there.
+
+It exits non-zero if any peer failed or has a problem, and carries on with the
+rest. It waits up to 5 seconds (`POLICY_SYNC_WAIT`) for the daemons to load a new
+version. While policy is off on the source, it copies without checking. Update
+the daemons on a peer before you rely on the check: older builds do not report.
+
+Nothing starts the script for you. To run it every minute from cron, on **one**
+instance only (two that copy to each other can undo each other's changes):
+
+    * * * * * flock -n /run/lock/sync-policy /opt/simple-dns/tools/sync-policy.sh ns2 ns3 >/dev/null
+
+Errors and problems go to stderr, so cron mails only those. On a single
+instance, `tools/policy-test status` makes the same check of the daemons.
 
 Valkey connections are not encrypted: do not expose Valkey, use a VPN or an SSH
 tunnel (`ssh -N -L 6381:127.0.0.1:6379 ns2`, then sync to `127.0.0.1:6381`).

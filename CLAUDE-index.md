@@ -287,6 +287,8 @@ Full detail: `CLAUDE-apid-http2.md`.
 | 5 | ASN and location (MMDB) | libpolicy | **Done** (`make check-policy-geo`) |
 | 6 | People and devices: bindings, tokens, certificates | apid, doh3d, dnsd, libdnswire | **Done** (`make check-policy-identity`, `check-doh3`) |
 | 7 | EDNS Client Subnet (7871) | dnsd | Optional |
+| 8 | ASN from BGP routing data, with RPKI (6811, 6396); `live`, `online` and `offline` sources in a configurable priority, or named per policy | asnfeedd + tools (new), libpolicy | Specced |
+| 9 | Several instances: `only-on`, sync checks | libpolicy, tools, dashboard | Specced |
 
 Full detail: `CLAUDE-policy.md`.
 
