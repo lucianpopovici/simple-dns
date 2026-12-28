@@ -223,6 +223,7 @@ config:bind6     IPv6 address for all IPv6 listeners   (default ::      = all)
 config:dns_port  UDP/TCP DNS port                      (default 5353)
 config:dot_port  DoT port                              (default 8853)
 config:http_port HTTP (DDNS / health / metrics) port   (default 8053)
+                 HTTP/1.0 cleartext; config:http1_port 0 makes it HTTP/2
 config:https_port HTTPS (DoH + mTLS management) port   (default 8443)
 ```
 

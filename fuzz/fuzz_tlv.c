@@ -18,6 +18,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <limits.h>
+#include <string.h>
 
 #include "dns_wire.h"
 
@@ -52,5 +53,22 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     /* r is now 0 (clean end) or -1 (malformed framing); both are valid results.
      * Memory-safety is the property under test, not the return value. */
     (void) r;
+
+    /* The relayed-identity TLV (CLAUDE-policy.md Add 6): the same bytes as a
+     * PROXY v2 header any local process could send. */
+    static const uint8_t key[PROXY_ID_KEY_MIN] = {0}; /* a test value, no secret */
+    uint8_t token[PROXY_ID_HASH_LEN];
+    (void) proxy_v2_identity(data, len, data, len, key, sizeof(key), 0, token);
+
+    /* The SVCB text parser (RFC 9460 presentation, dohpath included). */
+    char present[1100];
+    size_t plen = size < sizeof(present) - 1 ? size : sizeof(present) - 1;
+    memcpy(present, data, plen);
+    present[plen] = 0;
+    int tl = svcb_present_to_tlv_at("_dns.example.", present, out, (int) sizeof(out));
+    if (tl > 0) {
+        uint8_t wire[2048];
+        (void) svcb_tlv_to_wire(out, tl, wire, (int) sizeof(wire));
+    }
     return 0;
 }

@@ -1,0 +1,42 @@
+/* policy_geo.h — where a client's address is (CLAUDE-policy.md Add 5): the
+ * AS number, country and continent from MaxMind DB files. Needs libmaxminddb
+ * at build time (HAVE_MAXMINDDB); without it nothing is ever configured and
+ * every address is unknown.
+ *
+ * The files are memory-mapped. Replace one by writing a new file and renaming
+ * it over the old: a file shortened in place crashes the daemon. */
+#ifndef POLICY_GEO_H
+#define POLICY_GEO_H
+
+#include <stddef.h>
+#include <syslog.h>
+
+#include "dns_wire.h"
+#include "policy.h"
+
+#define POL_GEO_CHECK_SECS 60 /* POLICY_GEO_CHECK_SECS overrides */
+
+typedef void (*pol_geo_log_fn)(int level, const char *fmt, ...);
+
+/* 1 if this build can read location databases. */
+int pol_geo_built(void);
+
+/* The two database paths, "" for none. A new path is opened at once; a path
+ * already in use is checked for a new file once a minute. A file that does not
+ * open and answer a lookup never replaces a good one. Call it before the
+ * sandbox for the first time, then from one thread at a time. */
+void pol_geo_configure(const char *country_path, const char *asn_path, pol_geo_log_fn log);
+
+/* 1 if a database path is set in a build that can read it. */
+int pol_geo_configured(void);
+/* 1 if a configured database has never opened. */
+int pol_geo_missing(void);
+
+/* Fill *out. Private, loopback and unlisted addresses are unknown. Safe from
+ * any thread. */
+void pol_geo_lookup(const client_addr_t *a, pol_geo_t *out);
+
+/* Prometheus text. Returns the length written. */
+int pol_geo_metrics(char *buf, size_t cap);
+
+#endif

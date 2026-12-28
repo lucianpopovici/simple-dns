@@ -7,10 +7,10 @@ recursive resolver. Anchors are against `main` @ `0460878` (2026-11-16).
 | Add | RFC | Feature | Component | Status |
 |----:|-----|---------|-----------|--------|
 | 1 | — | PROXY v2 on resolverd's loopback listeners | resolverd | **Done** |
-| 2 | — | Shared QUIC server helpers and relay pool | libquicsrv, relay_pool (new) | Specced |
-| 3 | 9114, 9204, 8484 | `doh3d`: HTTP/3 listener relaying to resolverd | doh3d (new) | Specced, design prototyped |
-| 4 | 9461 | `dohpath` SvcParamKey | libdnswire | Specced |
-| 5 | 9462 | Advertise DoH3 through DDR | resolverd | Specced |
+| 2 | — | Shared QUIC server helpers and relay pool | libquicsrv, relay_pool (new) | **Done** (`quic_srv`, `relay_pool`) |
+| 3 | 9114, 9204, 8484 | `doh3d`: HTTP/3 listener relaying to resolverd | doh3d (new) | **Done** (`make check-doh3`) |
+| 4 | 9461 | `dohpath` SvcParamKey | libdnswire | **Done** (`make check-svcb`) |
+| 5 | 9462 | Advertise DoH3 through DDR | resolverd | **Done** (`make check-ddr`) |
 
 **Order:** 1 first, on its own. Then 2, 3, 4, 5.
 
@@ -311,6 +311,19 @@ OpenSSL ≥ 4.0 and `pkg-config libnghttp3`. Not part of `all`.
 
 ---
 
+### Notes from the implementation
+
+- An oversized header section is refused by nghttp3 itself, which resets the
+  stream with `H3_EXCESSIVE_LOAD`.
+- A connection over the cap is closed once its handshake is done; a close sent
+  earlier does not reach the client.
+- A response the client does not take within 10 s is reset.
+- Tried by hand with libcurl (ngtcp2, nghttp3, BoringSSL; `curl_cffi` 0.17.1):
+  POST, GET and 404 over HTTP/3.
+- `::1` is exercised in CI only: the development container has no IPv6.
+
+---
+
 ## Add 4: `dohpath`
 
 ### What it is
@@ -340,6 +353,13 @@ expressed today.
 
 `make check-svcb` gains cases for the round trip, key ordering, a template
 without `dns`, an absolute URI, and `h3` without `dohpath`.
+
+---
+
+**Done.** `svcb_present_to_tlv_at(owner, …)` carries the write-time rule. No
+tool in the repository writes zone SVCB records yet, so it applies to whatever
+calls libdnswire. A value starting `//` is refused too (not a relative path),
+and so is a presentation too long for the parser, which used to be cut off.
 
 ---
 
@@ -389,6 +409,11 @@ buffer holds exactly one record.
 
 `make check-ddr` gains: every combination of DoT, HTTP/2 and HTTP/3, with shared
 and separate ports, and none.
+
+---
+
+**Done** (`tests/ddr_probe.py`). Priorities are consecutive from 1 in the order
+DoT, HTTP/3, HTTP/2. An answer larger than the client's UDP size is truncated.
 
 ---
 

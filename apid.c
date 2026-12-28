@@ -17,11 +17,19 @@
  *   - /health (apid itself) and /metrics (proxied from dnsd's localhost-only
  *     read-only endpoint).
  *
- * Listeners (same ports the monolith used):
- *   config:http_port   (8053) plain HTTP  — is_mgmt=0: DoH, health, metrics,
- *                      DDNS /update + /delete gated by config:ddns_secret
- *                      and config:ddns_allow_suffix
- *   config:https_port  (8443) HTTPS       — is_mgmt=1 when mTLS verifies the
+ * Listeners, one protocol each (CLAUDE-apid-http2.md Add 3); 0 turns one off:
+ *   config:http_port   (8053) cleartext — is_mgmt=0: DoH, health, metrics,
+ *                      DDNS /update + /delete gated by config:ddns_secret and
+ *                      config:ddns_allow_suffix. HTTP/1.0 unless http1_port
+ *                      says otherwise.
+ *   config:http1_port  (= http_port)  HTTP/1.0 cleartext, the same endpoints.
+ *                      Equal to http_port, that port serves HTTP/1.0 only; 0
+ *                      or another number gives http_port HTTP/2 (prior
+ *                      knowledge).
+ *   config:doh_tls_port (0)   HTTP/2 over TLS for the public: /dns-query and
+ *                      /health only, no client certificate ever requested,
+ *                      relayed to config:doh_backend (dnsd or resolverd)
+ *   config:https_port  (8443) HTTP/2 over TLS — is_mgmt=1 when mTLS verifies the
  *                      client against config:mtls_ca_pem; required for
  *                      /list, /zone, /config, /zone/{list,add,del},
  *                      /reverse/classless, /enum/provision
@@ -38,8 +46,10 @@
 #include <stdarg.h>
 #include <stdint.h>
 #include <ctype.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <fcntl.h>
 #include <time.h>
 #include <errno.h>
 #include <unistd.h>
@@ -56,12 +66,22 @@
 #include <openssl/pem.h>
 #include <openssl/x509.h>
 
+#include "apid_h2.h"
+#include "apid_req.h"
 #include "dns_wire.h"
+#include "policy_store.h"
+#include "relay_pool.h"
+#include "policy_live.h"
 #include "sandbox.h"
 
 #define HTTP_BUF 16384
 #define MAX_PEM 65536
 #define DNS_BUF 65535
+#define RELAY_WORKERS 64
+#define RELAY_QUEUE 1024
+#define RESOLVER_MAX_DNS 8192                  /* resolverd's DNS_BUF */
+#define RESOLVER_TIMEOUT_MS 8000               /* it recurses before it says SERVFAIL */
+#define HTTP1_BUF (APID_MAX_TARGET + HTTP_BUF) /* a full-size DoH GET or POST */
 #define DEFAULT_TTL 60
 #define MAX_ZONES_LIST 64  /* cap on zones scanned for longest-suffix resolution */
 #define LIST_KEYS_MAX 1024 /* cap on keys collected per prefix by /list and /zone/list */
@@ -88,6 +108,15 @@ static int g_valkey_port = 6379;
 static char g_valkey_pass[256] = "";
 static int g_http_port = 8053;
 static int g_https_port = 8443;
+static int g_http1_port = -1; /* HTTP/1.0 cleartext; unset means g_http_port */
+static relay_pool_t *g_relay_pool = NULL;
+/* The public DoH port (CLAUDE-apid-http2.md Add 4). */
+static int g_doh_tls_port = 0;
+static int g_doh_resolver = 0; /* config:doh_backend=resolverd */
+static int g_doh_resolver_port = 5354;
+static int g_doh_alt_svc_port = 0;
+static char g_doh3_adn[256] = "";
+static SSL_CTX *g_doh_ctx = NULL;
 static int g_dns_port = 5353; /* dnsd's UDP/TCP port on loopback */
 static char g_tls_cert_pem[MAX_PEM] = "";
 static char g_tls_key_pem[MAX_PEM] = "";
@@ -333,6 +362,32 @@ static SSL_CTX *tls_ctx_from_pem(const char *cert_pem, const char *key_pem, cons
 /* cert_current_split lives in libdnswire (dns_wire.c) — shared with dnsd and
  * mdnsd so the cert:current parsing exists once. */
 
+/* HTTPS is HTTP/2 only (RFC 9113 §3.2). A client that offers ALPN without h2
+ * gets no_application_protocol; one that offers none never reaches the
+ * callback and is closed after the handshake. */
+static int alpn_select_h2(SSL *ssl, const unsigned char **out, unsigned char *outlen,
+                          const unsigned char *in, unsigned int inlen, void *arg) {
+    (void) ssl;
+    (void) arg;
+    for (unsigned int i = 0; i < inlen && i + 1 + in[i] <= inlen; i += 1u + in[i]) {
+        if (in[i] == 2 && !memcmp(in + i + 1, "h2", 2)) {
+            *out = in + i + 1;
+            *outlen = 2;
+            return SSL_TLSEXT_ERR_OK;
+        }
+    }
+    return SSL_TLSEXT_ERR_ALERT_FATAL;
+}
+
+/* RFC 9113 §9.2: TLS 1.2 only with ephemeral AEAD suites, no renegotiation, no
+ * compression. TLS 1.3 needs nothing extra. */
+static void tls_ctx_require_h2(SSL_CTX *ctx) {
+    SSL_CTX_set_alpn_select_cb(ctx, alpn_select_h2, NULL);
+    if (SSL_CTX_set_cipher_list(ctx, "ECDHE+AESGCM:ECDHE+CHACHA20") != 1)
+        dns_log(LOG_ERR, "[TLS] cannot restrict the TLS 1.2 cipher list\n");
+    SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION);
+}
+
 static void tls_reload(void) {
     pthread_mutex_lock(&g_tls_mutex);
     if (g_https_ctx) {
@@ -342,8 +397,16 @@ static void tls_reload(void) {
     g_https_ctx =
         tls_ctx_from_pem(g_tls_cert_pem, g_tls_key_pem, g_mtls_ca_pem, g_mtls_ca_pem[0] ? 1 : 0);
     if (g_https_ctx) {
-        static const uint8_t h2_alpn[] = {2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
-        SSL_CTX_set_alpn_protos(g_https_ctx, h2_alpn, sizeof(h2_alpn));
+        tls_ctx_require_h2(g_https_ctx);
+    }
+    if (g_doh_ctx) {
+        SSL_CTX_free(g_doh_ctx);
+        g_doh_ctx = NULL;
+    }
+    if (g_doh_tls_port) {
+        g_doh_ctx = tls_ctx_from_pem(g_tls_cert_pem, g_tls_key_pem, NULL, 0);
+        if (g_doh_ctx)
+            tls_ctx_require_h2(g_doh_ctx);
     }
     pthread_mutex_unlock(&g_tls_mutex);
     dns_log(LOG_INFO, "[TLS] HTTPS context %s (mTLS %s)\n",
@@ -412,48 +475,6 @@ static void apid_keyspace_on_key(const char *key, void *ctx) {
 }
 
 /* ── HTTP plumbing ───────────────────────────────────────────────────────── */
-static void url_decode(char *s) {
-    char *r = s, *w = s;
-    while (*r) {
-        if (*r == '%' && isxdigit((unsigned char) r[1]) && isxdigit((unsigned char) r[2])) {
-            char h[3] = {r[1], r[2], 0};
-            *w++ = (char) strtol(h, NULL, 16);
-            r += 3;
-        } else if (*r == '+') {
-            *w++ = ' ';
-            r++;
-        } else {
-            *w++ = *r++;
-        }
-    }
-    *w = 0;
-}
-/* Find `key` in an application/x-www-form-urlencoded string. A key matches
- * only at the start of the string or right after '&' — a plain strstr let
- * "xkey=" or a value containing "key=" satisfy a lookup for "key"
- * (CSA-AUTH-004). */
-static int qs_get(const char *qs, const char *key, char *out, int olen) {
-    size_t kl = strlen(key);
-    const char *p = qs;
-    while (p && *p) {
-        if (strncmp(p, key, kl) == 0 && p[kl] == '=')
-            break;
-        p = strchr(p, '&');
-        if (p)
-            p++;
-    }
-    if (!p || !*p)
-        return 0;
-    p += kl + 1;
-    int i = 0;
-    while (p[i] && p[i] != '&' && i < olen - 1) {
-        out[i] = p[i];
-        i++;
-    }
-    out[i] = 0;
-    url_decode(out);
-    return 1;
-}
 /* Owner-name check for anything that becomes part of a Valkey key
  * (zone:<zone>:<type>:<name>, ddns:<zone>:<type>:<name>). Strips one trailing
  * dot in place, then requires labels of [a-z0-9_-] (the caller lowercases
@@ -507,69 +528,36 @@ static int api_digits_ok(const char *v) {
     return strlen(v) <= 10;
 }
 
-static void api_send(int fd, SSL *ssl, int code, const char *body) {
-    char resp[HTTP_BUF];
-    const char *st = code == 200   ? "OK"
-                     : code == 201 ? "Created"
-                     : code == 400 ? "Bad Request"
-                     : code == 403 ? "Forbidden"
-                     : code == 404 ? "Not Found"
-                     : code == 204 ? "No Content"
-                     : code == 502 ? "Bad Gateway"
-                     : code == 507 ? "Insufficient Storage"
-                                   : "Internal Server Error";
-    int n = snprintf(
-        resp, sizeof(resp),
-        "HTTP/1.0 %d %s\r\nContent-Type: text/plain\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
-        code, st, strlen(body), body);
-    if (n > 0) {
-        if (ssl)
-            SSL_write(ssl, resp, n);
-        else {
-            ssize_t w = write(fd, resp, n);
-            (void) w;
-        }
-    }
-}
-
 /* ── DNS forwarding to dnsd over loopback ────────────────────────────────── */
 /* UDP first; if the response has TC set, retry over TCP (RFC 7766 framing).
  * Returns response length or -1. */
 
-/* DoH response (RFC 8484): forward and answer as application/dns-message */
-static void handle_doh(int fd, SSL *ssl, const uint8_t *pkt, int plen) {
-    uint8_t resp[DNS_BUF];
-    /* Relay to dnsd with a PROXY v2 header carrying this HTTP client's
-     * address, so dnsd's RRL, cookies and ACLs see the real DoH client, not
-     * apid's 127.0.0.1 (CSA-AUTH-006). Shared relay: libdnswire. */
-    struct sockaddr_storage peer;
-    socklen_t pl = sizeof(peer);
-    int have_peer = getpeername(fd, (struct sockaddr *) &peer, &pl) == 0;
-    int rlen = dns_relay_loopback(g_dns_port, have_peer ? (struct sockaddr *) &peer : NULL, pkt,
-                                  plen, resp, sizeof(resp));
-    if (rlen < 0) {
-        api_send(fd, ssl, 400, "bad dns message\n");
+/* DoH relayed on the calling thread: forward and answer as
+ * application/dns-message. The relay prefixes a PROXY v2 header carrying this
+ * HTTP client's address, so dnsd's RRL, cookies and ACLs see the real DoH
+ * client, not apid's 127.0.0.1 (CSA-AUTH-006). Shared relay: libdnswire. */
+static void handle_doh(const api_req_t *rq, api_resp_t *rs) {
+    if (api_doh_token(rq->path)) {
+        api_send(rs, 404, "unknown endpoint\n"); /* cleartext: no tokens */
         return;
     }
-    char hdr[256];
-    int hl = snprintf(hdr, sizeof(hdr),
-                      "HTTP/1.0 200 OK\r\nContent-Type: application/dns-message\r\n"
-                      "Content-Length: %d\r\nConnection: close\r\n\r\n",
-                      rlen);
-    if (ssl) {
-        SSL_write(ssl, hdr, hl);
-        SSL_write(ssl, resp, rlen);
-    } else {
-        /* body only after the whole header went out */
-        if (write(fd, hdr, hl) == (ssize_t) hl) {
-            ssize_t w = write(fd, resp, rlen);
-            (void) w;
-        }
+    uint8_t pkt[DNS_BUF];
+    int plen = doh_extract(rq, pkt, sizeof(pkt), rs);
+    if (plen < 0)
+        return;
+    uint8_t resp[DNS_BUF];
+    int rlen =
+        dns_relay_loopback(g_dns_port, rq->have_peer ? (const struct sockaddr *) &rq->peer : NULL,
+                           pkt, plen, resp, sizeof(resp));
+    if (rlen < 0) {
+        api_send(rs, 502, "dns relay failed\n");
+        return;
     }
+    api_reply(rs, 200, "application/dns-message", resp, rlen);
 }
 
 /* /metrics — proxied from dnsd's localhost-only read-only endpoint */
-static void handle_metrics(int fd, SSL *ssl) {
+static void handle_metrics(api_resp_t *rs) {
     char dnsd_http[16];
     snprintf(dnsd_http, sizeof(dnsd_http), "%d", g_http_port);
     char port_s[64];
@@ -577,10 +565,10 @@ static void handle_metrics(int fd, SSL *ssl) {
     if (vk_get("config:metrics_port", port_s, sizeof(port_s)) && port_s[0])
         dport = atoi(port_s);
     if (dport <= 0)
-        dport = g_http_port + 1; /* dnsd default: http_port+1 */
+        dport = 8054; /* dnsd's fixed default */
     int tfd = socket(AF_INET, SOCK_STREAM, 0);
     if (tfd < 0) {
-        api_send(fd, ssl, 502, "metrics unavailable\n");
+        api_send(rs, 502, "metrics unavailable\n");
         return;
     }
     struct timeval tv = {.tv_sec = 3};
@@ -590,13 +578,13 @@ static void handle_metrics(int fd, SSL *ssl) {
     inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
     if (connect(tfd, (struct sockaddr *) &sa, sizeof(sa)) != 0) {
         close(tfd);
-        api_send(fd, ssl, 502, "metrics unavailable\n");
+        api_send(rs, 502, "metrics unavailable\n");
         return;
     }
     const char *req = "GET /metrics HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n";
     if (send(tfd, req, strlen(req), MSG_NOSIGNAL) < 0) {
         close(tfd);
-        api_send(fd, ssl, 502, "metrics unavailable\n");
+        api_send(rs, 502, "metrics unavailable\n");
         return;
     }
     char buf[HTTP_BUF];
@@ -612,16 +600,30 @@ static void handle_metrics(int fd, SSL *ssl) {
     close(tfd);
     buf[total] = 0;
     if (total <= 0) {
-        api_send(fd, ssl, 502, "metrics unavailable\n");
+        api_send(rs, 502, "metrics unavailable\n");
         return;
     }
-    /* relay dnsd's complete HTTP response as-is */
-    if (ssl)
-        SSL_write(ssl, buf, total);
-    else {
-        ssize_t w = write(fd, buf, total);
-        (void) w;
+    /* take status, content type and body from dnsd's HTTP/1.0 reply */
+    int code = 0;
+    char *body = strstr(buf, "\r\n\r\n");
+    if (!body || sscanf(buf, "HTTP/%*s %d", &code) != 1) {
+        api_send(rs, 502, "metrics unavailable\n");
+        return;
     }
+    char ctype[96] = "text/plain";
+    char *ct = strcasestr(buf, "content-type:");
+    if (ct && ct < body) {
+        ct += 13;
+        while (*ct == ' ')
+            ct++;
+        size_t n = strcspn(ct, "\r\n");
+        if (n > 0 && n < sizeof(ctype)) {
+            memcpy(ctype, ct, n);
+            ctype[n] = 0;
+        }
+    }
+    body += 4;
+    api_reply(rs, code, ctype, body, total - (int) (body - buf));
 }
 
 /* Read an HTTP request: loop until the CRLFCRLF header terminator, then until the
@@ -660,57 +662,140 @@ static int http_read_request(int fd, SSL *ssl, char *buf, int bufsz) {
     return total > 0 ? total : -1;
 }
 
-/* ── Request handler (ported from the monolith's handle_api; every side
- *    effect is a Valkey write — nothing reaches into dnsd's memory) ──────── */
-static void handle_api(int fd, SSL *ssl, int is_mgmt) {
-    char buf[HTTP_BUF];
-    int n = http_read_request(fd, ssl, buf, sizeof(buf));
-    if (n <= 0)
-        return;
-    buf[n] = 0;
-    char method[8], path[512];
-    if (sscanf(buf, "%7s %511s", method, path) != 2) {
-        api_send(fd, ssl, 400, "bad request\n");
+/* ── Policy versions (CLAUDE-policy.md Add 2), management only ───────────── */
+#define POLICY_WARN_MAX 8192
+#define POLICY_REPLY_MAX (3 * POLICY_WARN_MAX)
+
+/* {"ok":...,"version":N,"warnings":[...]} from newline-separated warnings. */
+static void policy_reply(api_resp_t *rs, long version, char *warnings) {
+    char *out = malloc(POLICY_REPLY_MAX);
+    if (!out) {
+        api_send(rs, 500, "out of memory\n");
         return;
     }
-    char *qs = strchr(path, '?');
-    if (qs) {
-        *qs = 0;
-        qs++;
-    } else
-        qs = "";
+    int n = snprintf(out, POLICY_REPLY_MAX, "{\"ok\":true,\"version\":%ld,\"warnings\":[", version);
+    const char *sep = "";
+    char *sp = NULL;
+    for (char *w = strtok_r(warnings, "\n", &sp); w && n < POLICY_REPLY_MAX - 1024;
+         w = strtok_r(NULL, "\n", &sp)) {
+        char esc[900];
+        json_escape(w, esc, sizeof(esc));
+        n += snprintf(out + n, (size_t) (POLICY_REPLY_MAX - n), "%s\"%s\"", sep, esc);
+        sep = ",";
+    }
+    n += snprintf(out + n, (size_t) (POLICY_REPLY_MAX - n), "]}\n");
+    api_reply(rs, 200, "application/json", out, n);
+    free(out);
+}
+
+static void policy_error(api_resp_t *rs, int code, const char *msg) {
+    char esc[600];
+    char out[700];
+    json_escape(msg, esc, sizeof(esc));
+    int n = snprintf(out, sizeof(out), "{\"ok\":false,\"error\":\"%s\"}\n", esc);
+    api_reply(rs, code, "application/json", out, n);
+}
+
+/* POST /policy/check and /policy/put take the bundle as the body;
+ * POST /policy/activate?version=N. */
+static void handle_policy(const api_req_t *rq, api_resp_t *rs) {
+    int check = !strcmp(rq->path, "/policy/check");
+    int put = !strcmp(rq->path, "/policy/put");
+    int activate = !strcmp(rq->path, "/policy/activate");
+    if (!check && !put && !activate) {
+        api_send(rs, 404, "not found\n");
+        return;
+    }
+    if (strcasecmp(rq->method, "POST") != 0) {
+        api_send(rs, 405, "use POST\n");
+        return;
+    }
+    if (!activate && (rq->blen == 0 || strlen((const char *) rq->body) != (size_t) rq->blen)) {
+        policy_error(rs, 400, "the body must be the policy text");
+        return;
+    }
+    long version = 0;
+    if (activate) {
+        char v[24] = "";
+        char *end = NULL;
+        qs_get(rq->qs, "version", v, sizeof(v));
+        version = strtol(v, &end, 10);
+        if (!v[0] || *end || version <= 0) {
+            policy_error(rs, 400, "version=N is required");
+            return;
+        }
+    }
+    pol_served_t *served = malloc(sizeof(*served));
+    char *warnings = calloc(1, POLICY_WARN_MAX);
+    char err[512] = "cannot read from Valkey";
+    int rc = -1;
+    int code = 503;
+    pthread_mutex_lock(&g_vk_mutex);
+    pol_store_t st = {&vk, g_valkey_host, g_valkey_port, g_valkey_pass};
+    if (served && warnings && vkc_ensure_to(&vk, st.host, st.port, st.pass) >= 0 &&
+        pol_store_served(&st, served) == 0) {
+        pol_env_t env = {.apexes = served->ptrs,
+                         .napexes = served->n,
+                         .warnings = warnings,
+                         .warnlen = POLICY_WARN_MAX};
+        code = 400;
+        policy_t *p = NULL;
+        char *bundle = NULL;
+        if (check) {
+            rc = pol_bundle_compile((const char *) rq->body, &env, &p, err, sizeof(err));
+        } else if (put) {
+            version = pol_store_put(&st, (const char *) rq->body, &env, err, sizeof(err));
+            rc = version > 0 ? 0 : -1;
+            if (rc == 0)
+                rc = pol_bundle_compile((const char *) rq->body, &env, &p, err, sizeof(err));
+        } else {
+            bundle = pol_store_bundle(&st, version, err, sizeof(err));
+            if (bundle)
+                rc = pol_bundle_compile(bundle, &env, &p, err, sizeof(err));
+        }
+        if (rc == 0 && served->dnsd_deny)
+            pol_deny_warnings(p, &env);
+        if (rc == 0 && activate) {
+            /* activation compiles again; keep the warnings of the pass above */
+            pol_env_t quiet = env;
+            quiet.warnings = NULL;
+            rc = pol_store_activate(&st, version, &quiet, err, sizeof(err));
+        }
+        policy_free(p);
+        free(bundle);
+    }
+    pthread_mutex_unlock(&g_vk_mutex);
+    if (rc == 0) {
+        if (activate)
+            dns_log(LOG_INFO, "[apid] policy version %ld activated\n", version);
+        policy_reply(rs, version, warnings);
+    } else {
+        policy_error(rs, code, err);
+    }
+    free(served);
+    free(warnings);
+}
+
+/* ── Request handler (ported from the monolith's handle_api; every side
+ *    effect is a Valkey write — nothing reaches into dnsd's memory) ──────── */
+static void api_handle(const api_req_t *rq, api_resp_t *rs) {
+    const char *method = rq->method;
+    const char *path = rq->path;
+    const char *qs = rq->qs;
+    int is_mgmt = rq->is_mgmt;
 
     /* DoH endpoint (RFC 8484) */
-    if (!strcasecmp(path, "/dns-query")) {
-        if (!strcasecmp(method, "POST")) {
-            char *bdy = strstr(buf, "\r\n\r\n");
-            if (!bdy) {
-                api_send(fd, ssl, 400, "no body\n");
-                return;
-            }
-            bdy += 4;
-            int blen = n - (int) (bdy - buf);
-            handle_doh(fd, ssl, (uint8_t *) bdy, blen);
-        } else { /* GET with dns= parameter */
-            char dns_b64[4096] = {0};
-            qs_get(qs, "dns", dns_b64, sizeof(dns_b64));
-            uint8_t pkt[DNS_BUF];
-            int plen = b64url_dec(dns_b64, pkt, sizeof(pkt));
-            if (plen < 12) {
-                api_send(fd, ssl, 400, "bad dns parameter\n");
-                return;
-            }
-            handle_doh(fd, ssl, pkt, plen);
-        }
+    if (api_doh_path(path)) {
+        handle_doh(rq, rs);
         return;
     }
 
     if (!strcmp(path, "/health")) {
-        api_send(fd, ssl, 200, "ok\n");
+        api_send(rs, 200, "ok\n");
         return;
     }
     if (!strcmp(path, "/metrics")) {
-        handle_metrics(fd, ssl);
+        handle_metrics(rs);
         return;
     }
 
@@ -718,7 +803,7 @@ static void handle_api(int fd, SSL *ssl, int is_mgmt) {
      * unlocked by the DDNS secret (CSA-AUTH-003). */
     if (!strcmp(path, "/list")) {
         if (!is_mgmt) {
-            api_send(fd, ssl, 403, "forbidden\n");
+            api_send(rs, 403, "forbidden\n");
             return;
         }
         char body[HTTP_BUF];
@@ -730,7 +815,7 @@ static void handle_api(int fd, SSL *ssl, int is_mgmt) {
         pthread_mutex_lock(&g_vk_mutex);
         if (vkc_ensure_to(&vk, g_valkey_host, g_valkey_port, g_valkey_pass) >= 0) {
             const char *pfxs[] = {"ddns:*", "zone:*", NULL};
-            char keys[LIST_KEYS_MAX][256]; /* per-call stack buffer — not static, handle_api can
+            char keys[LIST_KEYS_MAX][256]; /* per-call stack buffer — not static, api_handle can
                                                run concurrently on the HTTP and HTTPS threads */
             for (int pi = 0; pfxs[pi]; pi++) {
                 int nk = vkc_scan_keys(&vk, pfxs[pi], keys, LIST_KEYS_MAX); /* SCAN, ADR-004 */
@@ -745,7 +830,15 @@ static void handle_api(int fd, SSL *ssl, int is_mgmt) {
             }
         }
         pthread_mutex_unlock(&g_vk_mutex);
-        api_send(fd, ssl, 200, body);
+        api_send(rs, 200, body);
+        return;
+    }
+
+    if (!strncmp(path, "/policy/", 8)) {
+        if (!is_mgmt)
+            api_send(rs, 403, "forbidden\n");
+        else
+            handle_policy(rq, rs);
         return;
     }
 
@@ -760,14 +853,14 @@ static void handle_api(int fd, SSL *ssl, int is_mgmt) {
         size_t la = strlen(akey);
         size_t ls = strlen(secret);
         if (!secret[0] || la != ls || CRYPTO_memcmp(akey, secret, ls) != 0) {
-            api_send(fd, ssl, 403, "forbidden\n");
+            api_send(rs, 403, "forbidden\n");
             return;
         }
     }
     /* /zone writes are an operator action: the DDNS secret must not reach
      * them (CSA-AUTH-004 — it could write NS at the apex or an ACME TXT). */
     if (!strcmp(path, "/zone") && !is_mgmt) {
-        api_send(fd, ssl, 403, "forbidden\n");
+        api_send(rs, 403, "forbidden\n");
         return;
     }
     char hostname[256] = {0};
@@ -779,7 +872,7 @@ static void handle_api(int fd, SSL *ssl, int is_mgmt) {
      * UPDATE, one shared implementation (dns_name_in_suffix). */
     if (!strcmp(path, "/update") || !strcmp(path, "/delete")) {
         if (hostname[0] && !api_name_ok(hostname, 0)) {
-            api_send(fd, ssl, 400, "bad hostname\n");
+            api_send(rs, 400, "bad hostname\n");
             return;
         }
         char suffix[256] = "";
@@ -787,7 +880,7 @@ static void handle_api(int fd, SSL *ssl, int is_mgmt) {
         if (hostname[0] && !dns_name_in_suffix(hostname, suffix)) {
             dns_log(LOG_WARNING, "[DDNS] REFUSED %s of %s — outside ddns_allow_suffix [%s]\n", path,
                     hostname, suffix);
-            api_send(fd, ssl, 403, "hostname outside ddns_allow_suffix\n");
+            api_send(rs, 403, "hostname outside ddns_allow_suffix\n");
             return;
         }
     }
@@ -799,7 +892,7 @@ static void handle_api(int fd, SSL *ssl, int is_mgmt) {
         qs_get(qs, "ip6", ip6, sizeof(ip6));
         qs_get(qs, "ttl", ttls, sizeof(ttls));
         if (!hostname[0]) {
-            api_send(fd, ssl, 400, "missing hostname\n");
+            api_send(rs, 400, "missing hostname\n");
             return;
         }
         uint32_t ttl = ttls[0] ? (uint32_t) atoi(ttls) : DEFAULT_TTL;
@@ -808,43 +901,43 @@ static void handle_api(int fd, SSL *ssl, int is_mgmt) {
         char zn[256];
         resolve_zone(hostname, zn, sizeof(zn));
         if (!zn[0]) {
-            api_send(fd, ssl, 400, "no authoritative zone for that hostname\n");
+            api_send(rs, 400, "no authoritative zone for that hostname\n");
             return;
         }
         char vkey[600], rbody[700];
         if (ip[0]) {
             struct in_addr a4;
             if (inet_pton(AF_INET, ip, &a4) != 1) {
-                api_send(fd, ssl, 400, "bad ip\n");
+                api_send(rs, 400, "bad ip\n");
                 return;
             }
             snprintf(vkey, sizeof(vkey), "ddns:%s:A:%s", zn, hostname);
             txn_set_and_bump(zn, vkey, ip, ttl);
             snprintf(rbody, sizeof(rbody), "ok: %s A %s TTL=%u\n", hostname, ip, ttl);
-            api_send(fd, ssl, 200, rbody);
+            api_send(rs, 200, rbody);
         } else if (ip6[0]) {
             struct in6_addr a6;
             if (inet_pton(AF_INET6, ip6, &a6) != 1) {
-                api_send(fd, ssl, 400, "bad ip6\n");
+                api_send(rs, 400, "bad ip6\n");
                 return;
             }
             snprintf(vkey, sizeof(vkey), "ddns:%s:AAAA:%s", zn, hostname);
             txn_set_and_bump(zn, vkey, ip6, ttl);
             snprintf(rbody, sizeof(rbody), "ok: %s AAAA %s TTL=%u\n", hostname, ip6, ttl);
-            api_send(fd, ssl, 200, rbody);
+            api_send(rs, 200, rbody);
         } else
-            api_send(fd, ssl, 400, "missing ip or ip6\n");
+            api_send(rs, 400, "missing ip or ip6\n");
         return;
     }
     if (!strcmp(path, "/delete")) {
         if (!hostname[0]) {
-            api_send(fd, ssl, 400, "missing hostname\n");
+            api_send(rs, 400, "missing hostname\n");
             return;
         }
         char zn[256];
         resolve_zone(hostname, zn, sizeof(zn));
         if (!zn[0]) {
-            api_send(fd, ssl, 400, "no authoritative zone for that hostname\n");
+            api_send(rs, 400, "no authoritative zone for that hostname\n");
             return;
         }
         char typestr[16] = {0};
@@ -863,18 +956,17 @@ static void handle_api(int fd, SSL *ssl, int is_mgmt) {
         int d = txn_del_and_bump(zn, dkeys, ndkeys);
         char rbody[128];
         snprintf(rbody, sizeof(rbody), "ok: deleted %d key(s)\n", d > 0 ? d : 0);
-        api_send(fd, ssl, 200, rbody);
+        api_send(rs, 200, rbody);
         return;
     }
 
     /* Zone record provisioning */
     if (!strcmp(path, "/zone") && (!strcasecmp(method, "POST") || !strcasecmp(method, "PUT"))) {
-        char *bdy = strstr(buf, "\r\n\r\n");
+        const char *bdy = (const char *) rq->body;
         if (!bdy) {
-            api_send(fd, ssl, 400, "no body\n");
+            api_send(rs, 400, "no body\n");
             return;
         }
-        bdy += 4;
         char name[256] = {0}, type[16] = {0}, value[512] = {0}, ttls[16] = {0}, pref[16] = {0};
         qs_get(bdy, "name", name, sizeof(name));
         strlower(name);
@@ -889,30 +981,29 @@ static void handle_api(int fd, SSL *ssl, int is_mgmt) {
         if (!value[0])
             qs_get(qs, "value", value, sizeof(value));
         if (!name[0] || !type[0] || !value[0]) {
-            api_send(fd, ssl, 400, "missing name/type/value\n");
+            api_send(rs, 400, "missing name/type/value\n");
             return;
         }
         strlower(name); /* a query-string fallback name was not lowercased above */
         if (!api_name_ok(name, 1)) {
-            api_send(fd, ssl, 400, "bad name\n");
+            api_send(rs, 400, "bad name\n");
             return;
         }
         if (!api_value_ok(value) || !api_value_ok(pref) || !api_digits_ok(ttls) ||
             !api_digits_ok(pref)) {
-            api_send(fd, ssl, 400,
-                     "bad value/ttl/pref ('|' and control characters are not allowed)\n");
+            api_send(rs, 400, "bad value/ttl/pref ('|' and control characters are not allowed)\n");
             return;
         }
         uint16_t rt = str2type(type);
         if (!rt) {
-            api_send(fd, ssl, 400, "unknown type\n");
+            api_send(rs, 400, "unknown type\n");
             return;
         }
         uint32_t ttl = ttls[0] ? (uint32_t) atoi(ttls) : 300;
         char zn[256];
         resolve_zone(name, zn, sizeof(zn));
         if (!zn[0]) {
-            api_send(fd, ssl, 400, "no authoritative zone for that name\n");
+            api_send(rs, 400, "no authoritative zone for that name\n");
             return;
         }
         char vkey[600], vval[1024];
@@ -925,7 +1016,7 @@ static void handle_api(int fd, SSL *ssl, int is_mgmt) {
         dns_log(LOG_NOTICE, "[ZONE] %s %s:%s = %s\n", type2str(rt), zn, name, vval);
         char rb[640];
         snprintf(rb, sizeof(rb), "ok: %s\n", vkey);
-        api_send(fd, ssl, 201, rb);
+        api_send(rs, 201, rb);
         return;
     }
     if (!strcmp(path, "/zone") && !strcasecmp(method, "DELETE")) {
@@ -934,17 +1025,17 @@ static void handle_api(int fd, SSL *ssl, int is_mgmt) {
         strlower(name);
         qs_get(qs, "type", type, sizeof(type));
         if (!name[0]) {
-            api_send(fd, ssl, 400, "missing name\n");
+            api_send(rs, 400, "missing name\n");
             return;
         }
         if (!api_name_ok(name, 1)) {
-            api_send(fd, ssl, 400, "bad name\n");
+            api_send(rs, 400, "bad name\n");
             return;
         }
         char zn[256];
         resolve_zone(name, zn, sizeof(zn));
         if (!zn[0]) {
-            api_send(fd, ssl, 400, "no authoritative zone for that name\n");
+            api_send(rs, 400, "no authoritative zone for that name\n");
             return;
         }
         char keybufs[12][600];
@@ -953,7 +1044,7 @@ static void handle_api(int fd, SSL *ssl, int is_mgmt) {
         if (type[0]) {
             uint16_t rt = str2type(type);
             if (!rt) {
-                api_send(fd, ssl, 400, "unknown type\n");
+                api_send(rs, 400, "unknown type\n");
                 return;
             }
             snprintf(keybufs[0], sizeof(keybufs[0]), "zone:%s:%s:%s", zn, type2str(rt), name);
@@ -970,31 +1061,36 @@ static void handle_api(int fd, SSL *ssl, int is_mgmt) {
         int d = txn_del_and_bump(zn, dkeys, nd);
         char rb[128];
         snprintf(rb, sizeof(rb), "ok: deleted %d record(s)\n", d > 0 ? d : 0);
-        api_send(fd, ssl, 200, rb);
+        api_send(rs, 200, rb);
         return;
     }
 
     /* Config management (mgmt only) */
     if (is_mgmt && !strcmp(path, "/config") && !strcasecmp(method, "POST")) {
-        char *bdy = strstr(buf, "\r\n\r\n");
+        const char *bdy = (const char *) rq->body;
         if (!bdy) {
-            api_send(fd, ssl, 400, "no body\n");
+            api_send(rs, 400, "no body\n");
             return;
         }
-        bdy += 4;
         char cfgkey[128] = {0}, cfgval[4096] = {0};
         qs_get(bdy, "key", cfgkey, sizeof(cfgkey));
         qs_get(bdy, "value", cfgval, sizeof(cfgval));
         if (!cfgkey[0]) {
-            api_send(fd, ssl, 400, "missing key\n");
+            api_send(rs, 400, "missing key\n");
             return;
         }
         char fullkey[160];
         snprintf(fullkey, sizeof(fullkey), "config:%s", cfgkey);
         vk_set(fullkey, cfgval, 0);
         char rb[320];
-        snprintf(rb, sizeof(rb), "ok: config:%s updated (dnsd applies it live)\n", cfgkey);
-        api_send(fd, ssl, 200, rb);
+        /* apid's own ports are bound before it drops privileges */
+        int restart = !strcmp(cfgkey, "http_port") || !strcmp(cfgkey, "https_port") ||
+                      !strcmp(cfgkey, "http1_port") || !strcmp(cfgkey, "doh_tls_port") ||
+                      !strcmp(cfgkey, "doh_backend") || !strcmp(cfgkey, "doh_resolver_port") ||
+                      !strcmp(cfgkey, "doh_max_conns");
+        snprintf(rb, sizeof(rb), "ok: config:%s updated (%s)\n", cfgkey,
+                 restart ? "restart apid" : "dnsd applies it live");
+        api_send(rs, 200, rb);
         return;
     }
 
@@ -1019,23 +1115,22 @@ static void handle_api(int fd, SSL *ssl, int is_mgmt) {
         } else
             snprintf(body + bp, sizeof(body) - bp, "valkey unavailable\n");
         pthread_mutex_unlock(&g_vk_mutex);
-        api_send(fd, ssl, 200, body);
+        api_send(rs, 200, body);
         return;
     }
     if (is_mgmt && !strcasecmp(method, "POST") && !strcmp(path, "/zone/add")) {
-        char *bdy = strstr(buf, "\r\n\r\n");
+        const char *bdy = (const char *) rq->body;
         if (!bdy) {
-            api_send(fd, ssl, 400, "no body\n");
+            api_send(rs, 400, "no body\n");
             return;
         }
-        bdy += 4;
         char zn[256] = {0}, zmn[320] = {0}, zrn[320] = {0};
         qs_get(bdy, "name", zn, sizeof(zn));
         strlower(zn);
         qs_get(bdy, "mname", zmn, sizeof(zmn));
         qs_get(bdy, "rname", zrn, sizeof(zrn));
         if (!zn[0]) {
-            api_send(fd, ssl, 400, "name required\n");
+            api_send(rs, 400, "name required\n");
             return;
         }
         if (!zmn[0]) {
@@ -1052,31 +1147,30 @@ static void handle_api(int fd, SSL *ssl, int is_mgmt) {
         dns_log(LOG_NOTICE, "[Zone] Added %s (dnsd loads the zone table live)\n", zn);
         char rb[320];
         snprintf(rb, sizeof(rb), "ok: zone %s added\n", zn);
-        api_send(fd, ssl, 201, rb);
+        api_send(rs, 201, rb);
         return;
     }
     if (is_mgmt && !strcasecmp(method, "POST") && !strcmp(path, "/zone/del")) {
-        char *bdy = strstr(buf, "\r\n\r\n");
+        const char *bdy = (const char *) rq->body;
         if (!bdy) {
-            api_send(fd, ssl, 400, "no body\n");
+            api_send(rs, 400, "no body\n");
             return;
         }
-        bdy += 4;
         char zn[256] = {0};
         qs_get(bdy, "name", zn, sizeof(zn));
         strlower(zn);
         if (!zn[0]) {
-            api_send(fd, ssl, 400, "name required\n");
+            api_send(rs, 400, "name required\n");
             return;
         }
         char zkey[300];
         snprintf(zkey, sizeof(zkey), "zone_table:%s", zn);
         if (!vk_del(zkey)) {
-            api_send(fd, ssl, 404, "zone not found\n");
+            api_send(rs, 404, "zone not found\n");
             return;
         }
         dns_log(LOG_NOTICE, "[Zone] Deleted %s\n", zn);
-        api_send(fd, ssl, 200, "ok\n");
+        api_send(rs, 200, "ok\n");
         return;
     }
 
@@ -1085,19 +1179,18 @@ static void handle_api(int fd, SSL *ssl, int is_mgmt) {
      *         cohost (1=co-host subzone default, 0=write NS for delegation),
      *         delegate_to (NS target FQDN, only when cohost=0). */
     if (is_mgmt && !strcasecmp(method, "POST") && !strcmp(path, "/reverse/classless")) {
-        char *bdy = strstr(buf, "\r\n\r\n");
+        const char *bdy = (const char *) rq->body;
         if (!bdy) {
-            api_send(fd, ssl, 400, "no body\n");
+            api_send(rs, 400, "no body\n");
             return;
         }
-        bdy += 4;
         char cidr_s[64] = {0}, delim_s[4] = {0}, cohost_s[4] = {0}, delegate_s[256] = {0};
         qs_get(bdy, "cidr", cidr_s, sizeof(cidr_s));
         qs_get(bdy, "delimiter", delim_s, sizeof(delim_s));
         qs_get(bdy, "cohost", cohost_s, sizeof(cohost_s));
         qs_get(bdy, "delegate_to", delegate_s, sizeof(delegate_s));
         if (!cidr_s[0]) {
-            api_send(fd, ssl, 400, "missing cidr\n");
+            api_send(rs, 400, "missing cidr\n");
             return;
         }
         /* Parse cidr: split on '/' */
@@ -1108,7 +1201,7 @@ static void handle_api(int fd, SSL *ssl, int is_mgmt) {
             safe_strcpy(tmp, cidr_s, sizeof(tmp));
             char *slash = strchr(tmp, '/');
             if (!slash) {
-                api_send(fd, ssl, 400, "cidr must include prefix length (e.g. 192.0.2.0/27)\n");
+                api_send(rs, 400, "cidr must include prefix length (e.g. 192.0.2.0/27)\n");
                 return;
             }
             *slash = '\0';
@@ -1116,18 +1209,18 @@ static void handle_api(int fd, SSL *ssl, int is_mgmt) {
             prefixlen = atoi(slash + 1);
         }
         if (prefixlen < 25 || prefixlen > 31) {
-            api_send(fd, ssl, 400, "cidr prefix length must be 25-31 (classless /24 sub-block)\n");
+            api_send(rs, 400, "cidr prefix length must be 25-31 (classless /24 sub-block)\n");
             return;
         }
         struct in_addr addr4;
         if (inet_pton(AF_INET, ip_s, &addr4) != 1) {
-            api_send(fd, ssl, 400, "invalid IPv4 address in cidr\n");
+            api_send(rs, 400, "invalid IPv4 address in cidr\n");
             return;
         }
         uint32_t ip32 = ntohl(addr4.s_addr);
         uint32_t mask = (uint32_t) (0xFFFFFFFFu << (32 - prefixlen));
         if ((ip32 & ~mask) != 0) {
-            api_send(fd, ssl, 400, "cidr host bits are not zero (use the network address)\n");
+            api_send(rs, 400, "cidr host bits are not zero (use the network address)\n");
             return;
         }
         /* Octets */
@@ -1152,7 +1245,7 @@ static void handle_api(int fd, SSL *ssl, int is_mgmt) {
             char err[256];
             snprintf(err, sizeof(err),
                      "no authoritative zone for %s — create it first with /zone/add\n", rev24);
-            api_send(fd, ssl, 400, err);
+            api_send(rs, 400, err);
             return;
         }
         /* Write one CNAME per address in the block (in the /24 zone), plus the
@@ -1171,7 +1264,7 @@ static void handle_api(int fd, SSL *ssl, int is_mgmt) {
         pthread_mutex_lock(&g_vk_mutex);
         if (vkc_ensure_to(&vk, g_valkey_host, g_valkey_port, g_valkey_pass) < 0) {
             pthread_mutex_unlock(&g_vk_mutex);
-            api_send(fd, ssl, 502, "valkey unreachable\n");
+            api_send(rs, 502, "valkey unreachable\n");
             return;
         }
         vkc_txn_t t;
@@ -1202,7 +1295,7 @@ static void handle_api(int fd, SSL *ssl, int is_mgmt) {
         pthread_mutex_unlock(&g_vk_mutex);
         free(out);
         if (!ok) {
-            api_send(fd, ssl, 502, "reverse/classless transaction failed\n");
+            api_send(rs, 502, "reverse/classless transaction failed\n");
             return;
         }
         /* Co-host: register the subzone in zone_table so dnsd serves its PTRs.
@@ -1221,7 +1314,7 @@ static void handle_api(int fd, SSL *ssl, int is_mgmt) {
         snprintf(rb, sizeof(rb), "ok: %u CNAMEs written in %s → subzone %s (%s)\n", written,
                  rev24_zone, subzone, cohost ? "co-hosted" : "delegated");
         dns_log(LOG_NOTICE, "[2317] %s", rb);
-        api_send(fd, ssl, 201, rb);
+        api_send(rs, 201, rb);
         return;
     }
 
@@ -1232,16 +1325,15 @@ static void handle_api(int fd, SSL *ssl, int is_mgmt) {
      * Params: number, service, regexp (required); order (100), pref (10),
      * flags ("u"), replacement ("."), ttl (3600) all optional. */
     if (is_mgmt && !strcasecmp(method, "POST") && !strcmp(path, "/enum/provision")) {
-        char *bdy = strstr(buf, "\r\n\r\n");
+        const char *bdy = (const char *) rq->body;
         if (!bdy) {
-            api_send(fd, ssl, 400, "no body\n");
+            api_send(rs, 400, "no body\n");
             return;
         }
-        bdy += 4;
         char apex[256] = {0};
         vk_get("config:enum_apex", apex, sizeof(apex));
         if (!apex[0]) {
-            api_send(fd, ssl, 400, "config:enum_apex is not set\n");
+            api_send(rs, 400, "config:enum_apex is not set\n");
             return;
         }
         char number[64] = {0}, order_s[16] = {0}, pref_s[16] = {0}, flags[16] = {0},
@@ -1255,7 +1347,7 @@ static void handle_api(int fd, SSL *ssl, int is_mgmt) {
         qs_get(bdy, "replacement", repl, sizeof(repl));
         qs_get(bdy, "ttl", ttl_s, sizeof(ttl_s));
         if (!number[0] || !service[0] || !regexp[0]) {
-            api_send(fd, ssl, 400, "missing number/service/regexp\n");
+            api_send(rs, 400, "missing number/service/regexp\n");
             return;
         }
         /* RFC 6116 §2.4: strip everything but digits before reversing. */
@@ -1266,13 +1358,13 @@ static void handle_api(int fd, SSL *ssl, int is_mgmt) {
                 digits[nd++] = *p;
         digits[nd] = 0;
         if (nd < 1 || nd > 15) {
-            api_send(fd, ssl, 400, "number must have 1-15 digits (E.164)\n");
+            api_send(rs, 400, "number must have 1-15 digits (E.164)\n");
             return;
         }
         /* dnsd's NAPTR parser splits regexp|replacement at the LAST '|', so
          * regexp may contain '|' but replacement (a bare DNS name) must not. */
         if (repl[0] && strchr(repl, '|')) {
-            api_send(fd, ssl, 400, "replacement must not contain '|'\n");
+            api_send(rs, 400, "replacement must not contain '|'\n");
             return;
         }
         if (!flags[0])
@@ -1299,7 +1391,7 @@ static void handle_api(int fd, SSL *ssl, int is_mgmt) {
         char zn[256];
         resolve_zone(revname, zn, sizeof(zn));
         if (!zn[0]) {
-            api_send(fd, ssl, 400,
+            api_send(rs, 400,
                      "no authoritative zone for the ENUM apex — add it with /zone/add first\n");
             return;
         }
@@ -1311,11 +1403,232 @@ static void handle_api(int fd, SSL *ssl, int is_mgmt) {
         dns_log(LOG_NOTICE, "[ENUM] provisioned %s -> %s = %s\n", number, vkey, vval);
         char rb[700];
         snprintf(rb, sizeof(rb), "ok: %s\n", vkey);
-        api_send(fd, ssl, 201, rb);
+        api_send(rs, 201, rb);
         return;
     }
 
-    api_send(fd, ssl, 404, "unknown endpoint\n");
+    api_send(rs, 404, "unknown endpoint\n");
+}
+
+/* ── HTTP/1.0 front end ──────────────────────────────────────────────────── */
+static const char *http_reason(int code) {
+    return code == 200   ? "OK"
+           : code == 201 ? "Created"
+           : code == 204 ? "No Content"
+           : code == 400 ? "Bad Request"
+           : code == 403 ? "Forbidden"
+           : code == 404 ? "Not Found"
+           : code == 405 ? "Method Not Allowed"
+           : code == 413 ? "Content Too Large"
+           : code == 414 ? "URI Too Long"
+           : code == 415 ? "Unsupported Media Type"
+           : code == 503 ? "Service Unavailable"
+           : code == 502 ? "Bad Gateway"
+           : code == 507 ? "Insufficient Storage"
+                         : "Internal Server Error";
+}
+
+static void conn_write_all(int fd, SSL *ssl, const uint8_t *p, int len) {
+    while (len > 0) {
+        int n = ssl ? SSL_write(ssl, p, len) : (int) write(fd, p, (size_t) len);
+        if (n <= 0)
+            return; /* the peer is gone or too slow: nothing to report it to */
+        p += n;
+        len -= n;
+    }
+}
+
+static void http1_write(int fd, SSL *ssl, const api_resp_t *rs) {
+    char hdr[256];
+    const char *cache = "";
+    if (!strcmp(rs->ctype, "application/dns-message"))
+        cache = pol_live_enabled() ? "Cache-Control: no-store\r\n"
+                                   : "Cache-Control: max-age=0\r\n"; /* RFC 8484 §5.1 */
+    int hl = snprintf(
+        hdr, sizeof(hdr),
+        "HTTP/1.0 %d %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n%sConnection: close\r\n\r\n",
+        rs->code, http_reason(rs->code), rs->ctype, rs->blen, cache);
+    if (hl <= 0 || hl >= (int) sizeof(hdr))
+        return;
+    uint8_t *out = malloc((size_t) hl + (size_t) rs->blen);
+    if (!out)
+        return;
+    memcpy(out, hdr, (size_t) hl);
+    if (rs->blen > 0)
+        memcpy(out + hl, rs->body, (size_t) rs->blen);
+    conn_write_all(fd, ssl, out, hl + rs->blen);
+    free(out);
+}
+
+/* Close without losing the reply just written: unread input (a request body,
+ * frames behind a GOAWAY) would otherwise turn the close into a reset. A
+ * client that keeps sending is given up on after DRAIN_SECS. */
+#define DRAIN_SECS 2
+static void drain_before_close(int fd) {
+    char sink[4096];
+    struct timeval tv = {.tv_sec = 1};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0)
+        (void) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK); /* HTTP/2 left it set */
+    shutdown(fd, SHUT_WR);
+    time_t start = time(NULL);
+    for (int i = 0; i < 32 && time(NULL) - start < DRAIN_SECS; i++)
+        if (recv(fd, sink, sizeof(sink), 0) <= 0)
+            break;
+}
+
+/* The value of header `name` within the header section, or "". */
+static void http1_header(const char *head, const char *end, const char *name, char *out,
+                         size_t outsz) {
+    size_t nl = strlen(name);
+    out[0] = 0;
+    for (const char *p = strstr(head, "\r\n"); p && p < end; p = strstr(p + 2, "\r\n")) {
+        const char *l = p + 2;
+        if (strncasecmp(l, name, nl) != 0 || l[nl] != ':')
+            continue;
+        l += nl + 1;
+        while (*l == ' ' || *l == '\t')
+            l++;
+        size_t n = strcspn(l, "\r\n");
+        if (n >= outsz)
+            n = outsz - 1;
+        memcpy(out, l, n);
+        out[n] = 0;
+        return;
+    }
+}
+
+/* One HTTP/1.0 request on an accepted connection. */
+static void http1_serve(int fd, SSL *ssl, int is_mgmt) {
+    char *buf = malloc(HTTP1_BUF);
+    if (!buf)
+        return;
+    int n = http_read_request(fd, ssl, buf, HTTP1_BUF);
+    if (n <= 0) {
+        free(buf);
+        return;
+    }
+    buf[n] = 0;
+    api_req_t rq = {.is_mgmt = is_mgmt};
+    api_resp_t rs = {0};
+    char method[8] = "";
+    char ctype[96] = "";
+    int consumed = 0;
+    char *target = NULL;
+    char *bdy = strstr(buf, "\r\n\r\n");
+    if (bdy)
+        http1_header(buf, bdy + 2, "content-type", ctype, sizeof(ctype));
+    if (sscanf(buf, "%7s %n", method, &consumed) == 1 && consumed > 0) {
+        target = buf + consumed;
+        size_t tl = strcspn(target, " \r\n");
+        if (tl == 0)
+            target = NULL;
+        else if (tl > APID_MAX_TARGET || (!target[tl] && n >= HTTP1_BUF - 1))
+            api_send(&rs, 414, "request target too long\n");
+    }
+    if (!rs.code && !target)
+        api_send(&rs, 400, "bad request\n");
+    if (!rs.code && target) {
+        char *body = bdy ? bdy + 4 : NULL;
+        target[strcspn(target, " \r\n")] = 0;
+        char *qs = strchr(target, '?');
+        if (qs)
+            *qs++ = 0;
+        rq.method = method;
+        rq.path = target;
+        rq.qs = qs ? qs : "";
+        rq.ctype = ctype;
+        if (body) {
+            rq.body = (const uint8_t *) body;
+            rq.blen = n - (int) (body - buf);
+        }
+        socklen_t pl = sizeof(rq.peer);
+        rq.have_peer = getpeername(fd, (struct sockaddr *) &rq.peer, &pl) == 0;
+        if (!api_doh_path(rq.path) && rq.blen > APID_MAX_MGMT_BODY)
+            api_send(&rs, 413, "request body too large\n");
+        else
+            api_handle(&rq, &rs);
+    }
+    if (rs.code)
+        http1_write(fd, ssl, &rs);
+    if (rs.code == 413 || rs.code == 414)
+        drain_before_close(fd);
+    api_resp_free(&rs);
+    free(buf);
+}
+
+/* ── Cleartext HTTP/2 (prior knowledge) ──────────────────────────────────── */
+static const char H2_PREFACE[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+/* Is this an HTTP/2 client? Peeks, so nghttp2 still reads the preface. Anything
+ * else is told where HTTP/1.0 lives without its request being parsed. */
+static int expect_h2_preface(int fd) {
+    char got[sizeof(H2_PREFACE) - 1];
+    time_t deadline = time(NULL) + 10;
+    for (;;) {
+        ssize_t n = recv(fd, got, sizeof(got), MSG_PEEK);
+        if (n <= 0)
+            return 0;
+        if (memcmp(got, H2_PREFACE, (size_t) n) != 0)
+            break;
+        if (n == (ssize_t) sizeof(got))
+            return 1;
+        if (time(NULL) >= deadline)
+            return 0;
+        poll(NULL, 0, 10); /* the rest is on its way */
+    }
+    static const char body[] = "this port speaks HTTP/2 (prior knowledge) only; for HTTP/1.0 "
+                               "unset config:http1_port and restart apid\n";
+    char resp[320];
+    int len = snprintf(resp, sizeof(resp),
+                       "HTTP/1.0 505 HTTP Version Not Supported\r\nContent-Type: text/plain\r\n"
+                       "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                       sizeof(body) - 1, body);
+    conn_write_all(fd, NULL, (const uint8_t *) resp, len);
+    drain_before_close(fd);
+    return 0;
+}
+
+/* A DoH token (CLAUDE-policy.md Add 6): hashed here, looked up in the active
+ * policy, and vouched for to the backend. Neither it nor its hash is logged.
+ * An unknown one is a 404, so that a revoked device fails visibly. */
+static int doh_identify(const char *token, proxy_identity_t *id, api_resp_t *rs) {
+    int code = pol_live_identify(token, id);
+    if (code == 200)
+        return 0;
+    if (code == 503)
+        dns_log(LOG_ERR, "[apid] a token was used but config:policy_token_key is not set\n");
+    api_send(rs, code,
+             code == 404   ? "unknown endpoint\n"
+             : code == 503 ? "tokens are not configured\n"
+                           : "error\n");
+    return -1;
+}
+
+static void h2_cfg(apid_h2_cfg_t *cfg) {
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->handle = api_handle;
+    cfg->pool = g_relay_pool;
+    cfg->dns_port = g_dns_port;
+    cfg->relay_timeout_ms = DNS_RELAY_TIMEOUT_MS;
+    cfg->max_dns = APID_MAX_DNS;
+    cfg->identify = doh_identify;
+    cfg->answers_private = pol_live_enabled;
+}
+
+/* The public port: its own backend, DoH and /health only. No fallback from one
+ * backend to the other — they give different answers. */
+static void h2_cfg_public(apid_h2_cfg_t *cfg) {
+    h2_cfg(cfg);
+    cfg->doh_only = 1;
+    if (g_doh_resolver) {
+        cfg->dns_port = g_doh_resolver_port;
+        cfg->relay_timeout_ms = RESOLVER_TIMEOUT_MS;
+        cfg->max_dns = RESOLVER_MAX_DNS;
+    }
+    cfg->alt_svc_port = g_doh_alt_svc_port;
+    cfg->alt_svc_host = g_doh3_adn;
 }
 
 /* ── Listeners ───────────────────────────────────────────────────────────── */
@@ -1346,15 +1659,26 @@ static int listen_on(int port) {
  * other request (including /health) for the whole 10 s read timeout. */
 static atomic_int g_apid_conns = 0;
 static int g_apid_max_conns = 128;
+/* counted apart, so public DoH cannot use up the slots an operator needs */
+static atomic_int g_doh_conns = 0;
+static int g_doh_max_conns = 1024;
+
+typedef enum {
+    LISTEN_H2C,   /* config:http_port */
+    LISTEN_HTTP1, /* config:http1_port */
+    LISTEN_HTTPS, /* config:https_port */
+    LISTEN_DOH,   /* config:doh_tls_port */
+    LISTEN_COUNT
+} listener_t;
 
 typedef struct {
     int fd;
-    int tls;
+    listener_t kind;
 } apid_conn_t;
 
-static void apid_serve_https(int cfd) {
+static void apid_serve_https(int cfd, int public_doh) {
     pthread_mutex_lock(&g_tls_mutex);
-    SSL_CTX *ctx = g_https_ctx;
+    SSL_CTX *ctx = public_doh ? g_doh_ctx : g_https_ctx;
     SSL *ssl = ctx ? SSL_new(ctx) : NULL;
     pthread_mutex_unlock(&g_tls_mutex);
     if (!ssl)
@@ -1370,28 +1694,49 @@ static void apid_serve_https(int cfd) {
     int is_mgmt = 0;
     if (peer) {
         X509_free(peer);
-        is_mgmt = (SSL_get_verify_result(ssl) == X509_V_OK);
+        is_mgmt = !public_doh && SSL_get_verify_result(ssl) == X509_V_OK;
     }
-    handle_api(cfd, ssl, is_mgmt);
+    /* No ALPN at all: not an HTTP/2 client (RFC 9113 §3.2). */
+    const unsigned char *alpn = NULL;
+    unsigned int alen = 0;
+    SSL_get0_alpn_selected(ssl, &alpn, &alen);
+    if (alen == 2) {
+        apid_h2_cfg_t cfg;
+        if (public_doh)
+            h2_cfg_public(&cfg);
+        else
+            h2_cfg(&cfg);
+        apid_h2_serve(cfd, ssl, is_mgmt, &cfg);
+    }
     SSL_shutdown(ssl);
     SSL_free(ssl);
+    if (alen == 2)
+        drain_before_close(cfd);
 }
 
 static void *apid_conn_thread(void *arg) {
     apid_conn_t c = *(apid_conn_t *) arg;
     free(arg);
-    if (c.tls)
-        apid_serve_https(c.fd);
-    else
-        handle_api(c.fd, NULL, 0);
+    if (c.kind == LISTEN_HTTPS || c.kind == LISTEN_DOH) {
+        apid_serve_https(c.fd, c.kind == LISTEN_DOH);
+    } else if (c.kind == LISTEN_HTTP1) {
+        http1_serve(c.fd, NULL, 0);
+    } else if (expect_h2_preface(c.fd)) {
+        apid_h2_cfg_t cfg;
+        h2_cfg(&cfg);
+        apid_h2_serve(c.fd, NULL, 0, &cfg);
+        drain_before_close(c.fd);
+    }
     close(c.fd);
-    atomic_fetch_sub(&g_apid_conns, 1);
+    atomic_fetch_sub(c.kind == LISTEN_DOH ? &g_doh_conns : &g_apid_conns, 1);
     return NULL;
 }
 
-static void apid_dispatch(int cfd, int tls) {
-    if (atomic_fetch_add(&g_apid_conns, 1) >= g_apid_max_conns) {
-        atomic_fetch_sub(&g_apid_conns, 1);
+static void apid_dispatch(int cfd, listener_t kind) {
+    atomic_int *count = kind == LISTEN_DOH ? &g_doh_conns : &g_apid_conns;
+    int max = kind == LISTEN_DOH ? g_doh_max_conns : g_apid_max_conns;
+    if (atomic_fetch_add(count, 1) >= max) {
+        atomic_fetch_sub(count, 1);
         close(cfd); /* over the cap: shed load rather than queue */
         return;
     }
@@ -1401,11 +1746,11 @@ static void apid_dispatch(int cfd, int tls) {
     apid_conn_t *c = malloc(sizeof(*c));
     if (!c) {
         close(cfd);
-        atomic_fetch_sub(&g_apid_conns, 1);
+        atomic_fetch_sub(count, 1);
         return;
     }
     c->fd = cfd;
-    c->tls = tls;
+    c->kind = kind;
     pthread_t tid;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
@@ -1413,40 +1758,21 @@ static void apid_dispatch(int cfd, int tls) {
     if (pthread_create(&tid, &attr, apid_conn_thread, c) != 0) {
         free(c);
         close(cfd);
-        atomic_fetch_sub(&g_apid_conns, 1);
+        atomic_fetch_sub(count, 1);
     }
     pthread_attr_destroy(&attr);
 }
 
 /* Listener sockets are bound in main() before sandbox_apply() (a port < 1024
  * needs root); the accept loops only serve them. */
-static int g_http_fd = -1;
-static int g_https_fd = -1;
+static int g_listen_fd[LISTEN_COUNT] = {-1, -1, -1, -1};
 
-static void *http_thread(void *arg) {
-    (void) arg;
-    int srv = g_http_fd;
-    if (srv < 0)
-        return NULL;
-    dns_log(LOG_NOTICE, "[apid] HTTP (DoH + DDNS) on :%d\n", g_http_port);
+static void *accept_thread(void *arg) {
+    listener_t kind = (listener_t) (intptr_t) arg;
     for (;;) {
-        int cfd = accept(srv, NULL, NULL);
+        int cfd = accept(g_listen_fd[kind], NULL, NULL);
         if (cfd >= 0)
-            apid_dispatch(cfd, 0);
-    }
-    return NULL;
-}
-
-static void *https_thread(void *arg) {
-    (void) arg;
-    int srv = g_https_fd;
-    if (srv < 0)
-        return NULL;
-    dns_log(LOG_NOTICE, "[apid] HTTPS (DoH + mgmt) on :%d\n", g_https_port);
-    for (;;) {
-        int cfd = accept(srv, NULL, NULL);
-        if (cfd >= 0)
-            apid_dispatch(cfd, 1);
+            apid_dispatch(cfd, kind);
     }
     return NULL;
 }
@@ -1464,28 +1790,103 @@ static void apply_apid_sandbox(void) {
     sandbox_config_t sb;
     sandbox_config_load(&sb, "apid", "APID", vk_get);
     sb.seccomp_default = SANDBOX_SECCOMP_AUDIT;
-    sb.extra_syscall_groups = SANDBOX_SYS_GETADDRINFO;
+    sb.extra_syscall_groups = SANDBOX_SYS_GETADDRINFO | SANDBOX_SYS_EVENTFD;
     sb.log = dns_log;
     sb.tag = "apid";
     sandbox_apply(&sb);
 }
 
 /* ── Config + main ──────────────────────────────────────────────────────── */
-static void load_config(void) {
+/* "0" or 1-65535, nothing else: atoi would turn a typo into 0 and silently
+ * disable the port. An unset key keeps the default. */
+static int load_port(const char *key, int *port) {
+    char val[64];
+    if (!vk_get(key, val, sizeof(val)) || !val[0])
+        return 0;
+    long v = 0;
+    for (const char *p = val; *p; p++) {
+        if (*p < '0' || *p > '9' || (v = v * 10 + (*p - '0')) > 65535) {
+            dns_log(LOG_ERR, "[apid] FATAL: %s '%s' is not 0 or a port number\n", key, val);
+            return -1;
+        }
+    }
+    *port = (int) v;
+    return 0;
+}
+
+/* Each port speaks one protocol, so no two may share a number, except that
+ * http1_port == http_port means "HTTP/1.0 only there". */
+static int check_ports(void) {
+    const struct {
+        const char *key;
+        int port;
+    } p[] = {{"config:http_port", g_http_port},
+             {"config:http1_port", g_http1_port},
+             {"config:https_port", g_https_port},
+             {"config:doh_tls_port", g_doh_tls_port}};
+    for (size_t i = 0; i < sizeof(p) / sizeof(p[0]); i++)
+        for (size_t j = i + 1; j < sizeof(p) / sizeof(p[0]); j++) {
+            if (!p[i].port || p[i].port != p[j].port)
+                continue;
+            if (!strcmp(p[i].key, "config:http_port") && !strcmp(p[j].key, "config:http1_port"))
+                continue;
+            dns_log(LOG_ERR, "[apid] FATAL: %s and %s are both %d\n", p[i].key, p[j].key,
+                    p[i].port);
+            return -1;
+        }
+    return 0;
+}
+
+/* The backend and what goes with it. A change needs a restart, like the ports. */
+static int load_doh_config(void) {
+    char val[64] = "";
+    if (vk_get("config:doh_backend", val, sizeof(val)) && val[0]) {
+        if (!strcmp(val, "resolverd")) {
+            g_doh_resolver = 1;
+        } else if (strcmp(val, "dnsd")) {
+            dns_log(LOG_ERR, "[apid] FATAL: config:doh_backend '%s' is not dnsd or resolverd\n",
+                    val);
+            return -1;
+        }
+    }
+    if (load_port("config:doh_resolver_port", &g_doh_resolver_port) != 0)
+        return -1;
+    if (vk_get("config:doh_max_conns", val, sizeof(val)) && val[0] && atoi(val) > 0)
+        g_doh_max_conns = atoi(val);
+    /* The same service over HTTP/3 (CLAUDE-DoH3.md D4): only with the same
+     * backend, so only with resolverd. */
+    int port = 8444;
+    char enabled[8] = "";
+    vk_get("config:doh3_enabled", enabled, sizeof(enabled));
+    vk_get("config:doh3_adn", g_doh3_adn, sizeof(g_doh3_adn));
+    if (load_port("config:doh3_port", &port) != 0)
+        return -1;
+    if (g_doh_resolver && !strcmp(enabled, "1") && g_doh3_adn[0])
+        g_doh_alt_svc_port = port;
+    return 0;
+}
+
+static int load_config(void) {
     safe_strcpy(g_valkey_host, cfgenv("DNS_VALKEY_HOST", "127.0.0.1"), sizeof(g_valkey_host));
     g_valkey_port = atoi(cfgenv("DNS_VALKEY_PORT", "6379"));
     safe_strcpy(g_valkey_pass, cfgenv("DNS_VALKEY_PASSWORD", ""), sizeof(g_valkey_pass));
     char val[64];
-    if (vk_get("config:http_port", val, sizeof(val)) && val[0])
-        g_http_port = atoi(val);
-    if (vk_get("config:https_port", val, sizeof(val)) && val[0])
-        g_https_port = atoi(val);
+    if (load_port("config:http_port", &g_http_port) != 0 ||
+        load_port("config:http1_port", &g_http1_port) != 0 ||
+        load_port("config:https_port", &g_https_port) != 0 ||
+        load_port("config:doh_tls_port", &g_doh_tls_port) != 0)
+        return -1;
+    if (g_http1_port < 0)
+        g_http1_port = g_http_port;
+    if (check_ports() != 0 || load_doh_config() != 0)
+        return -1;
     if (vk_get("config:dns_port", val, sizeof(val)) && val[0])
         g_dns_port = atoi(val);
     if (vk_get("config:apid_max_conns", val, sizeof(val)) && val[0] && atoi(val) > 0)
         g_apid_max_conns = atoi(val);
     vk_get("config:mtls_ca_pem", g_mtls_ca_pem, sizeof(g_mtls_ca_pem));
     tls_material_load();
+    return 0;
 }
 
 /* ADR-003 schema-version gate. apid is part of the control plane but NOT the
@@ -1523,21 +1924,55 @@ int main(int argc, char **argv) {
     OpenSSL_add_all_algorithms();
     SSL_load_error_strings();
     signal(SIGPIPE, SIG_IGN);
-    load_config();
-    if (schema_gate() != 0)
+    if (load_config() != 0 || schema_gate() != 0)
         return 1;
     tls_reload();
-    dns_log(LOG_NOTICE, "[apid] Starting: HTTP :%d, HTTPS :%d, dnsd at 127.0.0.1:%d\n", g_http_port,
-            g_https_port, g_dns_port);
-    g_http_fd = listen_on(g_http_port);
-    g_https_fd = listen_on(g_https_port);
-    if (g_http_fd < 0 && g_https_fd < 0) {
+    int ports[LISTEN_COUNT];
+    ports[LISTEN_H2C] = g_http_port == g_http1_port ? 0 : g_http_port;
+    ports[LISTEN_HTTP1] = g_http1_port;
+    ports[LISTEN_HTTPS] = g_https_port;
+    ports[LISTEN_DOH] = g_doh_tls_port;
+    static const char *what[LISTEN_COUNT] = {
+        "HTTP/2 cleartext (DoH + DDNS)", "HTTP/1.0 cleartext (DoH + DDNS)",
+        "HTTP/2 over TLS (DoH + mgmt)", "HTTP/2 over TLS (public DoH)"};
+    dns_log(LOG_NOTICE, "[apid] Starting: dnsd at 127.0.0.1:%d\n", g_dns_port);
+    int bound = 0;
+    for (int i = 0; i < LISTEN_COUNT; i++) {
+        if (!ports[i]) {
+            dns_log(LOG_NOTICE, "[apid] %s: off\n", what[i]);
+            continue;
+        }
+        g_listen_fd[i] = listen_on(ports[i]);
+        if (g_listen_fd[i] >= 0) {
+            dns_log(LOG_NOTICE, "[apid] %s on :%d\n", what[i], ports[i]);
+            bound++;
+        } else if (i == LISTEN_HTTP1 || i == LISTEN_DOH) {
+            /* a silently missing port is worse than a failed start */
+            dns_log(LOG_ERR, "[apid] FATAL: %s :%d cannot be bound\n", what[i], ports[i]);
+            return 1;
+        }
+    }
+    if (!bound) {
         dns_log(LOG_ERR, "[apid] FATAL: no listener could be bound\n");
         return 1;
     }
+    if (g_doh_tls_port)
+        dns_log(LOG_NOTICE, "[apid] public DoH answers from %s on 127.0.0.1:%d\n",
+                g_doh_resolver ? "resolverd" : "dnsd",
+                g_doh_resolver ? g_doh_resolver_port : g_dns_port);
     /* Every thread starts after this, so all of them run confined. */
     apply_apid_sandbox();
-    pthread_t t1, t2, t3;
+    /* The active policy, for the DoH tokens it names; apid judges no query. */
+    static const char *const policy_daemon = "apid";
+    pol_live_cfg_t pc = {policy_daemon, g_valkey_host, g_valkey_port,
+                         g_valkey_pass, dns_log,       1 /* lookup_only */};
+    pol_live_start(&pc);
+    g_relay_pool = relay_pool_new(RELAY_WORKERS, RELAY_QUEUE);
+    if (!g_relay_pool) {
+        dns_log(LOG_ERR, "[apid] FATAL: cannot start the relay workers\n");
+        return 1;
+    }
+    pthread_t t3;
     static keyspace_watch_config_t kcfg;
     memset(&kcfg, 0, sizeof(kcfg));
     kcfg.host = g_valkey_host;
@@ -1553,13 +1988,17 @@ int main(int argc, char **argv) {
     kcfg.tag = "apid";
     if (pthread_create(&t3, NULL, keyspace_watch_loop, &kcfg) == 0)
         pthread_detach(t3);
-    if (pthread_create(&t2, NULL, https_thread, NULL) == 0)
-        pthread_detach(t2);
-    if (g_http_fd >= 0)
-        http_thread(NULL); /* plain-HTTP accept loop runs in main */
-    else
-        for (;;)
-            pause(); /* HTTPS-only: keep the process (and its threads) alive */
-    (void) t1;
+    for (int i = 0; i < LISTEN_COUNT; i++) {
+        pthread_t tid;
+        if (g_listen_fd[i] < 0)
+            continue;
+        if (pthread_create(&tid, NULL, accept_thread, (void *) (intptr_t) i) != 0) {
+            dns_log(LOG_ERR, "[apid] FATAL: cannot start a listener thread\n");
+            return 1;
+        }
+        pthread_detach(tid);
+    }
+    for (;;)
+        pause(); /* the accept and watcher threads do the work */
     return 0;
 }

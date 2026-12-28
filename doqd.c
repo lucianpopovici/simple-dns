@@ -25,6 +25,9 @@
  *   config:doq_port             UDP listen port (default 8853 in dev; 853 in prod)
  *   config:doq_dns_port         dnsd's loopback DNS port (default 5353 in dev)
  *   config:doq_max_conns        in-flight connection cap (default 1024)
+ *   config:doq_max_streams      streams being answered, all connections
+ *                               together (default 2048)
+ * Listens on IPv4 and IPv6, one socket each.
  * TLS material: cert:current (written by certd), falling back to
  * config:tls_cert_pem/config:tls_key_pem — same contract as dnsd/apid.
  */
@@ -51,6 +54,7 @@
 #include <openssl/quic.h>
 
 #include "dns_wire.h"
+#include "quic_srv.h"
 #include "sandbox.h"
 
 #define MAX_PEM 65536
@@ -64,6 +68,11 @@
 #define DOQ_REQUEST_CANCELLED 0x3
 #define DOQ_EXCESSIVE_LOAD 0x4
 #define DOQ_ERROR_UNSPECIFIED 0x5
+
+#define DOQ_MAX_STREAMS_PER_CONN 16 /* answered in parallel (RFC 9250 §5.6) */
+#define DOQ_MAX_STREAMS_DEFAULT 2048
+#define DOQ_STREAM_READ_MS 5000 /* from accept; not restarted by each byte */
+#define DOQ_STREAM_WRITE_MS 5000
 
 /* ── Logging ─────────────────────────────────────────────────────────────── */
 static void dns_log(int level, const char *fmt, ...) {
@@ -92,7 +101,9 @@ static int g_doq_max_conns = 1024;
 static char g_tls_cert_pem[MAX_PEM] = "";
 static char g_tls_key_pem[MAX_PEM] = "";
 static SSL_CTX *g_doq_ctx = NULL;
-static pthread_mutex_t g_tls_mutex = PTHREAD_MUTEX_INITIALIZER;
+static quic_cert_slot_t g_cert = QUIC_CERT_SLOT_INIT;
+static int g_doq_max_streams = DOQ_MAX_STREAMS_DEFAULT;
+static int g_stream_count = 0; /* guarded by g_conn_count_mutex */
 static pthread_mutex_t g_conn_count_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int g_conn_count = 0;
 
@@ -147,103 +158,10 @@ static int doq_frame_next(const uint8_t *buf, int len, const uint8_t **msg, int 
     return 0;
 }
 
-/* ── TLS: QUIC-method SSL_CTX from cert:current ───────────────────────────
- * Deliberately NOT shared with libdnswire's tls_server_ctx_from_pem: that
- * function is TLS_server_method()-only and is linked by every daemon,
- * including ones that must keep building against OpenSSL 3.0+. Making it
- * QUIC-aware would need an unconditional `#include <openssl/quic.h>` in
- * dns_wire.c, which doesn't exist before OpenSSL 3.2 — that would silently
- * break the OpenSSL-3.0/3.1 build for dnsd/apid/certd/resolverd to serve
- * this one QUIC-only sidecar. The X.509/EVP_PKEY loading logic below is
- * otherwise identical; the QUIC method and ALPN token are the only real
- * difference, so a small doqd-local duplicate is the correct boundary, not
- * a shortcut. */
-static int doq_alpn_select_cb(SSL *ssl, const unsigned char **out, unsigned char *outlen,
-                              const unsigned char *in, unsigned int inlen, void *arg) {
-    (void) ssl;
-    (void) arg;
-    static const unsigned char doq_proto[] = {3, 'd', 'o', 'q'};
-    if (SSL_select_next_proto((unsigned char **) out, outlen, doq_proto, sizeof(doq_proto), in,
-                              inlen) != OPENSSL_NPN_NEGOTIATED)
-        return SSL_TLSEXT_ERR_NOACK;
-    return SSL_TLSEXT_ERR_OK;
-}
-
-/* Create the QUIC server SSL_CTX's *fixed* configuration — ALPN callback and
- * concurrency-model domain flags — once, ever, at startup. Deliberately
- * carries no certificate yet; see quic_ctx_load_cert() below for why. */
-static SSL_CTX *quic_ctx_new_base(void) {
-    SSL_CTX *ctx = SSL_CTX_new(OSSL_QUIC_server_method());
-    if (!ctx)
-        return NULL;
-    SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
-    SSL_CTX_set_alpn_select_cb(ctx, doq_alpn_select_cb, NULL);
-    /* Contentive Concurrency Model + explicit reliable blocking I/O: every
-     * worker thread here spends its idle time blocked in
-     * SSL_accept_stream/SSL_read_ex, so a QUIC domain that allows different
-     * stream/connection SSL objects to be safely used concurrently from
-     * different threads is required (openssl-quic-concurrency(7)) — the
-     * legacy default (no explicit domain flags) is documented as unreliable
-     * for multi-threaded use. NOTE: SSL_DOMAIN_FLAG_THREAD_ASSISTED (which
-     * implies MULTI_THREAD+BLOCKING and additionally runs a background
-     * assist thread for QUIC timer events) was tried first per the man
-     * page's own recommendation, but empirically made SSL_accept_connection
-     * return NULL immediately instead of blocking, on this OpenSSL 3.5.7
-     * build — verified via a minimal standalone repro before landing this.
-     * The explicit MULTI_THREAD|BLOCKING combination (without the assist
-     * thread) blocks correctly; our worker-per-connection architecture is
-     * always blocked in a QUIC call when idle, so we don't need an assist
-     * thread to service timers between calls the way a callback-driven
-     * application would. */
-    if (SSL_CTX_set_domain_flags(ctx, SSL_DOMAIN_FLAG_MULTI_THREAD | SSL_DOMAIN_FLAG_BLOCKING) !=
-        1) {
-        SSL_CTX_free(ctx);
-        return NULL;
-    }
-    return ctx;
-}
-
-/* Load (or reload) certificate + key material onto an *existing* SSL_CTX.
- * Deliberately mutates ctx in place rather than building a fresh SSL_CTX and
- * swapping a global pointer, the way dnsd's/apid's TLS reload does: the QUIC
- * listener (SSL_new_listener) takes its own long-lived reference to the ctx
- * at creation time and is never recreated, so swapping which SSL_CTX* a
- * global variable happens to point to would not reach it — the already-
- * running listener would keep serving the stale certificate forever. In
- * place mutation of the one ctx the listener actually holds is how a cert
- * rotation reaches it. Returns 1 on success, 0 on any load/parse failure
- * (caller must treat that as "keep the previous certificate", not a crash —
- * an update that fails to parse must never take a working listener down). */
-static int quic_ctx_load_cert(SSL_CTX *ctx, const char *cert_pem, const char *key_pem) {
-    if (!cert_pem || !cert_pem[0] || !key_pem || !key_pem[0])
-        return 0;
-    BIO *bc = BIO_new_mem_buf(cert_pem, -1);
-    X509 *cert = PEM_read_bio_X509_AUX(bc, NULL, NULL, NULL);
-    if (!cert) {
-        BIO_free(bc);
-        return 0;
-    }
-    if (SSL_CTX_use_certificate(ctx, cert) != 1) {
-        X509_free(cert);
-        BIO_free(bc);
-        return 0;
-    }
-    X509_free(cert);
-    X509 *chain_ca;
-    while ((chain_ca = PEM_read_bio_X509(bc, NULL, NULL, NULL)) != NULL)
-        SSL_CTX_add_extra_chain_cert(ctx, chain_ca);
-    BIO_free(bc);
-    BIO *bk = BIO_new_mem_buf(key_pem, -1);
-    EVP_PKEY *pkey = PEM_read_bio_PrivateKey(bk, NULL, NULL, NULL);
-    BIO_free(bk);
-    if (!pkey)
-        return 0;
-    int ok = SSL_CTX_use_PrivateKey(ctx, pkey) == 1;
-    EVP_PKEY_free(pkey);
-    if (!ok || !SSL_CTX_check_private_key(ctx))
-        return 0;
-    return 1;
-}
+/* ── TLS: the QUIC context and its certificate come from quic_srv.c ──────
+ * Not shared with libdnswire's tls_server_ctx_from_pem, which every daemon
+ * links, including those built against OpenSSL 3.0. */
+static const unsigned char DOQ_ALPN[] = {3, 'd', 'o', 'q'};
 
 /* Load TLS material: cert:current preferred, config:tls_*_pem fallback —
  * same contract dnsd/apid use. */
@@ -264,26 +182,25 @@ static int tls_material_load(void) {
     return 0;
 }
 
-/* Reload the certificate on the one persistent QUIC SSL_CTX (creating it
- * first, on the very first call). Safe to call from the keyspace-watch
- * thread at any time after startup — see quic_ctx_load_cert's contract. */
+/* Make the published certificate the one new connections get, creating the
+ * context on the first call. Safe from the keyspace-watch thread. */
 static void tls_reload(void) {
     if (!tls_material_load()) {
-        dns_log(LOG_WARNING, "[TLS] cert:current / config:tls_*_pem unavailable — DoQ listener "
-                             "stays down until a cert is published\n");
+        dns_log(LOG_WARNING, "[TLS] cert:current / config:tls_*_pem unavailable — keeping the "
+                             "previous certificate (if any)\n");
         return;
     }
-    pthread_mutex_lock(&g_tls_mutex);
-    if (!g_doq_ctx)
-        g_doq_ctx = quic_ctx_new_base();
-    int ok = g_doq_ctx && quic_ctx_load_cert(g_doq_ctx, g_tls_cert_pem, g_tls_key_pem);
-    pthread_mutex_unlock(&g_tls_mutex);
-    if (!ok) {
-        dns_log(LOG_ERR, "[TLS] QUIC context cert load failed — keeping the previous "
+    quic_cert_t next;
+    if (!quic_cert_parse(g_tls_cert_pem, g_tls_key_pem, &next)) {
+        dns_log(LOG_ERR, "[TLS] certificate or key unusable — keeping the previous "
                          "certificate (if any)\n");
         return;
     }
-    dns_log(LOG_INFO, "[TLS] QUIC context cert (re)loaded\n");
+    quic_cert_set(&g_cert, &next);
+    if (!g_doq_ctx) /* main only: before the other threads exist */
+        g_doq_ctx = quic_srv_ctx_new(
+            DOQ_ALPN, SSL_DOMAIN_FLAG_MULTI_THREAD | SSL_DOMAIN_FLAG_BLOCKING, &g_cert);
+    dns_log(LOG_INFO, "[TLS] certificate (re)loaded\n");
 }
 
 /* Re-read the non-cert config:doq_* knobs that are safe to change without a
@@ -291,18 +208,22 @@ static void tls_reload(void) {
  * loopback forwarding port. config:doq_port is deliberately NOT reloaded
  * here — changing it would require rebinding the UDP listener socket, which
  * this simple accept-loop architecture does not support live. */
-static void doq_config_reload(void) {
+static void doq_config_set(const char *key, int *var) {
     char v[32];
-    if (vk_get("config:doq_max_conns", v, sizeof(v)) && v[0]) {
-        int n = atoi(v);
-        if (n > 0)
-            g_doq_max_conns = n;
-    }
-    if (vk_get("config:doq_dns_port", v, sizeof(v)) && v[0]) {
-        int n = atoi(v);
-        if (n > 0)
-            g_dns_port = n;
-    }
+    if (!vk_get(key, v, sizeof(v)) || !v[0])
+        return;
+    int n = atoi(v);
+    if (n <= 0)
+        return;
+    pthread_mutex_lock(&g_conn_count_mutex); /* workers read these */
+    *var = n;
+    pthread_mutex_unlock(&g_conn_count_mutex);
+}
+
+static void doq_config_reload(void) {
+    doq_config_set("config:doq_max_conns", &g_doq_max_conns);
+    doq_config_set("config:doq_max_streams", &g_doq_max_streams);
+    doq_config_set("config:doq_dns_port", &g_dns_port);
 }
 
 /* Live reload via the shared keyspace_watch_loop (dns_wire.h) — full
@@ -318,146 +239,265 @@ static void doqd_keyspace_on_key(const char *key, void *ctx) {
     (void) ctx;
     if (strstr(key, "cert:current") || strstr(key, "config:tls_"))
         tls_reload();
-    else if (strstr(key, "config:doq_max_conns") || strstr(key, "config:doq_dns_port"))
+    else if (strstr(key, "config:doq_max_conns") || strstr(key, "config:doq_max_streams") ||
+             strstr(key, "config:doq_dns_port"))
         doq_config_reload();
 }
 
 /* ── Per-stream / per-connection handling ─────────────────────────────────
  * One DNS exchange per client-initiated bidirectional QUIC stream (RFC 9250
- * §4.2): read to the client's FIN, validate framing (doq_frame_next), fail
- * closed on anything malformed (reset the stream, never forward a partial/
- * extra message), otherwise forward to dnsd and relay the answer back. */
-static void doq_handle_stream(SSL *stream, const struct sockaddr *peer) {
-    int stype = SSL_get_stream_type(stream);
-    if (stype != SSL_STREAM_TYPE_BIDI) {
-        /* RFC 9250 §4.2: unidirectional streams are reserved. A peer that
-         * sends DNS on one gets the whole connection closed, not just the
-         * stream — treat it as a protocol violation, not a one-off. */
-        SSL *conn = SSL_get0_connection(stream);
-        SSL_SHUTDOWN_EX_ARGS args = {.quic_error_code = DOQ_PROTOCOL_ERROR,
-                                     .quic_reason = "unidirectional stream not permitted"};
-        if (conn)
-            SSL_shutdown_ex(conn, SSL_SHUTDOWN_FLAG_RAPID, &args, sizeof(args));
-        SSL_free(stream);
-        return;
-    }
+ * §4.2), each on its own thread so that a slow one delays no other: read to
+ * the client's FIN within DOQ_STREAM_READ_MS, validate, forward to dnsd and
+ * relay the answer back. */
 
-    static const int max_buf = 2 + DOQ_MAX_MSG;
-    uint8_t *buf = malloc((size_t) max_buf);
-    if (!buf) {
-        SSL_STREAM_RESET_ARGS rargs = {.quic_error_code = DOQ_INTERNAL_ERROR};
-        SSL_stream_reset(stream, &rargs, sizeof(rargs));
-        SSL_free(stream);
-        return;
-    }
-    int total = 0;
-    int proto_err = 0;
-    for (;;) {
-        size_t got = 0;
-        int r = SSL_read_ex(stream, buf + total, (size_t) (max_buf - total), &got);
-        if (r <= 0) {
-            int err = SSL_get_error(stream, r);
-            if (err != SSL_ERROR_ZERO_RETURN)
-                proto_err = 1; /* anything but a clean FIN is fail-closed */
-            break;
-        }
-        total += (int) got;
-        if (total >= max_buf) {
-            proto_err = 1; /* oversized — bigger than any real DNS message */
-            break;
-        }
-    }
-
-    const uint8_t *msg = NULL;
-    int msglen = 0;
-    if (!proto_err && doq_frame_next(buf, total, &msg, &msglen) < 0)
-        proto_err = 1;
-
-    if (proto_err) {
-        SSL_STREAM_RESET_ARGS rargs = {.quic_error_code = DOQ_PROTOCOL_ERROR};
-        SSL_stream_reset(stream, &rargs, sizeof(rargs));
-        free(buf);
-        SSL_free(stream);
-        return;
-    }
-
-    uint8_t resp[DOQ_MAX_MSG];
-    /* PROXY v2 header carries the QUIC peer so dnsd judges the real DoQ client
-     * (CSA-AUTH-006); relay shared with apid in libdnswire. */
-    int rlen = dns_relay_loopback(g_dns_port, peer, msg, msglen, resp, (int) sizeof(resp));
-    free(buf);
-    if (rlen < 0) {
-        SSL_STREAM_RESET_ARGS rargs = {.quic_error_code = DOQ_INTERNAL_ERROR};
-        SSL_stream_reset(stream, &rargs, sizeof(rargs));
-        SSL_free(stream);
-        return;
-    }
-
-    uint8_t lp[2] = {(uint8_t) (rlen >> 8), (uint8_t) (rlen & 0xFF)};
-    size_t wrote = 0;
-    if (SSL_write_ex(stream, lp, 2, &wrote) == 1 && wrote == 2) {
-        SSL_write_ex(stream, resp, (size_t) rlen, &wrote);
-    }
-    SSL_stream_conclude(stream, 0); /* FIN our send side */
-    SSL_free(stream);
+/* RFC 9250 §4.2.1: the Message ID on DoQ is 0. msg holds at least 12 octets
+ * (doq_frame_next). */
+static int doq_id_ok(const uint8_t *msg) {
+    return msg[0] == 0 && msg[1] == 0;
 }
 
-/* One detached thread per accepted connection (same model as dnsd's
- * dot_thread). Streams within a connection are handled sequentially —
- * simple and correct for an authoritative server; fanning out per-stream is
- * a later optimisation, not a correctness requirement (RFC 9250 doesn't
- * order streams, and OpenSSL's CCM/TACM concurrency model would allow it
- * without any protocol-level change). */
-/* The QUIC peer's address as a sockaddr (0 on failure). */
-static int doq_peer_sockaddr(SSL *conn, struct sockaddr_storage *ss) {
-    memset(ss, 0, sizeof(*ss));
-    BIO_ADDR *ba = BIO_ADDR_new();
-    if (!ba)
+static long doq_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Wait for events on a stream until the deadline; 0 once it has passed. */
+static int doq_wait(SSL *stream, uint64_t events, long deadline) {
+    long left = deadline - doq_now_ms();
+    if (left <= 0)
         return 0;
-    int ok = 0;
-    if (SSL_get_peer_addr(conn, ba) == 1) {
-        int fam = BIO_ADDR_family(ba);
-        size_t alen = 0;
-        if (fam == AF_INET) {
-            struct sockaddr_in *s4 = (struct sockaddr_in *) ss;
-            alen = sizeof(s4->sin_addr);
-            if (BIO_ADDR_rawaddress(ba, &s4->sin_addr, &alen) == 1) {
-                s4->sin_family = AF_INET;
-                s4->sin_port = BIO_ADDR_rawport(ba);
-                ok = 1;
-            }
-        } else if (fam == AF_INET6) {
-            struct sockaddr_in6 *s6 = (struct sockaddr_in6 *) ss;
-            alen = sizeof(s6->sin6_addr);
-            if (BIO_ADDR_rawaddress(ba, &s6->sin6_addr, &alen) == 1) {
-                s6->sin6_family = AF_INET6;
-                s6->sin6_port = BIO_ADDR_rawport(ba);
-                ok = 1;
-            }
+    SSL_POLL_ITEM item = {.desc = SSL_as_poll_descriptor(stream),
+                          .events = events | SSL_POLL_EVENT_ER};
+    struct timeval tv = {.tv_sec = left / 1000, .tv_usec = (left % 1000) * 1000};
+    size_t ready = 0;
+    return SSL_poll(&item, 1, sizeof(item), &tv, 0, &ready);
+}
+
+static void doq_reset(SSL *stream, uint64_t code) {
+    SSL_STREAM_RESET_ARGS args = {.quic_error_code = code};
+    SSL_stream_reset(stream, &args, sizeof(args));
+    SSL_handle_events(stream); /* send it now: a reset is otherwise only queued */
+}
+
+/* RFC 9250 §4.3: a protocol error closes the whole connection. */
+static void doq_protocol_error(SSL *stream, const char *why) {
+    SSL *conn = SSL_get0_connection(stream);
+    SSL_SHUTDOWN_EX_ARGS args = {.quic_error_code = DOQ_PROTOCOL_ERROR, .quic_reason = why};
+    if (conn)
+        SSL_shutdown_ex(conn, SSL_SHUTDOWN_FLAG_RAPID, &args, sizeof(args));
+}
+
+typedef enum { DOQ_READ_FIN, DOQ_READ_GONE, DOQ_READ_LATE, DOQ_READ_TOO_BIG } doq_read_t;
+
+static doq_read_t doq_read_query(SSL *stream, uint8_t *buf, int max, int *total) {
+    long deadline = doq_now_ms() + DOQ_STREAM_READ_MS;
+    *total = 0;
+    for (;;) {
+        /* checked here too, so that a trickle cannot outrun the deadline */
+        if (doq_now_ms() >= deadline)
+            return DOQ_READ_LATE;
+        size_t got = 0;
+        ERR_clear_error();
+        int r = SSL_read_ex(stream, buf + *total, (size_t) (max - *total), &got);
+        if (r > 0) {
+            *total += (int) got;
+            if (*total >= max)
+                return DOQ_READ_TOO_BIG;
+            continue;
         }
+        int err = SSL_get_error(stream, r);
+        if (err == SSL_ERROR_ZERO_RETURN)
+            return DOQ_READ_FIN;
+        if (err != SSL_ERROR_WANT_READ)
+            return DOQ_READ_GONE; /* reset by the client, or no connection */
+        if (!doq_wait(stream, SSL_POLL_EVENT_R, deadline))
+            return DOQ_READ_LATE;
     }
-    BIO_ADDR_free(ba);
+}
+
+/* Write all of buf on a non-blocking stream; 0 if the client will not take it
+ * in time. */
+static int doq_write_all(SSL *stream, const uint8_t *buf, size_t len) {
+    long deadline = doq_now_ms() + DOQ_STREAM_WRITE_MS;
+    for (;;) {
+        size_t wrote = 0;
+        ERR_clear_error();
+        int r = SSL_write_ex(stream, buf, len, &wrote);
+        if (r > 0)
+            return wrote == len;
+        if (SSL_get_error(stream, r) != SSL_ERROR_WANT_WRITE ||
+            !doq_wait(stream, SSL_POLL_EVENT_W, deadline))
+            return 0;
+    }
+}
+
+/* Answer one stream. The caller frees it. */
+static void doq_handle_stream(SSL *stream, const struct sockaddr *peer) {
+    if (SSL_get_stream_type(stream) != SSL_STREAM_TYPE_BIDI) {
+        /* RFC 9250 §4.2: unidirectional streams are reserved. */
+        doq_protocol_error(stream, "unidirectional stream not permitted");
+        return;
+    }
+    if (SSL_set_blocking_mode(stream, 0) != 1) {
+        doq_reset(stream, DOQ_INTERNAL_ERROR);
+        return;
+    }
+    static const int max_buf = 2 + DOQ_MAX_MSG;
+    uint8_t *buf = malloc((size_t) max_buf);
+    uint8_t *out = malloc((size_t) max_buf);
+    if (!buf || !out) {
+        doq_reset(stream, DOQ_INTERNAL_ERROR);
+        goto done;
+    }
+    int total = 0;
+    const uint8_t *msg = NULL;
+    int msglen = 0;
+    switch (doq_read_query(stream, buf, max_buf, &total)) {
+        case DOQ_READ_FIN:
+            break;
+        case DOQ_READ_LATE:
+            doq_reset(stream, DOQ_REQUEST_CANCELLED);
+            goto done;
+        case DOQ_READ_TOO_BIG:
+            doq_protocol_error(stream, "message too large");
+            goto done;
+        default:
+            goto done;
+    }
+    if (doq_frame_next(buf, total, &msg, &msglen) < 0) {
+        doq_protocol_error(stream, "bad framing");
+        goto done;
+    }
+    if (!doq_id_ok(msg)) {
+        doq_protocol_error(stream, "message ID is not 0");
+        goto done;
+    }
+    /* PROXY v2 header carries the QUIC peer so dnsd judges the real DoQ client
+     * (CSA-AUTH-006); relay shared with apid in libdnswire. */
+    pthread_mutex_lock(&g_conn_count_mutex);
+    int dns_port = g_dns_port;
+    pthread_mutex_unlock(&g_conn_count_mutex);
+    int rlen = dns_relay_loopback(dns_port, peer, msg, msglen, out + 2, DOQ_MAX_MSG);
+    if (rlen < 0) {
+        doq_reset(stream, DOQ_INTERNAL_ERROR);
+        goto done;
+    }
+    out[0] = (uint8_t) (rlen >> 8);
+    out[1] = (uint8_t) (rlen & 0xFF);
+    if (!doq_write_all(stream, out, (size_t) rlen + 2)) {
+        doq_reset(stream, DOQ_REQUEST_CANCELLED);
+        goto done;
+    }
+    SSL_stream_conclude(stream, 0); /* FIN our send side */
+done:
+    free(buf);
+    free(out);
+}
+
+/* What a connection's stream workers share; lives on its thread's stack, which
+ * waits for them before returning. */
+typedef struct {
+    struct sockaddr_storage peer;
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+    int inflight;
+} doq_conn_t;
+
+typedef struct {
+    doq_conn_t *conn;
+    SSL *stream;
+} doq_job_t;
+
+static int doq_stream_slot_take(void) {
+    pthread_mutex_lock(&g_conn_count_mutex);
+    int ok = g_stream_count < g_doq_max_streams;
+    if (ok)
+        g_stream_count++;
+    pthread_mutex_unlock(&g_conn_count_mutex);
     return ok;
 }
 
+static void doq_stream_slot_give(void) {
+    pthread_mutex_lock(&g_conn_count_mutex);
+    g_stream_count--;
+    pthread_mutex_unlock(&g_conn_count_mutex);
+}
+
+static void doq_job_done(doq_conn_t *c) {
+    doq_stream_slot_give();
+    pthread_mutex_lock(&c->mutex);
+    c->inflight--;
+    pthread_cond_signal(&c->cond);
+    pthread_mutex_unlock(&c->mutex);
+}
+
+static void *doq_stream_thread(void *arg) {
+    doq_job_t job = *(doq_job_t *) arg;
+    free(arg);
+    doq_handle_stream(job.stream, (struct sockaddr *) &job.conn->peer);
+    SSL_free(job.stream);
+    doq_job_done(job.conn);
+    return NULL;
+}
+
+/* Hand an accepted stream to its own worker, or reset it. */
+static void doq_dispatch(doq_conn_t *c, SSL *stream) {
+    if (!doq_stream_slot_take()) {
+        doq_reset(stream, DOQ_EXCESSIVE_LOAD);
+        SSL_free(stream);
+        return;
+    }
+    pthread_mutex_lock(&c->mutex);
+    c->inflight++;
+    pthread_mutex_unlock(&c->mutex);
+    doq_job_t *job = malloc(sizeof(*job));
+    pthread_t tid;
+    if (job) {
+        job->conn = c;
+        job->stream = stream;
+        if (pthread_create(&tid, NULL, doq_stream_thread, job) == 0) {
+            pthread_detach(tid);
+            return;
+        }
+        free(job);
+    }
+    dns_log(LOG_ERR, "[DoQ] failed to start stream worker\n");
+    doq_reset(stream, DOQ_INTERNAL_ERROR);
+    SSL_free(stream);
+    doq_job_done(c);
+}
+
+/* One detached thread per accepted connection (same model as dnsd's
+ * dot_thread); it accepts streams and hands each to a worker. */
 static void *doq_conn_thread(void *arg) {
     SSL *conn = arg;
     SSL_set_incoming_stream_policy(conn, SSL_INCOMING_STREAM_POLICY_ACCEPT, 0);
-    struct sockaddr_storage peer;
+    doq_conn_t c = {.mutex = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER};
     /* Fail closed: without the peer address the relay would send no PROXY v2
      * header, and dnsd would judge the client as 127.0.0.1. */
-    int have_peer = doq_peer_sockaddr(conn, &peer);
+    int have_peer = quic_peer_sockaddr(conn, &c.peer);
     if (!have_peer) {
         SSL_SHUTDOWN_EX_ARGS args = {.quic_error_code = DOQ_INTERNAL_ERROR,
                                      .quic_reason = "peer address unavailable"};
         SSL_shutdown_ex(conn, SSL_SHUTDOWN_FLAG_RAPID, &args, sizeof(args));
     }
     while (have_peer) {
+        pthread_mutex_lock(&c.mutex);
+        while (c.inflight >= DOQ_MAX_STREAMS_PER_CONN)
+            pthread_cond_wait(&c.cond, &c.mutex);
+        pthread_mutex_unlock(&c.mutex);
         SSL *stream = SSL_accept_stream(conn, 0);
         if (!stream)
             break; /* connection closed/terminated */
-        doq_handle_stream(stream, (struct sockaddr *) &peer);
+        doq_dispatch(&c, stream);
     }
+    pthread_mutex_lock(&c.mutex);
+    while (c.inflight > 0)
+        pthread_cond_wait(&c.cond, &c.mutex);
+    pthread_mutex_unlock(&c.mutex);
+    pthread_cond_destroy(&c.cond);
+    pthread_mutex_destroy(&c.mutex);
     SSL_free(conn);
     pthread_mutex_lock(&g_conn_count_mutex);
     g_conn_count--;
@@ -465,35 +505,23 @@ static void *doq_conn_thread(void *arg) {
     return NULL;
 }
 
-/* Bound in main() before sandbox_apply() (853/udp needs root); the listener
+/* Bound in main() before sandbox_apply() (853/udp needs root); a listener
  * thread only serves it. Returns the socket or -1. */
-static int doq_bind(void) {
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd < 0) {
-        dns_log(LOG_ERR, "[DoQ] socket failed: %s\n", strerror(errno));
-        return -1;
-    }
-    int opt = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-    struct sockaddr_in sa = {.sin_family = AF_INET,
-                             .sin_port = htons((uint16_t) g_doq_port),
-                             .sin_addr.s_addr = INADDR_ANY};
-    if (bind(fd, (struct sockaddr *) &sa, sizeof(sa)) < 0) {
-        dns_log(LOG_ERR, "[DoQ] bind :%d/udp failed: %s\n", g_doq_port, strerror(errno));
-        close(fd);
-        return -1;
-    }
+static int doq_bind(int family) {
+    const char *what;
+    int fd = quic_bind(family, g_doq_port, &what);
+    if (fd < 0)
+        dns_log(family == AF_INET6 ? LOG_WARNING : LOG_ERR, "[DoQ] %s %s failed (:%d/udp): %s\n",
+                family == AF_INET6 ? "IPv6" : "IPv4", what, g_doq_port, strerror(errno));
     return fd;
 }
 
 static void *doq_listen_thread(void *arg) {
     int fd = (int) (intptr_t) arg;
 
-    pthread_mutex_lock(&g_tls_mutex);
     SSL_CTX *ctx = g_doq_ctx;
     if (ctx)
         SSL_CTX_up_ref(ctx);
-    pthread_mutex_unlock(&g_tls_mutex);
     if (!ctx) {
         dns_log(LOG_ERR, "[DoQ] no TLS context yet — listener not started (waiting for a cert)\n");
         close(fd);
@@ -512,7 +540,11 @@ static void *doq_listen_thread(void *arg) {
         close(fd);
         return NULL;
     }
-    dns_log(LOG_NOTICE, "[DoQ] listening on :%d/udp (ALPN doq)\n", g_doq_port);
+    struct sockaddr_storage ss;
+    socklen_t sslen = sizeof(ss);
+    int v6 = getsockname(fd, (struct sockaddr *) &ss, &sslen) == 0 && ss.ss_family == AF_INET6;
+    dns_log(LOG_NOTICE, "[DoQ] listening on %s :%d/udp (ALPN doq)\n", v6 ? "IPv6" : "IPv4",
+            g_doq_port);
 
     for (;;) {
         ERR_clear_error();
@@ -576,6 +608,8 @@ static int load_config(void) {
         g_doq_max_conns = atoi(val);
     if (g_doq_max_conns <= 0)
         g_doq_max_conns = 1024;
+    if (vk_get("config:doq_max_streams", val, sizeof(val)) && atoi(val) > 0)
+        g_doq_max_streams = atoi(val);
     return 0;
 }
 
@@ -621,27 +655,32 @@ int main(int argc, char **argv) {
     if (schema_gate() != 0)
         return 1;
     tls_reload();
-    if (!g_doq_ctx) {
+    if (!g_doq_ctx || !quic_cert_loaded(&g_cert)) {
         dns_log(LOG_ERR, "[DoQ] no usable TLS material at startup — exiting\n");
         return 1;
     }
     dns_log(LOG_NOTICE, "[doqd] Starting: DoQ :%d/udp, dnsd at 127.0.0.1:%d\n", g_doq_port,
             g_dns_port);
-    int doq_fd = doq_bind();
+    int doq_fd = doq_bind(AF_INET);
     if (doq_fd < 0)
         return 1;
+    int doq_fd6 = doq_bind(AF_INET6); /* optional, as in dnsd */
     /* Every thread starts after this, so all of them run confined. */
     apply_doqd_sandbox();
-    pthread_t kt, lt;
+    pthread_t kt, lt, lt6;
     static keyspace_watch_config_t kcfg;
     memset(&kcfg, 0, sizeof(kcfg));
     kcfg.host = g_valkey_host;
     kcfg.port = g_valkey_port;
     kcfg.pass = g_valkey_pass;
     kcfg.db = KEYSPACE_DB;
-    static const char *prefixes[] = {"cert:current",        "config:tls_cert_pem",
-                                     "config:tls_key_pem",  "config:doq_max_conns",
-                                     "config:doq_dns_port", NULL};
+    static const char *prefixes[] = {"cert:current",
+                                     "config:tls_cert_pem",
+                                     "config:tls_key_pem",
+                                     "config:doq_max_conns",
+                                     "config:doq_max_streams",
+                                     "config:doq_dns_port",
+                                     NULL};
     kcfg.prefixes = prefixes;
     kcfg.on_reconnect = doqd_keyspace_catchup;
     kcfg.on_key = doqd_keyspace_on_key;
@@ -653,7 +692,11 @@ int main(int argc, char **argv) {
         dns_log(LOG_ERR, "[DoQ] failed to start listener thread\n");
         return 1;
     }
+    int have6 = doq_fd6 >= 0 &&
+                pthread_create(&lt6, NULL, doq_listen_thread, (void *) (intptr_t) doq_fd6) == 0;
     pthread_join(lt, NULL);
+    if (have6)
+        pthread_join(lt6, NULL);
     return 0;
 }
 #endif /* UNIT_TEST */

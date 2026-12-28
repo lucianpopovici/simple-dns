@@ -23,6 +23,8 @@
 #include <netdb.h>        /* getaddrinfo — vkc_connect_to */
 #include <arpa/inet.h>    /* inet_pton — RFC 9460 ipv4hint/ipv6hint */
 #include <openssl/evp.h>  /* nsec3_hash_raw */
+#include <openssl/hmac.h> /* relayed identity */
+#include <openssl/crypto.h>
 #include <openssl/x509.h> /* tls_server_ctx_from_pem */
 #include <openssl/pem.h>
 #include <openssl/bio.h>
@@ -37,6 +39,36 @@ void strlower(char *s) {
     for (; *s; s++)
         if (*s >= 'A' && *s <= 'Z')
             *s += 32;
+}
+
+/* RFC 8259 JSON string escape (CSA-INJ-002): quote and backslash are
+ * escaped, and every byte < 0x20, 0x7f or >= 0x80 becomes \u00XX, so the output
+ * is plain ASCII and one log record stays one line. Always NUL-terminates;
+ * truncates rather than overflows. */
+const char *json_escape(const char *in, char *out, size_t cap) {
+    size_t o = 0;
+    for (const unsigned char *p = (const unsigned char *) (in ? in : ""); *p; p++) {
+        char tmp[8] = {0};
+        const char *e = tmp;
+        if (*p == '"')
+            e = "\\\"";
+        else if (*p == '\\')
+            e = "\\\\";
+        else if (*p < 0x20 || *p >= 0x7f)
+            snprintf(tmp, sizeof(tmp), "\\u%04x", *p);
+        else {
+            tmp[0] = (char) *p;
+            tmp[1] = 0;
+        }
+        size_t el = strlen(e);
+        if (o + el + 1 > cap)
+            break;
+        memcpy(out + o, e, el);
+        o += el;
+    }
+    if (cap)
+        out[o < cap ? o : cap - 1] = 0;
+    return out;
 }
 
 int dns_name_in_suffix(const char *name, const char *suffix) {
@@ -142,9 +174,14 @@ int b64std_dec(const char *in, uint8_t *out, int olen) {
 /* RFC 8484 §4.1.1: DoH GET uses base64url (RFC 4648 §5): chars -_ instead of
  * +/, no padding. Translate to standard base64 then call b64std_dec. */
 int b64url_dec(const char *in, uint8_t *out, int olen) {
-    char tmp[4096];
-    int n = (int) strlen(in);
-    if (n >= (int) sizeof(tmp) - 4)
+    char stack[4096];
+    size_t len = strlen(in);
+    if (len > 1024 * 1024)
+        return -1;
+    int n = (int) len;
+    /* a full-size DoH GET is far past the stack buffer */
+    char *tmp = n < (int) sizeof(stack) - 4 ? stack : malloc(len + 4);
+    if (!tmp)
         return -1;
     for (int i = 0; i < n; i++) {
         char c = in[i];
@@ -158,7 +195,10 @@ int b64url_dec(const char *in, uint8_t *out, int olen) {
     while (n % 4 != 0)
         tmp[n++] = '=';
     tmp[n] = 0;
-    return b64std_dec(tmp, out, olen);
+    int r = b64std_dec(tmp, out, olen);
+    if (tmp != stack)
+        free(tmp);
+    return r;
 }
 
 static const char B64U[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -642,7 +682,58 @@ static int svcb_keyname(const char *s) {
         return SVCB_KEY_ECH;
     if (!strcasecmp(s, "ipv6hint"))
         return SVCB_KEY_IPV6HINT;
+    if (!strcasecmp(s, "dohpath"))
+        return SVCB_KEY_DOHPATH;
     return -1;
+}
+
+/* Is s well-formed UTF-8 (RFC 3629: no overlong forms, no surrogates)? */
+static int utf8_ok(const uint8_t *s, size_t n) {
+    for (size_t i = 0; i < n;) {
+        uint8_t c = s[i];
+        int len = c < 0x80 ? 1 : c >= 0xC2 && c <= 0xDF ? 2 : c >> 4 == 0xE ? 3 : 0;
+        if (!len && c >= 0xF0 && c <= 0xF4)
+            len = 4;
+        if (!len || i + (size_t) len > n)
+            return 0;
+        for (int k = 1; k < len; k++)
+            if (s[i + k] >> 6 != 2)
+                return 0;
+        if ((c == 0xE0 && s[i + 1] < 0xA0) || (c == 0xED && s[i + 1] > 0x9F) ||
+            (c == 0xF0 && s[i + 1] < 0x90) || (c == 0xF4 && s[i + 1] > 0x8F))
+            return 0;
+        i += (size_t) len;
+    }
+    return 1;
+}
+
+/* A dohpath value (RFC 9461 §5): a relative URI Template with a "dns"
+ * variable, e.g. "/dns-query{?dns}". */
+static int dohpath_ok(const char *v) {
+    if (v[0] != '/' || v[1] == '/' || !utf8_ok((const uint8_t *) v, strlen(v)))
+        return 0;
+    int has_dns = 0;
+    for (const char *p = v; *p; p++) {
+        if (*p == '}')
+            return 0;
+        if (*p != '{')
+            continue;
+        const char *end = strchr(p + 1, '}');
+        if (!end || end == p + 1)
+            return 0;
+        const char *q = p + 1;
+        if (strchr("+#./;?&", *q))
+            q++;
+        while (q < end) {
+            size_t n = strcspn(q, ",}");
+            size_t name = strcspn(q, ",}:*"); /* without a modifier */
+            if (name == 3 && !memcmp(q, "dns", 3))
+                has_dns = 1;
+            q += n + (q[n] == ',');
+        }
+        p = end;
+    }
+    return has_dns;
 }
 
 /* Build the RFC 9460 wire value for one SvcParam and store it as a TLV item.
@@ -707,6 +798,13 @@ static int svcb_param_to_tlv(uint8_t *tlv, int cap, int off, int key, const char
             if (vl == 0)
                 return -1;
             break;
+        case SVCB_KEY_DOHPATH: {
+            if (!value || strlen(value) > sizeof(v) || !dohpath_ok(value))
+                return -1;
+            vl = (int) strlen(value);
+            memcpy(v, value, (size_t) vl);
+            break;
+        }
         case SVCB_KEY_ECH: {
             if (!value)
                 return -1;
@@ -736,8 +834,36 @@ static int svcb_param_to_tlv(uint8_t *tlv, int cap, int off, int key, const char
     return tlv_put(tlv, cap, off, (uint8_t) (SVCB_TLV_PARAM_BASE + key), vl ? v : NULL, vl);
 }
 
+/* "_dns.example." or "_8853._dns.example." */
+static int is_dns_service_owner(const char *owner) {
+    if (owner[0] == '_' && owner[1] >= '0' && owner[1] <= '9') {
+        const char *dot = strchr(owner, '.');
+        if (dot)
+            owner = dot + 1;
+    }
+    return !strncasecmp(owner, "_dns", 4) && (owner[4] == '.' || !owner[4]);
+}
+
+/* Does a comma-separated alpn value name HTTP/2 or HTTP/3? */
+static int alpn_is_http(const char *v) {
+    while (*v) {
+        size_t n = strcspn(v, ",");
+        if (n == 2 && (!memcmp(v, "h2", 2) || !memcmp(v, "h3", 2)))
+            return 1;
+        v += n + (v[n] == ',');
+    }
+    return 0;
+}
+
 int svcb_present_to_tlv(const char *present, uint8_t *tlv, int cap) {
+    return svcb_present_to_tlv_at(NULL, present, tlv, cap);
+}
+
+int svcb_present_to_tlv_at(const char *owner, const char *present, uint8_t *tlv, int cap) {
+    int http = 0;
     char work[1024];
+    if (strlen(present) >= sizeof(work))
+        return -1; /* never encode a cut-off record */
     safe_strcpy(work, present, sizeof(work));
     char *sp = NULL;
     char *tok = strtok_r(work, " \t", &sp);
@@ -773,10 +899,14 @@ int svcb_present_to_tlv(const char *present, uint8_t *tlv, int cap) {
         if (prio == 0) /* AliasMode carries no SvcParams (RFC 9460 §2.4.2) */
             return -1;
         seen[key] = 1;
+        if (key == SVCB_KEY_ALPN && value)
+            http = alpn_is_http(value);
         off = svcb_param_to_tlv(tlv, cap, off, key, value);
         if (off < 0)
             return -1;
     }
+    if (owner && is_dns_service_owner(owner) && http && !seen[SVCB_KEY_DOHPATH])
+        return -1;
     return off;
 }
 
@@ -1466,6 +1596,103 @@ int proxy_v2_parse(const uint8_t *buf, int len, client_addr_t *src) {
     return total; /* TLVs after the addresses are skipped */
 }
 
+/* ── Relayed identity ────────────────────────────────────────────────────── */
+#define PROXY_ID_VERSION 1
+#define PROXY_ID_TIME_LEN 8
+#define PROXY_ID_MAC_LEN 32
+#define PROXY_ID_VALUE_LEN (1 + PROXY_ID_TIME_LEN + PROXY_ID_HASH_LEN + PROXY_ID_MAC_LEN)
+
+/* HMAC over a domain label, the client, the hash, the time and the query. */
+static int identity_mac(const uint8_t *key, int keylen, const client_addr_t *client,
+                        const uint8_t *token, const uint8_t *when, const uint8_t *q, int qlen,
+                        uint8_t mac[PROXY_ID_MAC_LEN]) {
+    static const char label[] = "simple-dns/policy-identity/1";
+    size_t n = sizeof(label) + 1 + 16 + PROXY_ID_HASH_LEN + PROXY_ID_TIME_LEN + (size_t) qlen;
+    uint8_t *msg = calloc(1, n);
+    if (!msg)
+        return -1;
+    uint8_t *p = msg;
+    memcpy(p, label, sizeof(label));
+    p += sizeof(label);
+    *p++ = client->family == AF_INET6 ? 6 : 4;
+    if (client->family == AF_INET6)
+        memcpy(p, &client->u.v6, 16);
+    else
+        memcpy(p, &client->u.v4, 4);
+    p += 16;
+    memcpy(p, token, PROXY_ID_HASH_LEN);
+    p += PROXY_ID_HASH_LEN;
+    memcpy(p, when, PROXY_ID_TIME_LEN);
+    p += PROXY_ID_TIME_LEN;
+    memcpy(p, q, (size_t) qlen);
+    unsigned int ml = 0;
+    int ok = HMAC(EVP_sha256(), key, keylen, msg, n, mac, &ml) && ml == PROXY_ID_MAC_LEN;
+    free(msg);
+    return ok ? 0 : -1;
+}
+
+int proxy_v2_build_identity(uint8_t *out, int cap, const struct sockaddr *src, int dgram,
+                            const proxy_identity_t *id, const uint8_t *q, int qlen, uint64_t now) {
+    int hl = proxy_v2_build(out, cap, src, dgram);
+    if (hl < 0 || !id || !q || qlen < 0 || id->keylen < PROXY_ID_KEY_MIN ||
+        id->keylen > PROXY_ID_KEY_MAX || hl + 3 + PROXY_ID_VALUE_LEN > cap)
+        return -1;
+    client_addr_t client; /* as the receiver will read it */
+    if (proxy_v2_parse(out, hl, &client) != hl || !client.family)
+        return -1;
+    uint8_t *tlv = out + hl;
+    tlv[0] = PROXY_V2_TLV_IDENTITY;
+    tlv[1] = 0;
+    tlv[2] = PROXY_ID_VALUE_LEN;
+    uint8_t *v = tlv + 3;
+    v[0] = PROXY_ID_VERSION;
+    for (int i = 0; i < PROXY_ID_TIME_LEN; i++)
+        v[1 + i] = (uint8_t) (now >> (56 - 8 * i));
+    memcpy(v + 1 + PROXY_ID_TIME_LEN, id->token, PROXY_ID_HASH_LEN);
+    if (identity_mac(id->key, id->keylen, &client, id->token, v + 1, q, qlen,
+                     v + 1 + PROXY_ID_TIME_LEN + PROXY_ID_HASH_LEN) != 0)
+        return -1;
+    int total = hl + 3 + PROXY_ID_VALUE_LEN;
+    out[14] = (uint8_t) ((total - 16) >> 8);
+    out[15] = (uint8_t) ((total - 16) & 0xFF);
+    return total;
+}
+
+int proxy_v2_identity(const uint8_t *hdr, int hl, const uint8_t *q, int qlen, const uint8_t *key,
+                      int keylen, uint64_t now, uint8_t token[PROXY_ID_HASH_LEN]) {
+    client_addr_t client;
+    if (!q || qlen < 0 || !key || keylen < PROXY_ID_KEY_MIN || keylen > PROXY_ID_KEY_MAX ||
+        proxy_v2_parse(hdr, hl, &client) != hl || hl < 16 || !client.family)
+        return 0;
+    int off = 16 + ((hdr[13] >> 4) == 2 ? 36 : 12);
+    const uint8_t *v = NULL;
+    while (off + 3 <= hl) {
+        int len = (hdr[off + 1] << 8) | hdr[off + 2];
+        if (len > hl - off - 3)
+            return 0;
+        if (hdr[off] == PROXY_V2_TLV_IDENTITY) {
+            if (v || len != PROXY_ID_VALUE_LEN)
+                return 0; /* two, or of another shape */
+            v = hdr + off + 3;
+        }
+        off += 3 + len;
+    }
+    if (!v || v[0] != PROXY_ID_VERSION)
+        return 0;
+    uint64_t when = 0;
+    for (int i = 0; i < PROXY_ID_TIME_LEN; i++)
+        when = (when << 8) | v[1 + i];
+    if ((when > now ? when - now : now - when) > PROXY_ID_MAX_AGE)
+        return 0;
+    const uint8_t *hash = v + 1 + PROXY_ID_TIME_LEN;
+    uint8_t mac[PROXY_ID_MAC_LEN];
+    if (identity_mac(key, keylen, &client, hash, v + 1, q, qlen, mac) != 0 ||
+        CRYPTO_memcmp(mac, hash + PROXY_ID_HASH_LEN, PROXY_ID_MAC_LEN) != 0)
+        return 0;
+    memcpy(token, hash, PROXY_ID_HASH_LEN);
+    return 1;
+}
+
 int proxy_v2_resolve_dgram(const uint8_t **pkt, int *len, const struct sockaddr *src,
                            client_addr_t *out, int unnamed_is_unknown) {
     client_from_sockaddr(out, src);
@@ -1484,10 +1711,11 @@ int proxy_v2_resolve_dgram(const uint8_t **pkt, int *len, const struct sockaddr 
     return 0;
 }
 
-int proxy_v2_resolve_stream(int fd, client_addr_t *client, int unnamed_is_unknown) {
+int proxy_v2_resolve_stream_hdr(int fd, client_addr_t *client, int unnamed_is_unknown, uint8_t *ph,
+                                int *hl) {
+    *hl = 0;
     if (!client_is_loopback(client))
         return 0;
-    uint8_t ph[PROXY_V2_MAX_HDR];
     /* Peek only the signature: the shortest DNS-over-TCP message (2 + 12) is
      * longer than it, so plain DNS never stalls here. */
     if (recv(fd, ph, PROXY_V2_SIG_LEN, MSG_PEEK | MSG_WAITALL) != PROXY_V2_SIG_LEN)
@@ -1498,28 +1726,57 @@ int proxy_v2_resolve_stream(int fd, client_addr_t *client, int unnamed_is_unknow
     if (recv(fd, ph, 16, MSG_WAITALL) != 16)
         return -1;
     int total = 16 + ((ph[14] << 8) | ph[15]);
-    if (total > (int) sizeof(ph) ||
+    if (total > PROXY_V2_MAX_HDR ||
         (total > 16 && recv(fd, ph + 16, (size_t) (total - 16), MSG_WAITALL) != total - 16) ||
         proxy_v2_parse(ph, total, &pc) != total)
         return -1;
     if (pc.family || unnamed_is_unknown)
         *client = pc;
+    *hl = total;
     return 0;
+}
+
+int proxy_v2_resolve_stream(int fd, client_addr_t *client, int unnamed_is_unknown) {
+    uint8_t ph[PROXY_V2_MAX_HDR];
+    int hl;
+    return proxy_v2_resolve_stream_hdr(fd, client, unnamed_is_unknown, ph, &hl);
 }
 
 int dns_relay_loopback(int port, const struct sockaddr *client, const uint8_t *q, int qlen,
                        uint8_t *resp, int rmax) {
-    if (qlen < 12 || qlen > 65535)
+    return dns_relay_loopback_to(port, client, q, qlen, resp, rmax, DNS_RELAY_TIMEOUT_MS);
+}
+
+int dns_relay_loopback_to(int port, const struct sockaddr *client, const uint8_t *q, int qlen,
+                          uint8_t *resp, int rmax, int timeout_ms) {
+    return dns_relay_loopback_id(port, client, NULL, q, qlen, resp, rmax, timeout_ms);
+}
+
+/* The header for one leg of a relay: 0 for none, -1 if an identity was asked
+ * for and cannot be vouched for. */
+static int relay_header(uint8_t *hdr, int cap, const struct sockaddr *client, int dgram,
+                        const proxy_identity_t *id, const uint8_t *q, int qlen) {
+    if (id)
+        return client ? proxy_v2_build_identity(hdr, cap, client, dgram, id, q, qlen,
+                                                (uint64_t) time(NULL))
+                      : -1;
+    int hl = client ? proxy_v2_build(hdr, cap, client, dgram) : 0;
+    return hl < 0 ? 0 : hl;
+}
+
+int dns_relay_loopback_id(int port, const struct sockaddr *client, const proxy_identity_t *id,
+                          const uint8_t *q, int qlen, uint8_t *resp, int rmax, int timeout_ms) {
+    if (qlen < 12 || qlen > 65535 || timeout_ms <= 0)
         return -1;
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
     sa.sin_port = htons((uint16_t) port);
     sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    uint8_t hdr[64];
-    int hl = client ? proxy_v2_build(hdr, sizeof(hdr), client, 1) : 0;
+    uint8_t hdr[192];
+    int hl = relay_header(hdr, sizeof(hdr), client, 1, id, q, qlen);
     if (hl < 0)
-        hl = 0;
+        return -1;
     uint8_t *dg = malloc((size_t) (hl + qlen));
     if (!dg)
         return -1;
@@ -1530,7 +1787,7 @@ int dns_relay_loopback(int port, const struct sockaddr *client, const uint8_t *q
         free(dg);
         return -1;
     }
-    struct timeval tv = {.tv_sec = 3};
+    struct timeval tv = {.tv_sec = timeout_ms / 1000, .tv_usec = (timeout_ms % 1000) * 1000};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     int rlen = -1;
     if (sendto(fd, dg, (size_t) (hl + qlen), 0, (struct sockaddr *) &sa, sizeof(sa)) == hl + qlen) {
@@ -1554,7 +1811,11 @@ int dns_relay_loopback(int port, const struct sockaddr *client, const uint8_t *q
         close(tfd);
         return rlen;
     }
-    int thl = client ? proxy_v2_build(hdr, sizeof(hdr), client, 0) : 0;
+    int thl = relay_header(hdr, sizeof(hdr), client, 0, id, q, qlen);
+    if (thl < 0) {
+        close(tfd);
+        return rlen;
+    }
     uint8_t lp[2] = {(uint8_t) (qlen >> 8), (uint8_t) (qlen & 0xFF)};
     if ((thl > 0 && send(tfd, hdr, (size_t) thl, MSG_NOSIGNAL) != thl) ||
         send(tfd, lp, 2, MSG_NOSIGNAL) != 2 || send(tfd, q, (size_t) qlen, MSG_NOSIGNAL) != qlen) {

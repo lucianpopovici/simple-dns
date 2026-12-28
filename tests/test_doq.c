@@ -97,8 +97,19 @@ static void test_doq_frame_next(void) {
           "declared=65535 (max), buffer=2+65535: accepted");
 }
 
+static void test_doq_id_ok(void) {
+    printf("== doq_id_ok: RFC 9250 message ID ==\n");
+    static const uint8_t zero[12] = {0};
+    static const uint8_t high[12] = {0x12, 0x00};
+    static const uint8_t low[12] = {0x00, 0x34};
+    CHECK(doq_id_ok(zero), "ID 0 accepted");
+    CHECK(!doq_id_ok(high), "ID 0x1200 refused");
+    CHECK(!doq_id_ok(low), "ID 0x0034 refused");
+}
+
 int main(void) {
     test_doq_frame_next();
+    test_doq_id_ok();
     printf("\n%s: %d failure(s)\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
 }

@@ -47,9 +47,9 @@ reference-only RFCs. Keep this in sync when adding or promoting items.
 | `CLAUDE-medium-fixes.md` | dnsd, resolverd, apid, mdnsd, certd, doqd, dashboard, libsandbox | Audit fixes: Phase 0b step 7, the remaining Medium findings — **done 2026-11-15** |
 | `CLAUDE-low-fixes.md` | certd, dnsd, resolverd, dashboard, eppd | Audit fixes: Phase 0b step 8, the Low findings — **done 2026-11-16** |
 | `CLAUDE-perf.md` | libdnswire, dnsd, resolverd (+ sidecars' Valkey wrappers) | PERF-001..007 + the `vkc_` repoint of dnsd/resolverd — **done 2026-11-16** (PERF-004 decided against) |
-| `CLAUDE-doq-fixes.md` | doqd (+Makefile, CI) | OpenSSL 4.0 floor, DoQ in CI, IPv6, certificate reload, stream handling, protocol errors — **specced 2026-12-27** |
+| `CLAUDE-doq-fixes.md` | doqd (+Makefile, CI) | OpenSSL 4.0 floor, DoQ in CI, IPv6, certificate reload, stream handling, protocol errors — **done** |
 | `CLAUDE-DoH3.md` | doh3d (new), resolverd, libdnswire, libquicsrv + relay_pool (new) | PROXY v2 in resolverd, DoH over HTTP/3 to resolverd, `dohpath`, DDR — **specced 2026-12-27** |
-| `CLAUDE-apid-http2.md` | apid (+dashboard) | HTTP/2 by default, HTTP/1.0 on its own port, public DoH port with `doh_backend` — **specced 2026-12-27** |
+| `CLAUDE-apid-http2.md` | apid (+dashboard) | HTTP/2 over TLS, HTTP/1.0 cleartext, public DoH port with `doh_backend` — **done** |
 | `CLAUDE-policy.md` | libpolicy (new), dnsd, resolverd, apid, doh3d, dashboard | Answers filtered by network, ASN, location, person or device — **specced 2026-12-27** |
 | `SECURITY_AUDIT.md` | all | Finding ledger (stable `CSA-*` IDs); latest section 2026-11-15 @ `b0a6b32` |
 | `CLAUDE-index.md` | (this file) | The map |
@@ -238,10 +238,10 @@ Makefile gate requires. The rest of the fleet stays on the 3.0+ floor.
 |----:|---------|--------|
 | 1 | Build broken on 3.5/3.6; raise the floor to 4.0 (D1 decided) | **Done** |
 | 2 | Not in CI; `check-doq` cannot build out of tree and skips silently | **Done** |
-| 3 | IPv4 only | Specced |
-| 4 | Certificate chain grows on each reload | Specced |
-| 5 | One unfinished stream blocks the connection | Specced |
-| 6 | Non-zero message ID accepted | Specced |
+| 3 | IPv4 only | **Done** |
+| 4 | Certificate chain grows on each reload | **Done** |
+| 5 | One unfinished stream blocks the connection | **Done** |
+| 6 | Non-zero message ID accepted | **Done** |
 
 Full detail: `CLAUDE-doq-fixes.md`.
 
@@ -252,10 +252,10 @@ Full detail: `CLAUDE-doq-fixes.md`.
 | Add | RFC | Feature | Component | Status |
 |----:|-----|---------|-----------|--------|
 | 1 | — | PROXY v2 on loopback listeners | resolverd | **Done** |
-| 2 | — | Shared QUIC helpers and relay pool | libquicsrv, relay_pool | Specced |
-| 3 | 9114, 9204, 8484 | HTTP/3 listener relaying to resolverd | doh3d | Specced |
-| 4 | 9461 | `dohpath` SvcParamKey | libdnswire | Specced |
-| 5 | 9462 | DoH over HTTP/2 and HTTP/3 in DDR | resolverd | Specced |
+| 2 | — | Shared QUIC helpers and relay pool | libquicsrv, relay_pool | **Done** |
+| 3 | 9114, 9204, 8484 | HTTP/3 listener relaying to resolverd | doh3d | **Done** (`make check-doh3`) |
+| 4 | 9461 | `dohpath` SvcParamKey | libdnswire | **Done** (`make check-svcb`) |
+| 5 | 9462 | DoH over HTTP/2 and HTTP/3 in DDR | resolverd | **Done** (`make check-ddr`) |
 
 Full detail: `CLAUDE-DoH3.md`.
 
@@ -265,12 +265,12 @@ Full detail: `CLAUDE-DoH3.md`.
 
 | Add | RFC | Feature | Status |
 |----:|-----|---------|--------|
-| 1 | — | Separate request handling from HTTP/1.0 I/O | Specced |
-| 2 | 9113 | HTTP/2 front end (nghttp2) | Specced |
-| 3 | 9113 | One protocol per port; `config:http1_port` | Specced |
-| 4 | 8484 | `config:doh_tls_port`, `config:doh_backend` | Specced |
-| 5 | 8484 | DoH request-handling fixes | Specced |
-| 6 | — | Existing HTTP/1.x callers | Specced |
+| 1 | — | Separate request handling from HTTP/1.0 I/O | **Done** |
+| 2 | 9113 | HTTP/2 front end (nghttp2) | **Done** |
+| 3 | 9113 | One protocol per port; `config:http1_port` | **Done** |
+| 4 | 8484 | `config:doh_tls_port`, `config:doh_backend` | **Done** |
+| 5 | 8484 | DoH request-handling fixes | **Done** |
+| 6 | — | Existing HTTP/1.x callers | **Done** |
 
 Full detail: `CLAUDE-apid-http2.md`.
 
@@ -280,12 +280,12 @@ Full detail: `CLAUDE-apid-http2.md`.
 
 | Add | Feature | Component | Status |
 |----:|---------|-----------|--------|
-| 1 | Policy engine | libpolicy | Specced |
-| 2 | Storage, activation, rollback, test tool | Valkey, apid, dashboard | Specced |
-| 3 | Enforcement in dnsd | dnsd | Specced |
-| 4 | Enforcement in resolverd | resolverd | Specced |
-| 5 | ASN and location (MMDB) | libpolicy | Specced |
-| 6 | People and devices: bindings, tokens, certificates | apid, doh3d, dnsd, libdnswire | Specced |
+| 1 | Policy engine | libpolicy | **Done** (`make check-policy`, `make fuzz-policy`) |
+| 2 | Storage, activation, rollback, test tool | Valkey, apid, dashboard | **Done** (`make check-policy-store`) |
+| 3 | Enforcement in dnsd | dnsd | **Done** (`make check-policy-dnsd`) |
+| 4 | Enforcement in resolverd | resolverd | **Done** (`make check-policy-resolverd`); including the token exception |
+| 5 | ASN and location (MMDB) | libpolicy | **Done** (`make check-policy-geo`) |
+| 6 | People and devices: bindings, tokens, certificates | apid, doh3d, dnsd, libdnswire | **Done** (`make check-policy-identity`, `check-doh3`) |
 | 7 | EDNS Client Subnet (7871) | dnsd | Optional |
 
 Full detail: `CLAUDE-policy.md`.

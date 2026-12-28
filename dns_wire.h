@@ -199,6 +199,9 @@ void strlower(char *s);
  * Pass the real destination size: safe_strcpy(dst, src, sizeof(dst)). */
 void safe_strcpy(char *dst, const char *src, size_t dstsz);
 
+/* JSON-escape `in` for a string literal (plain ASCII out). Returns out. */
+const char *json_escape(const char *in, char *out, size_t cap);
+
 /* Returns 1 if `name` equals `suffix` or is a child of it on a label boundary
  * (case-insensitive; leading dots on `suffix` ignored), else 0. An empty
  * suffix matches every name — the config:ddns_allow_suffix "unset" default.
@@ -426,7 +429,8 @@ int tlv_next(const uint8_t *buf, int buflen, int *off, uint8_t *tag, const uint8
 #define SVCB_KEY_IPV4HINT 4
 #define SVCB_KEY_ECH 5
 #define SVCB_KEY_IPV6HINT 6
-#define SVCB_KEY_MAX 6
+#define SVCB_KEY_DOHPATH 7 /* RFC 9461 §5 */
+#define SVCB_KEY_MAX 7
 
 /* On-Valkey value is a TLV blob (ADR-003 — SvcParams off the pipe delimiter):
  *   SVCB_TLV_PRIORITY(u16)  SVCB_TLV_TARGET(presentation name)
@@ -435,13 +439,17 @@ int tlv_next(const uint8_t *buf, int buflen, int *off, uint8_t *tag, const uint8
 #define SVCB_TLV_VERSION 1
 #define SVCB_TLV_PRIORITY 0x01
 #define SVCB_TLV_TARGET 0x02
-#define SVCB_TLV_PARAM_BASE 0x10 /* 0x10..0x16 = SvcParamKey 0..6 */
+#define SVCB_TLV_PARAM_BASE 0x10 /* 0x10..0x17 = SvcParamKey 0..7 */
 
 /* Parse RFC 9460 §2.1 zone-file presentation (e.g.
  * "1 svc.example.net. alpn=h2,h3 port=8443 ipv4hint=192.0.2.1 ipv6hint=2001:db8::1")
  * into a TLV blob. AliasMode (priority 0) carries only the target. Returns the
  * blob length or -1 on malformed input / overflow. Used by the control plane. */
 int svcb_present_to_tlv(const char *present, uint8_t *tlv, int cap);
+
+/* The same for a record written at `owner`: at a _dns name (RFC 9461), one
+ * whose alpn has h2 or h3 is refused without dohpath. */
+int svcb_present_to_tlv_at(const char *owner, const char *present, uint8_t *tlv, int cap);
 
 /* Emit RFC 9460 §2.2 rdata (SvcPriority(2) | TargetName | SvcParams sorted by
  * key) from a TLV blob. Returns the rdata length or -1. Used by dnsd. */
@@ -554,6 +562,35 @@ int proxy_v2_parse(const uint8_t *buf, int len, client_addr_t *src);
 int proxy_v2_resolve_dgram(const uint8_t **pkt, int *len, const struct sockaddr *src,
                            client_addr_t *out, int unnamed_is_unknown);
 int proxy_v2_resolve_stream(int fd, client_addr_t *client, int unnamed_is_unknown);
+/* The same, also handing back the header consumed (hdr holds PROXY_V2_MAX_HDR
+ * octets; *hl is 0 without one) so its identity can be checked once the query
+ * has been read. */
+int proxy_v2_resolve_stream_hdr(int fd, client_addr_t *client, int unnamed_is_unknown, uint8_t *hdr,
+                                int *hl);
+
+/* ── Relayed identity (CLAUDE-policy.md Add 6) ───────────────────────────────
+ * A relay that was shown a DoH token passes its SHA-256 on in a custom PROXY v2
+ * TLV. Any local process can send a PROXY header from loopback, so the TLV
+ * carries an HMAC-SHA256 over the client address, the hash, the time and the
+ * query, with a key shared by the relays and the daemons. Without a valid one
+ * the receiver keeps the address and ignores the token. */
+#define PROXY_V2_TLV_IDENTITY 0xE0
+#define PROXY_ID_HASH_LEN 32
+#define PROXY_ID_KEY_MIN 32
+#define PROXY_ID_KEY_MAX 64
+#define PROXY_ID_MAX_AGE 10 /* seconds either way */
+typedef struct {
+    uint8_t token[PROXY_ID_HASH_LEN];
+    uint8_t key[PROXY_ID_KEY_MAX];
+    int keylen;
+} proxy_identity_t;
+/* proxy_v2_build() plus the identity of the query it precedes. Length or -1. */
+int proxy_v2_build_identity(uint8_t *out, int cap, const struct sockaddr *src, int dgram,
+                            const proxy_identity_t *id, const uint8_t *q, int qlen, uint64_t now);
+/* 1 and the token hash if the header hdr[0..hl) carries a genuine, fresh
+ * identity for this query; 0 otherwise. */
+int proxy_v2_identity(const uint8_t *hdr, int hl, const uint8_t *q, int qlen, const uint8_t *key,
+                      int keylen, uint64_t now, uint8_t token[PROXY_ID_HASH_LEN]);
 
 /* Relay one DNS message to dnsd on 127.0.0.1:<port> — UDP first, TCP retry
  * on TC — prefixing a PROXY v2 header for `client` (NULL = none). Never
@@ -561,6 +598,15 @@ int proxy_v2_resolve_stream(int fd, client_addr_t *client, int unnamed_is_unknow
  * (DoH) and doqd (DoQ), which each carried a copy. */
 int dns_relay_loopback(int port, const struct sockaddr *client, const uint8_t *q, int qlen,
                        uint8_t *resp, int rmax);
+/* The same with the backend's time limit given: resolverd recurses, and can
+ * take longer than DNS_RELAY_TIMEOUT_MS to say SERVFAIL. */
+#define DNS_RELAY_TIMEOUT_MS 3000
+int dns_relay_loopback_to(int port, const struct sockaddr *client, const uint8_t *q, int qlen,
+                          uint8_t *resp, int rmax, int timeout_ms);
+/* The same, vouching for a token (id may be NULL; it needs a client). Fails
+ * rather than send the query without the identity asked for. */
+int dns_relay_loopback_id(int port, const struct sockaddr *client, const proxy_identity_t *id,
+                          const uint8_t *q, int qlen, uint8_t *resp, int rmax, int timeout_ms);
 
 /* ── TLS server helpers (DNS-over-TLS, RFC 7858) ─────────────────────────────
  * Shared by dnsd (authoritative DoT/XoT listener) and resolverd (stub-facing
@@ -761,8 +807,8 @@ void *keyspace_watch_loop(void *arg);
  * major.minor: a major bump is a breaking change (incompatible — fail closed); a
  * minor bump is additive (compatible — warn). */
 #define SCHEMA_VERSION_MAJOR 1
-#define SCHEMA_VERSION_MINOR 1 /* 1.1: zidx:<zone> name index (additive) */
-#define SCHEMA_VERSION_STR "1.1"
+#define SCHEMA_VERSION_MINOR 2 /* 1.1: zidx:<zone>; 1.2: policy:* (both additive) */
+#define SCHEMA_VERSION_STR "1.2"
 
 enum {
     SCHEMA_OK = 0,          /* stored == compiled */

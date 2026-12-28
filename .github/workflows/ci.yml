@@ -45,7 +45,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential libssl-dev libseccomp-dev clang dnsutils python3 python3-dnspython python3-cryptography redis-tools curl
+          sudo apt-get install -y build-essential libssl-dev libseccomp-dev clang dnsutils python3 python3-dnspython python3-cryptography redis-tools curl libnghttp2-dev libmaxminddb-dev pkg-config python3-h2
           # redis-cli: nearly every integration check gates on valkey-cli|redis-cli and
           # SKIPs (exit 0) without one — they all silently skipped here until this line.
           redis-cli -h 127.0.0.1 ping
@@ -70,6 +70,8 @@ jobs:
         run: |
           make check-dnssec           OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
           make check-wire             OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+          make check-relay-pool       OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+          POLICY_SPEED_LIMIT_US=10 make check-policy OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
           make check-conformance      OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
           make check-svcb             OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
           make check-aggressive-nsec  OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
@@ -475,6 +477,64 @@ jobs:
           DNS_VALKEY_PORT: 6379
         run: make check-apid-concurrency OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
+      - name: apid HTTP/2 and HTTP/1.0 ports + h2spec (CLAUDE-apid-http2.md)
+        if: ${{ !cancelled() }}
+        env:
+          DNS_VALKEY_HOST: 127.0.0.1
+          DNS_VALKEY_PORT: 6379
+        run: |
+          curl -sSfL -o /tmp/h2spec.tar.gz https://github.com/summerwind/h2spec/releases/download/v2.6.0/h2spec_linux_amd64.tar.gz
+          echo "157ee0de702e01ad40e752dbf074b366027e550c8e7504f9450da2809e279318  /tmp/h2spec.tar.gz" | sha256sum -c -
+          mkdir -p /tmp/h2spec && tar -xzf /tmp/h2spec.tar.gz -C /tmp/h2spec h2spec
+          H2SPEC=/tmp/h2spec/h2spec make check-apid-http2 CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
+      - name: Policy versions, apid /policy/* and the dashboard page
+        if: ${{ !cancelled() }}
+        env:
+          DNS_VALKEY_HOST: 127.0.0.1
+          DNS_VALKEY_PORT: 6379
+        run: |
+          python3 -m venv /tmp/policyvenv
+          /tmp/policyvenv/bin/pip install -q -r dashboard/requirements.txt
+          make check-policy-store DASH_PY=/tmp/policyvenv/bin/python3 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
+      - name: Policy copied to another instance (tools/sync-policy.sh)
+        if: ${{ !cancelled() }}
+        run: |
+          # The test starts two servers of its own. Masked first, so that the
+          # package's service does not try to take the Valkey service's port.
+          sudo systemctl mask redis-server.service
+          sudo apt-get install -y redis-server
+          make check-sync-policy CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
+      - name: Response policy enforced by dnsd (denial proofs validated)
+        if: ${{ !cancelled() }}
+        env:
+          DNS_VALKEY_HOST: 127.0.0.1
+          DNS_VALKEY_PORT: 6379
+        run: make check-policy-dnsd OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
+      - name: Response policy enforced by resolverd
+        if: ${{ !cancelled() }}
+        env:
+          DNS_VALKEY_HOST: 127.0.0.1
+          DNS_VALKEY_PORT: 6379
+        run: make check-policy-resolverd OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
+      - name: Policy identities (bindings, DoH tokens, DoT certificates)
+        if: ${{ !cancelled() }}
+        env:
+          DNS_VALKEY_HOST: 127.0.0.1
+          DNS_VALKEY_PORT: 6379
+        run: make check-policy-identity OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
+      - name: Location rules with generated databases (CLAUDE-policy.md Add 5)
+        if: ${{ !cancelled() }}
+        env:
+          DNS_VALKEY_HOST: 127.0.0.1
+          DNS_VALKEY_PORT: 6379
+        run: make check-policy-geo CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
       - name: mdnsd direct lookups + on-link check (CSA-DOS-005, CSA-INJ-001)
         if: ${{ !cancelled() }}
         env:
@@ -611,7 +671,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential clang libssl-dev libseccomp-dev redis-tools dnsutils knot-dnsutils openssl python3-venv
+          sudo apt-get install -y build-essential clang libssl-dev libseccomp-dev redis-tools dnsutils knot-dnsutils openssl python3-venv pkg-config
           redis-cli -h 127.0.0.1 ping
           python3 -m venv /tmp/doqvenv
           /tmp/doqvenv/bin/pip install -q -r tests/requirements-doq.txt
@@ -638,6 +698,28 @@ jobs:
           make -j"$(nproc)"
           make install_sw install_ssldirs
 
+      # doh3d's HTTP/3 layer (CLAUDE-DoH3.md D2): the pinned release, since the
+      # distribution's package is far older.
+      - name: Cache nghttp3
+        id: ng3
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/nghttp3
+          key: nghttp3-1.20.0-${{ env.ImageOS }}-${{ runner.arch }}-v1
+
+      - name: Build nghttp3 from the release tarball
+        if: steps.ng3.outputs.cache-hit != 'true'
+        run: |
+          cd "$RUNNER_TEMP"
+          T=nghttp3-1.20.0.tar.xz
+          curl -sSfLO https://github.com/ngtcp2/nghttp3/releases/download/v1.20.0/$T
+          echo "f1a1e398cf4351e9f9949165cb8e5051888762e1c69dc0b0d47deb348d1d7864  $T" | sha256sum -c -
+          tar xJf $T
+          cd nghttp3-1.20.0
+          ./configure --enable-lib-only --prefix="$RUNNER_TEMP/nghttp3"
+          make -j"$(nproc)"
+          make install
+
       - name: RFC 9250 DoQ (framing KAT + live query + disabled-by-default)
         run: make check-doq CHECK_STRICT=1 OSSL_INC=$PREFIX/include OSSL_LIB=$PREFIX/lib
 
@@ -649,6 +731,18 @@ jobs:
         if: ${{ !cancelled() }}
         run: make fuzz-doq OSSL_INC=$PREFIX/include OSSL_LIB=$PREFIX/lib
 
+      - name: DoH over HTTP/3 (doh3d, warnings as errors + end to end)
+        if: ${{ !cancelled() }}
+        env:
+          PKG_CONFIG_PATH: ${{ runner.temp }}/nghttp3/lib/pkgconfig
+        run: |
+          make doh3d EXTRA_WARN=-Werror OSSL_INC=$PREFIX/include OSSL_LIB=$PREFIX/lib
+          make check-doh3 CHECK_STRICT=1 OSSL_INC=$PREFIX/include OSSL_LIB=$PREFIX/lib
+
+      - name: Fuzz smoke (doh3d request rules)
+        if: ${{ !cancelled() }}
+        run: make fuzz-doh3 OSSL_INC=$PREFIX/include OSSL_LIB=$PREFIX/lib
+
   warnings:
     name: Warnings as errors
     runs-on: ubuntu-latest
@@ -657,7 +751,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y build-essential libssl-dev libseccomp-dev
+        run: sudo apt-get update && sudo apt-get install -y build-essential libssl-dev libseccomp-dev libnghttp2-dev libmaxminddb-dev pkg-config
       - name: Build with the curated warning set promoted to errors
         # EXTRA_WARN=-Werror keeps the project's curated WARN flags (incl. the
         # intentional -Wno-* for the legacy dense code) and turns them fatal —
@@ -688,7 +782,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-tools clang-tidy cppcheck libssl-dev libseccomp-dev
+          sudo apt-get install -y clang-tools clang-tidy cppcheck libssl-dev libseccomp-dev libnghttp2-dev libmaxminddb-dev pkg-config
       - name: clang static analyzer (scan-build)
         # resolverd is not listed: its remaining reports are all in the vendored
         # object_graph.c, which is fixed upstream only (see CLAUDE.md). certd was
@@ -783,6 +877,29 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y clang libssl-dev libseccomp-dev pkg-config
       - name: Build + 60s smoke + corpus replay
         run: make fuzz-dnsd OSSL_INC=/usr/include OSSL_LIB=/usr/lib/x86_64-linux-gnu
+
+  fuzz-apid-h2-smoke:
+    name: Fuzz smoke (apid HTTP/2 request assembly + DoH rules)
+    runs-on: ubuntu-latest
+    # libFuzzer over apid_req.c: header/data assembly of one HTTP/2 request and
+    # doh_extract. nghttp2 itself is fuzzed upstream.
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clang + OpenSSL headers
+        run: sudo apt-get update && sudo apt-get install -y clang libssl-dev
+      - name: Build + 60s smoke + corpus replay
+        run: make fuzz-apid-h2 OSSL_INC=/usr/include OSSL_LIB=/usr/lib/x86_64-linux-gnu
+
+  fuzz-policy-smoke:
+    name: Fuzz smoke (policy compiler and evaluation)
+    runs-on: ubuntu-latest
+    # libFuzzer over policy.c: the input is a policy text followed by a query.
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clang + OpenSSL headers
+        run: sudo apt-get update && sudo apt-get install -y clang libssl-dev
+      - name: Build + 60s smoke + corpus replay
+        run: make fuzz-policy OSSL_INC=/usr/include OSSL_LIB=/usr/lib/x86_64-linux-gnu
 
   fuzz-tlv-smoke:
     name: Fuzz smoke (TLV codec)

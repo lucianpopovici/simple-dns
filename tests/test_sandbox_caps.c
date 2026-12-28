@@ -4,6 +4,7 @@
  * only (bind 443 ok), `nokeep` with no capabilities (bind 443 refused); in
  * both, setuid(0) must fail. Driven by `make check-sidecar-sandbox`. */
 #include "sandbox.h"
+#include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,8 +39,14 @@ int main(int argc, char **argv) {
         fclose(f);
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in sa = {.sin_family = AF_INET, .sin_port = htons(443)};
-    printf("bind 443: %s\n",
-           bind(fd, (struct sockaddr *) &sa, sizeof(sa)) == 0 ? "ok" : "EACCES/failed");
+    int on = 1; /* a TIME_WAIT socket on 443 must not look like a lost capability */
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+    if (bind(fd, (struct sockaddr *) &sa, sizeof(sa)) == 0)
+        printf("bind 443: ok\n");
+    else if (errno == EADDRINUSE) /* the kernel checks the capability first */
+        printf("bind 443: ok (allowed, but something else listens there)\n");
+    else
+        printf("bind 443: EACCES/failed (%s)\n", strerror(errno));
     printf("setuid(0): %s\n", setuid(0) == 0 ? "REGAINED ROOT" : "refused");
     return 0;
 }

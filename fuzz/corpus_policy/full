@@ -1,0 +1,9 @@
+policy a
+ identify net=10.0.0.0/8,2001:db8::/32 verified=yes
+ identify token=sha256:0000000000000000000000000000000000000000000000000000000000000001 as=a/b
+ refuse zone=example.com type=A,TXT reason=censored
+ filter name=www.example.com keep=192.0.2.0/24
+ default allow
+policy all
+ identify any
+ nxdomain name=x.test mode=log

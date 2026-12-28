@@ -2,17 +2,17 @@
 
 Feature spec for client-based response filtering in `dnsd` and `resolverd`: by
 IP/CIDR, ASN, geographic location, and user or device identity. Anchors are
-against `main` @ `0460878` (2026-11-16). **Status: specced; D1–D6 decided
-2026-12-27. Nothing is implemented.**
+against `main` @ `0460878` (2026-11-16). **Status: D1–D6 decided
+2026-12-27; status per Add below.**
 
 | Add | Feature | Component | Status |
 |----:|---------|-----------|--------|
-| 1 | Policy engine: policies, identification, rules | libpolicy (new) | Specced |
-| 2 | Policy storage, activation, rollback, test tool | Valkey, apid, dashboard | Specced |
-| 3 | Enforcement in dnsd | dnsd | Specced; filtering and DNSSEC prototyped |
-| 4 | Enforcement in resolverd | resolverd | Specced |
-| 5 | ASN and location | libpolicy | Specced; lookup cost measured |
-| 6 | Identifying people and devices | apid, doh3d, dnsd, libdnswire | Specced |
+| 1 | Policy engine: policies, identification, rules | libpolicy (new) | **Done** |
+| 2 | Policy storage, activation, rollback, test tool | Valkey, apid, dashboard | **Done** |
+| 3 | Enforcement in dnsd | dnsd | **Done** (`make check-policy-dnsd`) |
+| 4 | Enforcement in resolverd | resolverd | **Done** (`make check-policy-resolverd`), including the token exception |
+| 5 | ASN and location | libpolicy | **Done** (`make check-policy-geo`) |
+| 6 | Identifying people and devices | apid, doh3d, dnsd, libdnswire | **Done** (`make check-policy-identity`, `check-doh3`) |
 | 7 | EDNS Client Subnet | dnsd | Optional, last |
 
 Adds 1–3 are useful alone, for networks and address bindings. Add 4
@@ -323,6 +323,34 @@ a startup check to the upgrade notes; the schema gate does not stop it.
 - Every cell of the D4 default table, for the shared value and each override.
 - An invalid `policy_default` never turns `deny` into `allow`.
 
+### Notes from the implementation
+
+- A policy is handed over as one text, the **bundle**: the rules, then a
+  `%list <name>` section for each list. apid, `tools/policy-test` and the
+  dashboard share it; the keys stay as in the table above.
+- `policy:seq` numbers the versions.
+- Versions are checked against the zones in `zone_table:*` and
+  `config:zone_name` at the time of compiling.
+- The token in `token=sha256:` is hashed as written in the URL (the SHA-256 of
+  the base64url string). `tools/policy-test token` makes one.
+- The dashboard runs `tools/policy-test` (`make policy-tools`), so it has no
+  second implementation of the format.
+- `policy_live.{c,h}` is the runtime both daemons share. It polls the settings
+  and `policy:active` every 500 ms, so a change needs no keyspace event and
+  survives a Valkey restart.
+- A SOA query for a zone's apex from an address in its transfer list is not
+  judged, so that `deny` does not stop a secondary's serial check.
+- In dnsd, `nxdomain` on the apex, and `nodata` on the apex SOA, NS, DNSKEY,
+  CDS, CDNSKEY and DS, are ignored.
+- resolverd applies the filter to DNS64's source addresses too, so a removed
+  address does not return inside a synthesized AAAA.
+- resolverd resolves a CNAME chain before it can judge the targets: a name
+  blocked by its own name sends no upstream query, a blocked target does.
+- Hit counts come from dnsd's `/metrics`. resolverd only logs.
+- Not covered by a test: `srp:` records (same path as `zone:`), the DoT, DoH and
+  DoQ listeners one by one (TCP and PROXY v2 are tested), a Valkey reconnect,
+  and the 1 % throughput bound with policy disabled (not measured).
+
 ---
 
 ## Add 3: dnsd
@@ -448,6 +476,19 @@ names. That is correct; document it.
   shortened file crashes the daemon. Write a new file and rename it.
 - **Do NOT** download databases from the daemon.
 
+### Notes from the implementation
+
+- `policy_geo.{c,h}` holds the databases. Only `dnsd`, `resolverd` and
+  `tools/policy-test` are linked with libmaxminddb.
+- `apid` and `doh3d` load policies only to check tokens, so a location rule does
+  not stop them. `put` and `activate` accept location rules once a database
+  path is configured; each daemon still checks for itself when it loads.
+- A configured database that does not open leaves its conditions matching
+  nothing, and is logged. Rejecting the policy instead would leave `dnsd`
+  answering unfiltered under the default `allow`.
+- `POLICY_GEO_CHECK_SECS` shortens the one-minute check, for tests.
+- `resolverd` has no `/metrics`, so the database metrics are `dnsd`'s only.
+
 ### Acceptance
 
 - Known addresses give the expected ASN and country, for 16-bit and 32-bit ASNs
@@ -517,6 +558,22 @@ HMAC, ignore the token and keep the address.
 - A revoked token gets 404; other devices of the same person keep working.
 - A certificate from another CA, or an unlisted one, does not match.
 - A forged TLV from another local process gives no identity.
+
+---
+
+### Notes from the implementation
+
+- The TLV value is version, time, token hash and HMAC-SHA256. The MAC covers a
+  label, the client address, the hash, the time and the query, and is accepted
+  10 s either way. The key is `config:policy_token_key`.
+- Tokens are accepted on apid's TLS listeners only; on a cleartext port the path
+  is a 404.
+- With a token but no key configured, apid answers 503 rather than relaying the
+  query without the identity.
+- A binding is cached 500 ms. If Valkey is away it is kept, never past its TTL.
+- With `dot_ask_client_cert`, a certificate that does not verify fails the
+  handshake; presenting none is accepted.
+- A certificate identifies only on dnsd's DoT listener.
 
 ---
 

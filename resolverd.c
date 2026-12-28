@@ -119,6 +119,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include "dns_wire.h"
+#include "policy_live.h"
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <netdb.h>
@@ -4108,6 +4109,11 @@ static int dns64_excluded(const char *qname) {
  * chain with the correct owner name at each hop. Split out from
  * dns64_maybe_synthesize below so it's unit-testable without a live
  * upstream (dns_resolve_core needs one; this doesn't). */
+/* The response-policy filter of the query this thread is resolving, or NULL.
+ * DNS64 needs it: an address removed by the filter must not come back inside a
+ * synthesized AAAA. Nothing filtered is ever cached. */
+static __thread const pol_filter_t *t_pol_filter;
+
 static void dns64_synthesize_from_a(const resolve_result_t *a_result, resolve_result_t *result) {
     int n = 0;
     for (int i = 0; i < a_result->ancount && n < 32; i++) {
@@ -4126,6 +4132,8 @@ static void dns64_synthesize_from_a(const resolve_result_t *a_result, resolve_re
             continue;
         struct in_addr a4;
         if (inet_pton(AF_INET, a_result->answers[i], &a4) != 1)
+            continue;
+        if (t_pol_filter && !policy_filter_keeps(t_pol_filter, AF_INET, (const uint8_t *) &a4))
             continue;
         uint8_t synth[16];
         dns64_synthesize(g_cfg.dns64_prefix, (const uint8_t *) &a4, synth);
@@ -4207,8 +4215,72 @@ static void ede_for_resolve_failure(int rc, int *ede_code, const char **ede_text
  * ======================================================================= */
 #define DDR_OWNER "_dns.resolver.arpa"
 #define DDR_TTL 300u
-static uint8_t g_ddr_svcb_rdata[512];
-static int g_ddr_svcb_rdata_len = 0;
+#define DDR_MAX_RECORDS 3 /* DoT, HTTP/3, HTTP/2 */
+#define DDR_PLAIN_UDP 512
+static struct {
+    uint8_t rdata[512];
+    int len;
+} g_ddr[DDR_MAX_RECORDS];
+static int g_ddr_count = 0;
+
+/* Add one record, built by the encoder dnsd's zone data uses. */
+static void ddr_add(const char *present) {
+    uint8_t tlv[512];
+    if (g_ddr_count >= DDR_MAX_RECORDS)
+        return;
+    int tl = svcb_present_to_tlv_at(DDR_OWNER, present, tlv, sizeof(tlv));
+    int n = tl > 0 ? svcb_tlv_to_wire(tlv, tl, g_ddr[g_ddr_count].rdata,
+                                      sizeof(g_ddr[g_ddr_count].rdata))
+                   : -1;
+    if (n <= 0) {
+        fprintf(stderr, "[ddr] could not build the SVCB record '%s'\n", present);
+        return;
+    }
+    g_ddr[g_ddr_count++].len = n;
+}
+
+/* 1 if the decision means this query gets no records. */
+static int policy_stops(const pol_decision_t *d, int is_tcp) {
+    return d->not_ready || d->action == POL_REFUSE || d->action == POL_DROP ||
+           d->action == POL_NXDOMAIN || d->action == POL_NODATA ||
+           (d->action == POL_TCP && !is_tcp);
+}
+
+/* The reply for a query the response policy stops; `off` is the end of the
+ * question already in `resp`. Returns its length, or -1 for no reply. */
+static int policy_response(const uint8_t *pkt, int plen, int is_tcp, uint8_t *resp, int off,
+                           int cap, uint16_t flags, const pol_decision_t *d) {
+    if (!d->not_ready && d->action == POL_DROP)
+        return -1;
+    dns_hdr_t *rh = (dns_hdr_t *) resp;
+    int ede = d->ede;
+    if (d->not_ready) {
+        flags |= 2; /* SERVFAIL */
+    } else if (d->action == POL_REFUSE) {
+        flags |= 5;
+        if (ede < 0)
+            ede = POL_EDE_PROHIBITED;
+    } else if (d->action == POL_NXDOMAIN || d->action == POL_NODATA) {
+        flags |= d->action == POL_NXDOMAIN ? 3 : 0;
+        if (ede < 0)
+            ede = POL_EDE_BLOCKED;
+    } else {
+        flags |= DNS_TC; /* POL_TCP */
+    }
+    rh->flags = htons(flags);
+    rh->ancount = rh->nscount = rh->arcount = 0;
+    edns_info_t ei;
+    edns_parse(pkt, plen, &ei);
+    if (ei.present) {
+        int end = edns_append_opt(resp, off, cap, is_tcp, ei.do_bit, 0, &ei, NULL, NULL, ede, NULL,
+                                  -1, 0, NULL, 0, 0, 0, 0);
+        if (end > off) {
+            off = end;
+            rh->arcount = htons(1);
+        }
+    }
+    return off;
+}
 
 /*
  * build_dns_response — resolve the query in pkt[0..plen) and build a
@@ -4218,7 +4290,8 @@ static int g_ddr_svcb_rdata_len = 0;
  * place. Returns the response length, or -1 if the query is malformed
  * enough that nothing should be sent back at all.
  */
-static int build_dns_response(const uint8_t *pkt, int plen, int is_tcp, uint8_t *resp, int cap) {
+static int build_dns_response(const uint8_t *pkt, int plen, int is_tcp, const client_addr_t *client,
+                              int relayed, const uint8_t *token, uint8_t *resp, int cap) {
     if (plen < 12)
         return -1;
     const dns_hdr_t *qh = (const dns_hdr_t *) pkt;
@@ -4245,12 +4318,16 @@ static int build_dns_response(const uint8_t *pkt, int plen, int is_tcp, uint8_t 
     }
     int ancount = 0;
 
-    if (g_ddr_svcb_rdata_len > 0 && qtype == DNS_TYPE_SVCB && !strcasecmp(qname, DDR_OWNER)) {
+    if (g_ddr_count > 0 && qtype == DNS_TYPE_SVCB && !strcasecmp(qname, DDR_OWNER)) {
         /* Answer the discovery query directly — never touches dns_resolve,
          * the cache, or an upstream; this is data about resolverd itself. */
         rh->flags = htons(flags | 0 /* NOERROR */);
-        int n = name_to_wire(qname, resp + off, cap - off);
-        if (n > 0 && off + n + 10 + g_ddr_svcb_rdata_len <= cap) {
+        rh->arcount = 0;
+        int question_end = off;
+        for (int i = 0; i < g_ddr_count; i++) {
+            int n = name_to_wire(qname, resp + off, cap - off);
+            if (n <= 0 || off + n + 10 + g_ddr[i].len > cap)
+                break;
             off += n;
             put16(resp, off, DNS_TYPE_SVCB);
             off += 2;
@@ -4258,20 +4335,51 @@ static int build_dns_response(const uint8_t *pkt, int plen, int is_tcp, uint8_t 
             off += 2;
             put32(resp, off, DDR_TTL);
             off += 4;
-            put16(resp, off, (uint16_t) g_ddr_svcb_rdata_len);
+            put16(resp, off, (uint16_t) g_ddr[i].len);
             off += 2;
-            memcpy(resp + off, g_ddr_svcb_rdata, (size_t) g_ddr_svcb_rdata_len);
-            off += g_ddr_svcb_rdata_len;
-            ancount = 1;
+            memcpy(resp + off, g_ddr[i].rdata, (size_t) g_ddr[i].len);
+            off += g_ddr[i].len;
+            ancount++;
+        }
+        /* Several records can outgrow a datagram: send the client to TCP. */
+        edns_info_t ei;
+        edns_parse(pkt, plen, &ei);
+        int limit = ei.present && ei.max_udp > DDR_PLAIN_UDP ? ei.max_udp : DDR_PLAIN_UDP;
+        if (!is_tcp && off > limit) {
+            rh->flags = htons(flags | DNS_TC);
+            off = question_end;
+            ancount = 0;
         }
         rh->ancount = htons((uint16_t) ancount);
-        rh->arcount = 0;
         return off;
+    }
+
+    /* Response policy (CLAUDE-policy.md Add 4): a stopped query goes no
+     * further, so it causes no upstream query. There are no server cookies
+     * here, so only TCP, TLS and a PROXY header prove an address. */
+    pol_decision_t pd;
+    memset(&pd, 0, sizeof(pd));
+    int pol = 0;
+    int qend = off;
+    if (pol_live_enabled()) {
+        pol_client_t c;
+        memset(&c, 0, sizeof(c));
+        c.addr = *client;
+        c.verified = is_tcp || relayed;
+        c.token = token;
+        pol = pol_live_eval(&c, qname, qtype, 1, &pd);
+        if (pol && policy_stops(&pd, is_tcp)) {
+            int n = policy_response(pkt, plen, is_tcp, resp, qend, cap, flags, &pd);
+            pol_live_release(&pd);
+            return n;
+        }
     }
 
     resolve_result_t result;
     memset(&result, 0, sizeof(result));
+    t_pol_filter = pol && pd.action == POL_FILTER ? pd.filter : NULL;
     int rc = dns_resolve(qname, qtype, &result);
+    t_pol_filter = NULL;
     rh->flags = htons(flags | (uint16_t) (rc < 0 ? 2 /* SERVFAIL */ : result.rcode));
 
     /* Append answer RRs */
@@ -4354,6 +4462,21 @@ static int build_dns_response(const uint8_t *pkt, int plen, int is_tcp, uint8_t 
         }
     }
     rh->ancount = htons((uint16_t) ancount);
+    /* Policy acts on the resolved answer; the cache stays unfiltered. CNAME
+     * targets can still stop the query here. */
+    if (pol && pol_live_wants_answer(&pd)) {
+        if (pol_live_answer(&pd, resp, &off, cap) != 0) {
+            pd.not_ready = 1; /* cannot be filtered, so must not be sent */
+            pd.ede = -1;
+        }
+        if (policy_stops(&pd, is_tcp)) {
+            int n = policy_response(pkt, plen, is_tcp, resp, qend, cap, flags, &pd);
+            pol_live_release(&pd);
+            return n;
+        }
+    }
+    if (pol)
+        pol_live_release(&pd);
     /* RFC 8914: tell an EDNS-speaking client why a failed resolution is
      * SERVFAIL. Only attach an OPT record at all if the client sent one. */
     edns_info_t req_ei;
@@ -4398,18 +4521,19 @@ static int acl_refused_response(const uint8_t *pkt, int plen, uint8_t *resp, int
     return qend;
 }
 
-static int client_allowed_sa(const struct sockaddr *sa) {
-    client_addr_t c;
-    client_from_sockaddr(&c, sa);
-    return acl_allows(g_cfg.client_allow, &c);
+/* The token hash a relay vouched for with query q, or 0. */
+static int relayed_token(const uint8_t *hdr, int hl, const uint8_t *q, int qlen,
+                         uint8_t token[PROXY_ID_HASH_LEN]) {
+    uint8_t key[PROXY_ID_KEY_MAX];
+    int kl = hl > 0 && pol_live_enabled() ? pol_live_token_key(key) : 0;
+    return kl && proxy_v2_identity(hdr, hl, q, qlen, key, kl, (uint64_t) time(NULL), token);
 }
 
-static int client_allowed_fd(int fd) {
-    struct sockaddr_storage ss;
-    socklen_t sl = sizeof(ss);
-    if (getpeername(fd, (struct sockaddr *) &ss, &sl) != 0)
-        return 0;
-    return client_allowed_sa((struct sockaddr *) &ss);
+/* RESOLVERD_ALLOW, with one exception (CLAUDE-policy.md Add 4): a token a relay
+ * vouched for and the active policy names, so that a roaming device is served
+ * from any address. */
+static int client_admitted(const client_addr_t *ca, const uint8_t *token) {
+    return acl_allows(g_cfg.client_allow, ca) || (token && pol_live_has_token(token));
 }
 
 static void proxy_handle(int srv_fd, const uint8_t *pkt, int plen, const struct sockaddr *src,
@@ -4418,15 +4542,19 @@ static void proxy_handle(int srv_fd, const uint8_t *pkt, int plen, const struct 
     /* A loopback relay names its client in a PROXY v2 header; the ACL judges
      * that client, the reply goes back to the relay. */
     client_addr_t ca;
+    const uint8_t *wire = pkt;
     if (proxy_v2_resolve_dgram(&pkt, &plen, src, &ca, 1) != 0)
         return;
-    if (!acl_allows(g_cfg.client_allow, &ca)) {
+    uint8_t hash[PROXY_ID_HASH_LEN];
+    const uint8_t *token = relayed_token(wire, (int) (pkt - wire), pkt, plen, hash) ? hash : NULL;
+    if (!client_admitted(&ca, token)) {
         int r = acl_refused_response(pkt, plen, resp, (int) sizeof(resp));
         if (r > 0)
             sendto(srv_fd, resp, r, 0, src, srclen);
         return;
     }
-    int off = build_dns_response(pkt, plen, 0 /* is_tcp */, resp, (int) sizeof(resp));
+    int off = build_dns_response(pkt, plen, 0 /* is_tcp */, &ca, pkt != wire, token, resp,
+                                 (int) sizeof(resp));
     if (off < 0)
         return;
     sendto(srv_fd, resp, off, 0, src, srclen);
@@ -4528,7 +4656,9 @@ static void proxy_handle_tcp(int cfd) {
         goto done;
     client_addr_t ca;
     client_from_sockaddr(&ca, (struct sockaddr *) &ss);
-    if (proxy_v2_resolve_stream(cfd, &ca, 1) != 0)
+    uint8_t ph[PROXY_V2_MAX_HDR];
+    int phl = 0;
+    if (proxy_v2_resolve_stream_hdr(cfd, &ca, 1, ph, &phl) != 0)
         goto done;
     while (got < 2) {
         int n = (int) recv(cfd, lb + got, 2 - got, 0);
@@ -4551,8 +4681,11 @@ static void proxy_handle_tcp(int cfd) {
     if (pkt[2] & 0x80)
         goto done; /* ignore responses */
     uint8_t resp[DNS_BUF * 2];
-    int off = acl_allows(g_cfg.client_allow, &ca)
-                  ? build_dns_response(pkt, qlen, 1 /* is_tcp */, resp, (int) sizeof(resp))
+    uint8_t hash[PROXY_ID_HASH_LEN];
+    const uint8_t *token = relayed_token(ph, phl, pkt, qlen, hash) ? hash : NULL;
+    int off = client_admitted(&ca, token)
+                  ? build_dns_response(pkt, qlen, 1 /* is_tcp */, &ca, phl > 0, token, resp,
+                                       (int) sizeof(resp))
                   : acl_refused_response(pkt, qlen, resp, (int) sizeof(resp));
     if (off < 0)
         goto done;
@@ -4615,8 +4748,15 @@ static void proxy_handle_dot(int cfd) {
         if (pkt[2] & 0x80)
             goto done; /* ignore responses */
         uint8_t resp[DNS_BUF * 2];
-        int off = client_allowed_fd(cfd)
-                      ? build_dns_response(pkt, qlen, 1 /* is_tcp */, resp, (int) sizeof(resp))
+        struct sockaddr_storage ss;
+        socklen_t sl = sizeof(ss);
+        if (getpeername(cfd, (struct sockaddr *) &ss, &sl) != 0)
+            goto done;
+        client_addr_t ca;
+        client_from_sockaddr(&ca, (struct sockaddr *) &ss);
+        int off = acl_allows(g_cfg.client_allow, &ca)
+                      ? build_dns_response(pkt, qlen, 1 /* is_tcp */, &ca, 0, NULL, resp,
+                                           (int) sizeof(resp))
                       : acl_refused_response(pkt, qlen, resp, (int) sizeof(resp));
         if (off < 0)
             goto done;
@@ -4639,6 +4779,7 @@ static void *dot_client_thread(void *arg) {
 }
 
 static void apply_sandbox(void); /* defined below; drops privs + seccomp post-bind */
+static void resolverd_log(int level, const char *fmt, ...);
 
 static void *proxy_run(void *arg) {
     (void) arg;
@@ -4762,7 +4903,23 @@ static void *proxy_run(void *arg) {
 
     /* All listeners are bound. Drop root, confine the filesystem, and install the
      * syscall filter before the loop touches untrusted query/response bytes. */
+    if (g_cfg.valkey_enabled) {
+        /* the location databases are opened while their paths can be seen */
+        char country[1024] = "";
+        char asn[1024] = "";
+        vk_get("config:policy_geo_country_db", country, sizeof(country));
+        vk_get("config:policy_geo_asn_db", asn, sizeof(asn));
+        pol_live_geo_preload(country, asn, resolverd_log);
+    }
     apply_sandbox();
+
+    /* Loaded before any query is served, then kept current by a thread of its
+     * own. It comes from Valkey, so --no-valkey means no policy. */
+    if (g_cfg.valkey_enabled) {
+        pol_live_cfg_t pc = {"resolverd", g_cfg.valkey_host, g_cfg.valkey_port, g_cfg.valkey_pass,
+                             resolverd_log};
+        pol_live_start(&pc);
+    }
 
     /* The embedded cache store opens after the sandbox: the path is
      * interpreted post-chroot and its files are created as the privdrop
@@ -5224,7 +5381,7 @@ static int read_pem_file(const char *path, char *buf, int bufsz) {
  * plus the RFC 9462 DDR record that advertises it. Both are opt-in and only
  * activate together: a client must never be told about an encrypted
  * endpoint resolverd doesn't actually serve, so the DDR SVCB record
- * (g_ddr_svcb_rdata) is only populated when the DoT context itself loaded
+ * (g_ddr) is only populated when the DoT context itself loaded
  * successfully. Cert/key are read into memory HERE, before apply_sandbox()
  * confines the filesystem — same reasoning as dot_init's eager CA load
  * above (the chroot may not carry these files).
@@ -5257,21 +5414,50 @@ static void dot_server_init(void) {
     /* RFC 7858 §3.2: select "dot" ALPN (shared with dnsd — see dns_wire.c). */
     SSL_CTX_set_alpn_select_cb(g_dot_server_ctx, dot_alpn_select_cb, NULL);
 
-    /* RFC 9462 DDR: precompute the SVCB record advertising this listener,
-     * via the same presentation-format encoder dnsd uses for zone SVCB
-     * records (svcb_present_to_tlv + svcb_tlv_to_wire) — no second encoder. */
+    /* RFC 9462 DDR: advertise this listener. */
     char present[512];
     snprintf(present, sizeof(present), "1 %s alpn=dot port=%d", g_cfg.dot_server_adn,
              g_cfg.dot_server_port);
-    uint8_t tlv[512];
-    int tlvlen = svcb_present_to_tlv(present, tlv, sizeof(tlv));
-    if (tlvlen > 0)
-        g_ddr_svcb_rdata_len =
-            svcb_tlv_to_wire(tlv, tlvlen, g_ddr_svcb_rdata, sizeof(g_ddr_svcb_rdata));
-    if (g_ddr_svcb_rdata_len <= 0) {
-        fprintf(stderr, "[dot-server] failed to build the DDR SVCB record for ADN '%s'\n",
-                g_cfg.dot_server_adn);
-        g_ddr_svcb_rdata_len = 0;
+    ddr_add(present);
+}
+
+/* DDR for DNS over HTTPS (CLAUDE-DoH3.md Add 5): HTTP/3 through doh3d, and
+ * HTTP/2 through apid's public port when that answers from this resolver. Read
+ * once, at startup. It reports configuration, not health. */
+#define DOH3_PORT_DEFAULT 8444
+static int ddr_port(const char *key) {
+    char v[32] = "";
+    int port = vk_get(key, v, sizeof(v)) ? atoi(v) : 0;
+    return port > 0 && port <= 65535 ? port : 0;
+}
+
+static void ddr_doh_init(void) {
+    char adn[256] = "", v[32] = "", backend[32] = "", present[512];
+    if (!vk_get("config:doh3_adn", adn, sizeof(adn)) || !adn[0])
+        return;
+    if (strpbrk(adn, " \t") || !strcmp(adn, ".") || !strncasecmp(adn, "resolver.arpa", 13)) {
+        fprintf(stderr, "[ddr] config:doh3_adn is not a usable host name\n");
+        return;
+    }
+    int h3 = 0, h2 = 0;
+    if (vk_get("config:doh3_enabled", v, sizeof(v)) && !strcmp(v, "1")) {
+        h3 = ddr_port("config:doh3_port");
+        if (!h3)
+            h3 = DOH3_PORT_DEFAULT;
+    }
+    /* h2 only where apid answers it from resolverd (D4) */
+    if (vk_get("config:doh_backend", backend, sizeof(backend)) && !strcmp(backend, "resolverd"))
+        h2 = ddr_port("config:doh_tls_port");
+    static const char path[] = "dohpath=/dns-query{?dns}";
+    int prio = g_ddr_count + 1;
+    if (h3) {
+        snprintf(present, sizeof(present), "%d %s alpn=%s port=%d %s", prio++, adn,
+                 h2 == h3 ? "h2,h3" : "h3", h3, path);
+        ddr_add(present);
+    }
+    if (h2 && h2 != h3) {
+        snprintf(present, sizeof(present), "%d %s alpn=h2 port=%d %s", prio, adn, h2, path);
+        ddr_add(present);
     }
 }
 
@@ -5696,6 +5882,7 @@ int main(int argc, char **argv) {
     if (g_cfg.proto == PROTO_DOT || g_cfg.proto == PROTO_DOH)
         dot_init();
     dot_server_init(); /* no-op unless DOT_SERVER_ENABLED=1; must run before apply_sandbox() */
+    ddr_doh_init();
     /* One-shot modes never sandbox, so the embedded cache store can open
      * here; the daemon path opens it in proxy_run after apply_sandbox(). */
     if (mode_stats || mode_flush || mode_dump || query_name[0])

@@ -418,7 +418,16 @@ the same host — use the ratios, not the absolute numbers.
 - Dashboard: password hashing, constant-time username compare, session reset
   on login, secret-bearing keys hidden in the explorer.
 
-### Coverage caveat and next steps
+### Inputs added with location rules (2026-12-28)
+
+`policy_geo.c` reads MaxMind DB files named by `config:policy_geo_*`, through
+libmaxminddb. Anyone who can write those keys or files chooses what is mapped
+into `dnsd` and `resolverd`: treat them as operator configuration. A file that
+does not open never replaces a good one; values are used only after their type
+and length are checked. A file shortened in place still crashes the daemon
+(it is memory-mapped), so updates must rename a new file over the old.
+
+## Coverage caveat and next steps
 
 Not line-by-line: `build_query_resp` record-emission branches, SRP, catalog
 zones, the rollover engine, eppd object handlers and `object_graph.c` were

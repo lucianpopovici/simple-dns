@@ -523,16 +523,16 @@ then add transports, then add rules that depend on the client.
 |-----:|------|------|-------|
 | 1 | **Done** — `doqd` builds again (OpenSSL 4.0 floor); DoQ job in CI | doq-fixes, Fixes 1 + 2 | — |
 | 2 | **Done** — resolverd accepts PROXY v2 | DoH3, Add 1 | — |
-| 3 | `relay_pool` and `dns_relay_loopback_to` only | DoH3, Add 2 (relay half) | — |
-| 4 | apid: split I/O, HTTP/2, one protocol per port, existing callers | apid-http2, Adds 1–3, 5, 6 | 3 |
-| 5 | apid: public DoH port, `doh_backend` | apid-http2, Add 4 | 2, 4 |
-| 6 | Policy engine, storage, tools | policy, Adds 1 + 2 | — |
-| 7 | Policy in dnsd, then resolverd | policy, Adds 3 + 4 | 6; 2 for relayed clients |
-| 8 | People and devices: bindings, tokens, certificates | policy, Add 6 | 5, 7 |
-| 9 | Remaining DoQ fixes: IPv6, certificate reload, streams, protocol errors | doq-fixes, Fixes 3–6 | 1 |
-| 10 | QUIC helpers, `doh3d` | DoH3, Add 2 (QUIC half) + Add 3 | 1–3, 9 |
-| 11 | `dohpath`, DDR for HTTP/2 and HTTP/3 | DoH3, Adds 4 + 5 | 5, 10 |
-| 12 | ASN and location | policy, Add 5 | 7 |
+| 3 | **Done** — `relay_pool` and `dns_relay_loopback_to` only | DoH3, Add 2 (relay half) | — |
+| 4 | **Done** — apid: split I/O, HTTP/2, one protocol per port, existing callers | apid-http2, Adds 1–3, 5, 6 | 3 |
+| 5 | **Done** — apid: public DoH port, `doh_backend` | apid-http2, Add 4 | 2, 4 |
+| 6 | **Done** — Policy engine, storage, tools | policy, Adds 1 + 2 | — |
+| 7 | **Done** — Policy in dnsd, then resolverd | policy, Adds 3 + 4 | 6; 2 for relayed clients |
+| 8 | **Done** — People and devices: bindings, tokens, certificates | policy, Add 6 | 5, 7 |
+| 9 | **Done** — Remaining DoQ fixes: IPv6, certificate reload, streams, protocol errors | doq-fixes, Fixes 3–6 | 1 |
+| 10 | **Done** — QUIC helpers, `doh3d` | DoH3, Add 2 (QUIC half) + Add 3 | 1–3, 9 |
+| 11 | **Done** — `dohpath`, DDR for HTTP/2 and HTTP/3 | DoH3, Adds 4 + 5 | 5, 10 |
+| 12 | **Done** — ASN and location | policy, Add 5 | 7 |
 | 13 | EDNS Client Subnet — **optional**, only if location rules in dnsd prove too coarse | policy, Add 7 | 12 |
 
 Steps 1, 2, 3 and 6 are independent and can run in parallel. Step 9 may move
@@ -550,9 +550,8 @@ earlier; nothing before step 10 waits for it.
 **Release notes these steps require** (breaking for operators):
 
 - `doqd` needs OpenSSL 4.0 (step 1).
-- HTTP/1.0 is off by default in `apid`: DDNS clients, Prometheus and health
-  probes on port 8053 stop working until `config:http1_port` is set, for example
-  to 8053 (step 4). HTTPS is HTTP/2 only.
+- `apid`'s HTTPS port is HTTP/2 only (step 4). Port 8053 still speaks HTTP/1.0;
+  `config:http1_port 0` makes it cleartext HTTP/2.
 - All name servers of a zone need the same policy, and a daemon from before step 7
   ignores policy and answers everyone (step 7).
 

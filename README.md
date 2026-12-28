@@ -47,8 +47,9 @@ authoritative answer at the delegation cut.
 | **`dnsd`** (`dns_server.c`) | Authoritative core: query resolution, DNSSEC signing, UPDATE/TSIG, AXFR/IXFR/NOTIFY, EDNS/cookies, RFC 9471 delegation referrals | `5353/udp+tcp` (DNS), `8853` (DoT), `127.0.0.1:8054` (read-only `/health`+`/metrics`) | Valkey only |
 | **`certd`** (`certd.c`) | ACME (RFC 8555, dns-01/tls-alpn-01, RFC 8737/8738, RFC 9773 ARI, RFC 8739 STAR) + EST (RFC 7030) cert issuance/renewal | — (outbound to the CA; briefly inbound on `config:acme_tls_alpn_port` during a tls-alpn-01 validation) | Valkey + CA |
 | **`mdnsd`** (`mdnsd.c`) | mDNS (RFC 6762) + DNS-SD (RFC 6763) responder, link-local | `5353` multicast on explicitly-configured interfaces | Valkey (read) |
-| **`apid`** (`apid.c`) | HTTP/HTTPS front: DoH + management API | `8053` (HTTP), `8443` (HTTPS/mTLS) | Valkey + dnsd (DoH forward) |
+| **`apid`** (`apid.c`) | DoH + management API: HTTP/2 over TLS, HTTP/1.0 cleartext | `8053` (HTTP/1.0), `8443` (HTTPS/mTLS) | Valkey + dnsd (DoH forward) |
 | **`doqd`** (`doqd.c`) | DNS-over-QUIC (RFC 9250) sidecar | `8853/udp` (opt-in via `config:doq_enabled`) | Valkey (read) + dnsd (loopback forward) |
+| **`doh3d`** (`doh3d.c`) | DNS over HTTP/3 (RFC 8484, RFC 9114) in front of `resolverd` | `8444/udp` (opt-in via `config:doh3_enabled`) | Valkey (read) + resolverd (loopback) |
 | **`eppd`** (`eppd.c`) | EPP registry front-end (RFC 5730/5734/5731/5732/5733, all phases done) | `700/tcp` (opt-in via `config:eppd_enabled`; mTLS mandatory) | Valkey only |
 | **`dashboard`** (`dashboard/app.py`) | Authenticated control-plane UI | `127.0.0.1:5000` (configurable) | Valkey |
 
@@ -65,6 +66,8 @@ linked by every binary.
 | `mdnsd.c` | `mdnsd`, the mDNS/DNS-SD responder. |
 | `apid.c` | `apid`, the HTTP/HTTPS front for DoH + management. |
 | `doqd.c` | `doqd`, the DNS-over-QUIC (RFC 9250) sidecar. Needs OpenSSL ≥ 4.0 — only this one binary; the rest of the build stays on the 3.0+ floor. |
+| `doh3d.c` (+ `doh3_req.{c,h}`) | `doh3d`, the DoH over HTTP/3 sidecar. Needs OpenSSL ≥ 4.0 and nghttp3 (1.20.0). |
+| `quic_srv.{c,h}`, `relay_pool.{c,h}` | What the QUIC servers and event loops share. |
 | `eppd.c` | `eppd`, the EPP registry front-end (RFC 5730/5734/5731/5732/5733 + RFC 8543 org). Registrar mTLS sessions; publishes domain delegations (NS/A/AAAA/DS) into `zone:*`. All phases done — see `CLAUDE-eppd.md`. |
 | `dns_wire.{c,h}` | `libdnswire`, the shared wire-format library — also the shared Valkey RESP client + keyspace-watch loop (`vkc_*`/`keyspace_watch_loop`), hoisted out of per-daemon copies. Every daemon uses it (dnsd and resolverd since 2026-11-16, `CLAUDE-perf.md`). |
 | `sandbox.{c,h}` | `libsandbox`, the shared privilege-drop / chroot+mountns / seccomp sandbox, linked by `dnsd`, `resolverd`, `eppd`, and (seccomp in audit mode by default) `apid`, `certd`, `mdnsd`, `doqd`. |
@@ -90,10 +93,11 @@ valkey-server &
 ./dns_server
 
 # 4. (optional) the sidecars — each only needs Valkey
-./apid                               # DoH + management on 8053/8443
+./apid                               # DoH + management on 8053/8443 (see "apid ports")
 ./certd --once                       # one ACME/EST renewal check (or run as a daemon)
 ./mdnsd                              # needs config:mdns_enabled=1 + config:mdns_interfaces
 ./doqd                               # needs config:doq_enabled=1; OpenSSL >= 4.0 to build
+./doh3d                              # needs config:doh3_enabled=1 + doh3_adn; see "DoH over HTTP/3"
 ./eppd                                # needs config:eppd_enabled=1 + config:eppd_mtls_ca_pem
 ```
 
@@ -103,6 +107,87 @@ file (`VALKEY_HOST=…` lines). There is no first-boot HTTP portal.
 
 OpenSSL ≥ 3.0 is required. The `Makefile` derives `OSSL_INC`/`OSSL_LIB` via
 `pkg-config`; override them only for a non-standard install.
+
+## apid ports
+
+`apid` speaks HTTP/2 over TLS and HTTP/1.0 in cleartext. Each port speaks one
+protocol.
+
+| Key | Default | Protocol | Serves | Client certificate |
+|-----|---------|----------|--------|--------------------|
+| `config:https_port` | `8443` | HTTP/2 over TLS | everything; management with a verified certificate | required if a CA is set |
+| `config:http_port` | `8053` | HTTP/1.0 cleartext (see `http1_port`) | DoH, health, metrics, DDNS | none |
+| `config:http1_port` | same as `http_port` | HTTP/1.0 cleartext | same as `http_port` | none |
+| `config:doh_tls_port` | `0` (off) | HTTP/2 over TLS | `/dns-query`, `/health` only | never requested |
+
+For cleartext HTTP/2 (prior knowledge), for example behind a reverse proxy, set
+`config:http1_port` and restart `apid`: `0` turns port 8053 into HTTP/2, and
+another number serves HTTP/1.0 there while 8053 speaks HTTP/2.
+
+**Breaking change:** the TLS port speaks only HTTP/2, so clients must offer ALPN
+`h2`. Management is not possible over HTTP/1.0: it needs HTTPS.
+
+### Public DoH
+
+`config:doh_tls_port` (for example `443`) serves DoH to clients without a
+certificate, while the management port keeps refusing them. It uses
+`cert:current`, whose names must cover the host name clients use. Its
+connections are counted apart (`config:doh_max_conns`, default 1024).
+
+`config:doh_backend` picks who answers on that port: `dnsd` (default,
+authoritative) or `resolverd` (recursive, on `config:doh_resolver_port`,
+default 5354; queries up to 8,192 octets; 8 s timeout). The other ports always
+use `dnsd`. Run a `resolverd` that accepts PROXY v2 before switching. It judges
+each client by its own address against `RESOLVERD_ALLOW`: do **not** open that
+list to the internet for roaming clients. A change to any of these keys needs a
+restart of `apid`.
+
+A DoH `GET` can carry any DNS message up to about 65,400 octets; `POST` up to
+65,535, with the same practical ceiling, since the query reaches `dnsd` in one
+UDP datagram behind a PROXY v2 header.
+
+Building `apid` needs nghttp2 1.59.0 or newer and `pkg-config`
+(`libnghttp2-dev`); nothing else does.
+
+### DoH over HTTP/3
+
+`doh3d` answers `https://<adn>:<port>/dns-query` from `resolverd`. Build it with
+`make doh3d` (OpenSSL ≥ 4.0 and nghttp3; not part of `make all`).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `config:doh3_enabled` | `0` | Must be `1` |
+| `config:doh3_port` | `8444` | UDP port; 443 in production |
+| `config:doh3_dns_port` | `5354` | resolverd's `LISTEN_PORT` |
+| `config:doh3_adn` | — | Required. Host name clients connect to |
+| `config:doh3_max_conns` | `1024` | Open connections |
+| `config:doh3_workers` | `64` | Relay threads; raise `RESOLVERD_UDP_WORKERS` with it |
+| `config:doh3_relay_timeout_ms` | `8000` | Wait for resolverd |
+
+The certificate is `cert:current`, or the files named by `DOH3D_CERT_PEM` and
+`DOH3D_KEY_PEM` (read once, at start). It must cover `doh3_adn`. `doh3d` shares
+a port number with `apid` only if that port also answers from `resolverd`
+(`doh_tls_port` with `doh_backend=resolverd`). `resolverd` judges each client by
+its own address: `RESOLVERD_ALLOW` applies, or a policy token.
+
+### Telling clients about DoH (DDR)
+
+`resolverd` answers `_dns.resolver.arpa SVCB` (RFC 9462) with one record per
+way to reach it encrypted: its DoT listener; HTTP/3 when `config:doh3_enabled`
+is `1`; HTTP/2 when `config:doh_backend` is `resolverd` and
+`config:doh_tls_port` is set. The DoH records name `config:doh3_adn` (required),
+carry `dohpath=/dns-query{?dns}`, and become one `alpn=h2,h3` record when the
+two ports are the same. They never carry a token.
+
+Limits:
+
+- Clients upgrade automatically on a public address only if the certificate
+  holds the resolver's **IP address** (RFC 9462 §4.2). On private addresses
+  they may accept DoH3 without that, when it is on the same IP (§4.3).
+- DDR reports configuration, not health, and is read when `resolverd` starts.
+  If `doh3d` is down, clients keep trying it until the 300 s TTL ends.
+- Networks that block UDP 443 need `doh_backend=resolverd` for DoH to keep
+  working; without it clients fall back to DoT or plain DNS.
 
 ## Standards implemented
 
@@ -183,6 +268,8 @@ glance:
   the same pattern `apid` uses for DoH. Needs OpenSSL ≥ 4.0 to build (only
   this binary; the rest of the fleet stays on 3.0+). `dnsd` publishes TLSA
   `3 1 1` for `_853._udp.<name>` on cert change, alongside DoT's `_853._tcp`.
+  Listens on IPv4 and IPv6. Limits: `config:doq_max_conns` (1024) and
+  `config:doq_max_streams` (2048).
 - **SIG(0) + SRP**: RFC 2931 transaction-signature verification for UPDATE
   (an asymmetric alternative to TSIG, per-zone `KEY` RR trust store) and RFC
   9665 SRP + RFC 9664 Update Leases — opt-in (`config:srp_enabled`) device
@@ -254,7 +341,8 @@ The full schema is in the `dns_server.c` header comment; the most-edited keys:
 | `config:resolverd_privdrop_user` / `config:resolverd_privdrop_group` / `config:resolverd_chroot_dir` / `config:resolverd_isolation_mode` / `config:resolverd_seccomp_mode` | `resolverd`'s own sandbox, mirroring the `dnsd` keys above (env `RESOLVERD_USER` / `RESOLVERD_GROUP` / `RESOLVERD_CHROOT` / `RESOLVERD_ISOLATION` / `RESOLVERD_SECCOMP`). Applied after the listeners bind, before the proxy loop. Scoped separately from `dnsd` because `resolverd` makes outbound connections and resolves upstream hostnames, so its chroot must carry resolver files + a CA bundle. `resolverd_seccomp_mode` defaults to `enforce` (the whitelist was harvest-validated across every upstream transport on glibc/Fedora); set it to `audit` to re-harvest before trusting `enforce` on a different libc/kernel. |
 | `config:<d>_privdrop_user` / `config:<d>_privdrop_group` / `config:<d>_chroot_dir` / `config:<d>_isolation_mode` / `config:<d>_seccomp_mode` for `<d>` = `apid`, `certd`, `mdnsd`, `doqd` | Each sidecar's own `libsandbox` settings (CSA-SBX-002; env `APID_*` / `CERTD_*` / `MDNSD_*` / `DOQD_*` with suffixes `USER` / `GROUP` / `CHROOT` / `ISOLATION` / `SECCOMP`). Applied after the listeners bind, before any thread starts. Started as root, each drops to the privdrop user (default `nobody`); `certd` keeps `CAP_NET_BIND_SERVICE` only, for the on-demand tls-alpn-01 listener on port 443. seccomp defaults to `audit` for these four: check the audit log, then set `enforce`. A chroot is opt-in; `certd`'s must carry `resolv.conf`, `nsswitch.conf` and the CA bundle. |
 | `config:stale_cache_size` / `config:stale_refresh_sample` | dnsd's RFC 8767 serve-stale copy (PERF-007): zone/ddns/srp reads are copied into an in-process table (default 4096 entries, 0 = off; read at boot) on ~1 in `stale_refresh_sample` reads (default 16), and served while Valkey is unreachable. A key Valkey reports missing, or that changes, is dropped from it. dnsd no longer writes `stale:*` keys to Valkey; old ones expire on their own (7-day TTL). |
-| `config:apid_max_conns` | Concurrent connections `apid` serves (default 128; CSA-DOS-003). Each connection gets its own thread with 10 s read/write timeouts; past the cap a new connection is closed at once. |
+| `config:apid_max_conns` | Concurrent connections `apid` serves (default 128; CSA-DOS-003). Each connection gets its own thread; past the cap a new connection is closed at once. HTTP/2 connections stay open (until 30 s idle), so raise this for many DoH clients. |
+| `config:http_port` / `config:https_port` / `config:http1_port` | `apid`'s ports, see "apid ports". `0` turns one off; anything else than `0` or a port number stops startup, as does giving two of them the same number (except `http1_port` = `http_port`, the default when unset). A change needs a restart of `apid`. |
 | `config:eppd_registrar_pw:<clID>` / `config:eppd_registrar_cert:<clID>` | EPP registrar credentials (CSA-CRYPTO-001). Store the password as the PBKDF2-SHA256 string printed by `echo 'password' \| eppd --hash-password`; a plaintext value still works but logs a warning on every login. The optional `registrar_cert` value is the SHA-256 fingerprint of that registrar's client certificate (`openssl x509 -noout -fingerprint -sha256`); when set, the clID can only log in over that certificate. Five failed logins lock the clID out for 1 s, doubling up to 300 s. |
 | `resolverd --allow <list>` (env `RESOLVERD_ALLOW`) | Client ACL for `resolverd` (CSA-AUTH-007): comma-separated IPv4/IPv6 prefixes; anyone else gets REFUSED over UDP, TCP and DoT. Default `127.0.0.0/8, ::1, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, fc00::/7`. `--no-dnssec` now really turns validation off and `--no-mdns` skips the mDNS attempt for `.local`. A relay on loopback may name its client in a PROXY v2 header (UDP and TCP, not DoT); the ACL then judges that client, and a header naming no address is refused. Any loopback process can send one, so do not put a proxy in front of `resolverd` that passes client bytes through from loopback: its clients could claim any address. |
 | `config:mdns_enabled` / `config:mdns_interfaces` | Enable `mdnsd` and its interface allowlist (`"all"` or a comma-separated list; it refuses to start unset). |
@@ -301,7 +389,10 @@ e.g. `1 svc.example.net. alpn=h2,h3 port=8443 ipv4hint=192.0.2.1` — by
 `svcb_present_to_tlv` in `libdnswire` (the control plane's writer; the test
 helper `tests/test_svcb --encode "<presentation>"` emits the same hex). Supported
 SvcParamKeys: `mandatory`, `alpn`, `no-default-alpn`, `port`, `ipv4hint`, `ech`,
-`ipv6hint`.
+`ipv6hint`, `dohpath` (RFC 9461: a relative URI template with a `dns` variable,
+e.g. `dohpath=/dns-query{?dns}`). At a `_dns` or `_<port>._dns` name,
+`svcb_present_to_tlv_at` refuses a record whose `alpn` has `h2` or `h3` without
+`dohpath`. Zone `_dns` records are never published for you.
 
 The primary zone (`config:zone_name`) seeds itself from the legacy global
 `config:*`/`dnssec:*` keys, so a single-zone deployment keeps its existing
@@ -381,6 +472,111 @@ query. Subscribers re-subscribe with backoff across a Valkey restart.
 Three sinks run in parallel: stdout/stderr with ISO-8601 timestamps, local
 syslog (level via `config:syslog_*`), and optional remote syslog. Query logs go
 to `config:query_log_path` when set.
+
+## Response policy
+
+`dnsd` and `resolverd` can give different clients different answers, by network,
+user, device, token or certificate (`CLAUDE-policy.md`). Policies are written as
+text, checked before they are stored, and versioned:
+
+    make policy-tools
+    tools/policy-test check policy.txt
+    tools/policy-test eval -f policy.txt --client 10.20.0.5 www.example.com A
+    tools/policy-test put policy.txt        # store a version
+    tools/policy-test activate 3            # use it; also how you roll back
+
+The dashboard's Policy page and `apid`'s management port (`POST /policy/check`,
+`/policy/put`, `/policy/activate?version=N`) do the same.
+
+Set `config:policy_enabled` to `1` to enforce. `dnsd` and `resolverd` notice a
+change within a second. Blocked queries are logged, and `dnsd` counts hits per
+rule in `/metrics`, which the Policy page shows. `resolverd` has no metrics, and
+with `--no-valkey` it has no policy.
+
+### Location rules
+
+`asn=`, `country=` and `continent=` identify a client by where its address is,
+from MaxMind DB files you provide. Build with libmaxminddb
+(`libmaxminddb-dev`; `GEO=0` leaves it out) and set:
+
+| Key | Meaning |
+|---|---|
+| `config:policy_geo_country_db` | Path of a country database (`country.iso_code`, `continent.code`) |
+| `config:policy_geo_asn_db` | Path of an ASN database (`autonomous_system_number`) |
+
+- Without the library, or with neither key set, a policy that uses these
+  conditions is rejected.
+- Private, loopback and unlisted addresses are unknown and match no condition.
+- The daemons check once a minute for a new file. **Write a new file and rename
+  it over the old one.** A file overwritten in place crashes the daemon, because
+  it is memory-mapped.
+- The files are opened before the sandbox. Updating without a restart needs
+  their directory readable after privileges are dropped, and inside the chroot
+  if one is set.
+- The daemons never download databases.
+- `dnsd`'s `/metrics` has the databases' age, lookups, failures and unknown
+  clients (`policy_geo_*`).
+- `tools/policy-test eval --country-db F --asn-db F --client IP ...` shows what
+  an address resolves to.
+- `dnsd` sees the address of the resolver that asks, not of its users.
+
+### Identifying people and devices
+
+- **Address bindings** (`user=`, `device=`, `role=`): a DHCP or VPN hook records
+  who holds an address with `tools/policy-bind add 10.0.0.7 --ttl 3600 --user
+  alice`. Examples are in `tools/hooks/`. Give the hook its own Valkey user
+  (the ACL line is in `tools/policy-bind`). A binding without a TTL is ignored.
+  Plain UDP does not prove an address, so use `verified=yes` and a `tcp` rule.
+- **Tokens** (`token=`): `tools/policy-test token` or the Policy page makes one.
+  The device uses `https://<host>/dns-query/<token>`. Set a relay key first, the
+  same for every daemon: `config:policy_token_key`, 32 to 64 random octets in
+  hex, for example from `openssl rand -hex 32`. Tokens are accepted over TLS
+  only. To revoke one, activate a version without its hash. With `resolverd`, a
+  valid token is served from any address, past `RESOLVERD_ALLOW`.
+- **Certificates** (`cert=`, DoT to `dnsd`): set `config:dot_ask_client_cert=1`
+  and `config:mtls_ca_pem`. The value is the SHA-256 of the public key:
+  `openssl x509 -in client.pem -pubkey -noout | openssl pkey -pubin -outform der
+  | sha256sum`.
+
+Before you rely on it:
+
+- Every name server of a zone needs the same policy, and a daemon from an older
+  build ignores policy and answers everyone.
+- Clients that validate DNSSEC themselves reject changed answers for signed names.
+- `filter` removes A and AAAA records. It does not edit the `ipv4hint` and
+  `ipv6hint` values inside HTTPS and SVCB records.
+- A rule with `type=` matches the type asked for.
+- Transfers, UPDATE and NOTIFY are not affected, also with a `deny` default.
+
+### Copying policy to other instances
+
+Each instance reads policy from its own Valkey, and zone transfers do not carry
+it. Edit on one instance, then copy its active version to the others:
+
+    make policy-tools
+    tools/sync-policy.sh ns2 ns3          # HOST or HOST:PORT of each peer's Valkey
+
+The script stores and activates the version on every peer whose active text
+differs, so it is safe to run from cron. A rollback is copied the same way. It
+exits non-zero if any peer failed, and carries on with the rest. The source is
+`DNS_VALKEY_HOST`/`_PORT`; one `DNS_VALKEY_PASSWORD` serves source and peers.
+
+Valkey connections are not encrypted: do not expose Valkey, use a VPN or an SSH
+tunnel (`ssh -N -L 6381:127.0.0.1:6379 ns2`, then sync to `127.0.0.1:6381`).
+
+Only the policy version is copied. Set these up on each instance:
+
+- `config:policy_enabled`, `config:policy_default`, the `dnsd_`/`resolverd_`
+  overrides and the logging keys;
+- the location databases and their `config:policy_geo_*` paths;
+- `config:policy_token_key`, if token URLs are used. It may differ between
+  instances; `apid`, `doh3d` and the daemons they forward to share one Valkey;
+- `policy:bind:*` entries: they expire and are not part of a version, so the
+  DHCP or VPN hook must write them to every instance that serves that client.
+
+Instances switch one after another, and their version numbers may differ. Do not
+use Valkey's `REPLICAOF` for this: it copies every key, including settings and
+secrets, and leaves the replica read-only.
 
 ## Build & test
 

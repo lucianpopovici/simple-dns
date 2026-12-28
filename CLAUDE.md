@@ -85,9 +85,16 @@ unreachable the server opens a config portal on `CONFIG_PORT` (default 8080).
 | `dns_server.c` | **`dnsd`** — the authoritative core (~3600 lines). ACME/EST extracted in Step 2, mDNS in Step 3, the HTTP/DoH/portal surface in Step 4. Now: DNS/DoT + localhost `/health`+`/metrics` only. |
 | `certd.c` | **`certd`** — ACME + EST certificate sidecar (migration Step 2, done). Talks only to Valkey and the CA. |
 | `mdnsd.c` | **`mdnsd`** — mDNS/DNS-SD responder (migration Step 3, done). Link-local only; explicit interface allowlist via `config:mdns_interfaces`. |
-| `apid.c` | **`apid`** — HTTP/HTTPS front for DoH + management (migration Step 4, done). Forwards DoH to `dnsd`; all writes go to Valkey. |
+| `policy.{c,h}` | **libpolicy** — compiles a response policy and answers which rule a client and question get. No I/O, no packets (`make check-policy`, `make fuzz-policy`). |
+| `policy_store.{c,h}` | The one place that knows the `policy:*` key layout: put, check, load, activate (`make check-policy-store`). `tools/policy-test` is its command line. |
+| `policy_geo.{c,h}` | Location lookups from MaxMind DB files (`CLAUDE-policy.md` Add 5, `make check-policy-geo`). libmaxminddb is optional; only `dnsd`, `resolverd` and `policy-test` link it. |
+| `policy_live.{c,h}` | The policy runtime `dnsd` and `resolverd` share: load, poll, evaluate, apply to an answer (`make check-policy-dnsd`, `check-policy-resolverd`). |
+| `relay_pool.{c,h}` | Worker threads that run loopback DNS relays for an event loop (bounded queue, eventfd completion). |
+| `apid.c` (+ `apid_req.{c,h}`, `apid_h2.{c,h}`) | **`apid`** — HTTP/2 front for DoH + management (migration Step 4, done). Forwards DoH to `dnsd`; all writes go to Valkey. |
 | `resolverd.c` | **`resolverd`** — recursive/forwarding resolver + cache + DNSSEC **validation** (the recursive role; formerly `dns_client.c`). Distinct daemon from `dnsd`; own `make resolverd` target + `make check-resolverd`. |
 | `doqd.c` | **`doqd`** — DNS-over-QUIC sidecar (RFC 9250, done). Relays framed messages to `dnsd`'s loopback DNS port; writes nothing. |
+| `doh3d.c` (+ `doh3_req.{c,h}`) | **`doh3d`** — DNS over HTTP/3 in front of `resolverd` (`CLAUDE-DoH3.md`, `make check-doh3`, `fuzz-doh3`); writes nothing. |
+| `quic_srv.{c,h}` | The QUIC server code `doqd` and `doh3d` share. Nothing else may link it. |
 | `eppd.c` | **`eppd`** — EPP registry front-end (RFC 5730/5734/5731/5732/5733, Phase 1+2 done; Phase 3 extensions open). Registrar mTLS sessions; writes `epp:*` + delegation `zone:*` (NS/A/AAAA/DS) records; RFC 3915 RGP lifecycle + RFC 5731 transfer. Own `make eppd`/`make check-eppd`/`make fuzz-eppd`. |
 | `simple_dns.c` | Smaller reference implementation; links `libdnswire` (Step 1 decision), uses non-compressing `append_rr_plain`. |
 | `tests/` | Unit tests: `make check-dnssec` (DNSSEC known-answer + negative), `make check-wire` (name parser). |
@@ -189,6 +196,12 @@ Source-of-truth specs — ground protocol decisions in these, do not guess:
  clients                           forwards the framed message to dnsd's
                                     loopback DNS port, same relay pattern
                                     apid uses for DoH. Writes nothing.
+
+   ▲
+   │ DNS-over-HTTP/3 (8444/udp, opt-in)
+   └──────────────────── doh3d ─── reads config:*/cert:current from Valkey;
+ clients                           forwards to resolverd's loopback port.
+                                    Writes nothing.
 
    ▲
    │ EPP (700/tcp, RFC 5734, mTLS mandatory — no plain-TLS fallback)
@@ -364,6 +377,10 @@ client; a header naming no address matches nothing. The receiving helpers
 keeps the socket source for such a header. The DoT listener never reads one.
 Guarded by `make check-resolverd-proxy`.
 
+DDR (RFC 9462, `CLAUDE-DoH3.md` Add 5): the `_dns.resolver.arpa` answer lists
+the DoT listener and, from `config:doh3_*`/`doh_backend`/`doh_tls_port` read at
+startup, DoH over HTTP/3 and HTTP/2 (`make check-ddr`).
+
 Reads/writes Valkey: its persisted cache namespace only. It does not read the
 authoritative zone.
 
@@ -371,7 +388,12 @@ authoritative zone.
 
 - **Done (migration Step 4):** `apid.c`. Instead of nginx/envoy the project
   uses a small in-house front (decision recorded in `specs/CLAUDE-migration.md`).
-  `apid` terminates HTTP/HTTPS, serves DoH by forwarding the DNS message to
+  `apid` terminates HTTP/2 over TLS and HTTP/1.0 in cleartext (cleartext
+  HTTP/2 when `config:http1_port` moves HTTP/1.0 away;
+  `CLAUDE-apid-http2.md`): `apid.c` holds the endpoints and their
+  authorisation once, `apid_req.c` the version-independent request rules
+  (fuzzed, `make fuzz-apid-h2`), `apid_h2.c` the nghttp2 loop, `relay_pool.c`
+  the DoH relays off that loop. `apid` serves DoH by forwarding the DNS message to
   `dnsd`'s loopback DNS port (UDP, TCP retry on truncation — it never parses
   DNS payloads; it prefixes a PROXY v2 header with the HTTP client's address,
   shared relay `dns_relay_loopback` in libdnswire, so dnsd's RRL/cookies/ACLs
@@ -425,20 +447,37 @@ keeps the others building on older distros.
 Config (Valkey, **read-only** — `doqd` writes nothing):
 `config:doq_enabled` (must be `"1"`, default off — never on by accident),
 `config:doq_port` (default 8853), `config:doq_dns_port` (dnsd's loopback DNS
-port), `config:doq_max_conns`. TLS material: `cert:current` (written by
-`certd`), falling back to `config:tls_cert_pem`/`config:tls_key_pem` — same
-contract as `dnsd`/`apid`. Live-reloads on a `cert:current`/`config:doq_*`
-keyspace-notification watcher, mirroring `apid`'s; certificate rotation
-mutates the one long-lived QUIC `SSL_CTX` in place (`SSL_CTX_use_certificate`)
-rather than swapping the pointer, because `SSL_new_listener` takes its own
-reference to the ctx at listener-creation time and never re-reads a global —
-swapping which object a variable points to would not reach the running
-listener.
+port), `config:doq_max_conns`, `config:doq_max_streams` (streams being
+answered, all connections together; default 2048). TLS material: `cert:current`
+(written by `certd`), falling back to
+`config:tls_cert_pem`/`config:tls_key_pem` — same contract as `dnsd`/`apid`.
+Live-reloads on a `cert:current`/`config:doq_*` keyspace-notification watcher,
+mirroring `apid`'s. A rotation never touches the `SSL_CTX` the listeners hold:
+a certificate callback gives each new connection the current leaf, chain and
+key, and an unusable update leaves the previous ones.
+
+It listens on IPv4 and IPv6 (one socket each). Each stream is answered on its
+own thread (16 per connection) with a 5 s read and write deadline; a non-zero
+message ID or bad framing closes the connection (RFC 9250 §4.3). Known
+deviation: an edns-tcp-keepalive option is not detected, since `doqd` never
+parses the DNS payload. Guarded by `make check-doq-behaviour`.
 
 `dnsd`'s only DoQ-related duty: it publishes TLSA `3 1 1` for
 `_853._udp.<name>` on cert change (`cert_publish_tlsa`), alongside DoT's
 `_853._tcp` — `dnsd` still owns TLSA-on-cert-change per the ownership table,
 `doqd` publishes nothing.
+
+### `doh3d` — DNS-over-HTTP/3 sidecar (RFC 8484 over RFC 9114)
+
+**Done.** `doh3d.c`. Terminates QUIC and HTTP/3 (nghttp3) on one event-loop
+thread and relays each query to `resolverd`'s loopback port through
+`relay_pool`, with the client's address (and a policy token's hash) in a PROXY
+v2 header. It never parses the DNS message, and never relays without the
+client's address: `resolverd` would take it for loopback. Its request rules are
+`apid`'s under smaller limits (`doh3_req.c`, fuzzed). Reads
+`config:doh3_*`, `cert:current`, the policy tokens; writes nothing. Sandbox as
+`doqd` (`config:doh3d_*`, `DOH3D_*`, seccomp `audit` by default). Needs OpenSSL
+≥ 4.0 and nghttp3.
 
 ### `eppd` — EPP registry front-end (RFC 5730/5734/5731/5732/5733)
 
@@ -578,6 +617,8 @@ HTTP front-ends. Define and enforce this.
 | `ixfr:*` | dnsd (records each A/AAAA change) | dnsd | RFC 1995 IXFR journal (incremental diff; gap → AXFR fallback) |
 | `mdns:*` | dashboard | mdnsd | mDNS/DNS-SD records |
 | `dnssec:*` | dnsd / key tooling | dnsd | ZSK/KSK material |
+| `policy:*` (except `policy:bind:*`) | dashboard, apid (both through `policy_store.c` / `tools/policy-test`) | dnsd, resolverd, apid, doh3d | Response-policy versions, `policy:active`, `policy:seq` (`CLAUDE-policy.md`) |
+| `policy:bind:<ip>` | DHCP, VPN or SSO hook (`tools/policy-bind`), with a TTL | dnsd, resolverd | Which user or device holds an address |
 | `cert:current` | certd | dnsd, apid, doqd, eppd (hot-reload) | Active TLS cert + key |
 | `acme:*` | certd | certd | ACME account key, order state |
 | `cache:*` | resolverd | resolverd | Persisted resolver cache. ADR-008 pilot: with `RESOLVERD_CACHE_BACKEND=objectdb` this namespace moves out of Valkey into resolverd's embedded objectdb store (`object_graph.{c,h}`, vendored+pinned) — same single-owner contract, no bus change |
@@ -608,8 +649,8 @@ storm.
 The Valkey bus is a **versioned contract**, not an ad-hoc set of strings
 (`CLAUDE-architecture.md` ADR-003, Accepted option C):
 
-- **Version key.** `schema:version` holds `major.minor` (current **1.1** — adds
-  the dnsd-owned `zidx:*` name index). Every
+- **Version key.** `schema:version` holds `major.minor` (current **1.2** — 1.1
+  added the dnsd-owned `zidx:*` name index, 1.2 the `policy:*` versions). Every
   daemon compares it against its compiled `SCHEMA_VERSION` at startup via
   `schema_version_check()` (in `libdnswire`): a **major** mismatch is fatal —
   the daemon refuses to start; a **minor** mismatch warns and continues

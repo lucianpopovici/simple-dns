@@ -1,0 +1,7 @@
+policy g
+ identify country=RO,unknown asn=64500 continent=EU
+ identify user=alice role=staff device=x
+ drop
+ tcp ttl=30
+ nodata type=MX
+ default deny

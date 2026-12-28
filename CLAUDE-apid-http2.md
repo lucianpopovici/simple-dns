@@ -1,17 +1,17 @@
-# apid — HTTP/2 by default, HTTP/1.0 as an option
+# apid — HTTP/2 over TLS, HTTP/1.0 in cleartext
 
 Feature spec for HTTP/2 (RFC 9113) in `apid`, for DoH and the management API.
 Anchors are against `main` @ `0460878` (2026-11-16). **Status: specced; D1, D2
-and D3 decided 2026-12-27. Nothing is implemented or prototyped.**
+and D3 decided 2026-12-27. Adds 1–6 are implemented.**
 
 | Add | Feature | Status |
 |----:|---------|--------|
-| 1 | Separate request handling from HTTP/1.0 I/O | Specced |
-| 2 | HTTP/2 front end (nghttp2) | Specced |
-| 3 | One protocol per port; `config:http1_port` | Specced |
-| 4 | Public DoH port; `config:doh_tls_port`, `config:doh_backend` | Specced |
-| 5 | DoH request-handling fixes | Specced |
-| 6 | Move existing HTTP/1.x callers | Specced |
+| 1 | Separate request handling from HTTP/1.0 I/O | **Done** |
+| 2 | HTTP/2 front end (nghttp2) | **Done** |
+| 3 | One protocol per port; `config:http1_port` | **Done** |
+| 4 | Public DoH port; `config:doh_tls_port`, `config:doh_backend` | **Done**, token paths included |
+| 5 | DoH request-handling fixes | **Done** |
+| 6 | Move existing HTTP/1.x callers | **Done** |
 
 Adds 1–3 and 6 land together: Add 3 breaks callers that Add 6 fixes.
 
@@ -38,29 +38,22 @@ Each port speaks one protocol, so nothing has to guess from the first bytes.
 | Key | Default | Protocol | Serves | Client certificate |
 |-----|---------|----------|--------|--------------------|
 | `config:https_port` | `8443` | HTTP/2 over TLS | everything, management with a verified certificate | required if a CA is set |
-| `config:http_port` | `8053` | HTTP/2 cleartext, prior knowledge | DoH, health, metrics, DDNS | — |
-| `config:http1_port` **(new)** | `0` (off) | HTTP/1.0 cleartext | same as `http_port` | — |
+| `config:http_port` | `8053` | HTTP/1.0 cleartext; HTTP/2 prior knowledge if `http1_port` differs | DoH, health, metrics, DDNS | — |
+| `config:http1_port` **(new)** | = `http_port` | HTTP/1.0 cleartext | same as `http_port` | — |
 | `config:doh_tls_port` **(new)** | `0` (off) | HTTP/2 over TLS | `/dns-query`, `/health` only | never requested |
 
-### D1 — HTTP/2 by default, HTTP/1.0 on its own port
+### D1 — HTTP/2 over TLS, HTTP/1.0 in cleartext
 
-HTTP/1.0 is served only on `config:http1_port`, and only in cleartext. HTTPS is
-HTTP/2 only.
+HTTPS is HTTP/2 only. HTTP/1.0 is served only in cleartext, on
+`config:http1_port`.
 
-**Compatibility.** If `http1_port` equals `http_port`, that port serves HTTP/1.0
-only and the cleartext HTTP/2 listener is not opened. So
+**Default (changed 2026-12-28).** An unset `http1_port` is `http_port`, so 8053
+serves HTTP/1.0 and the cleartext HTTP/2 listener is not opened. DDNS updates
+from routers and scripts, Prometheus scrapes and health probes keep working
+after an upgrade. `SET config:http1_port 0` (or another number) and a restart
+give 8053 HTTP/2 with prior knowledge.
 
-    SET config:http1_port 8053
-
-followed by a restart restores today's behaviour on 8053. Without it, these stop
-working:
-
-- DDNS updates from routers and scripts (`/update?hostname=…&key=…`);
-- Prometheus scrapes of `/metrics` and HTTP health probes of `/health`;
-- the project's own dashboard, which reads `/metrics` on 8053 by default
-  (`DNS_METRICS_PORT`, `dashboard/app.py:47`). Add 6 fixes that one.
-
-Management over HTTP/1.0 is no longer possible: it needs HTTPS.
+Management over HTTP/1.0 is not possible: it needs HTTPS.
 
 ### D2 — public DoH on its own TLS port
 
@@ -215,13 +208,14 @@ live" (`apid.c:996`); for these four keys say "restart apid" instead.
 
 - **Do NOT** offer HTTP/1.0 on a TLS port.
 - **Do NOT** set `is_mgmt` on `http1_port`, `http_port` or `doh_tls_port`.
-- **Do NOT** enable `http1_port` automatically when an HTTP/1.x client appears.
+- **Do NOT** switch a port's protocol when an HTTP/1.x client appears.
 
 ### Acceptance
 
 | Configuration | Expected |
 |---------------|----------|
-| Defaults | 8443 and 8053 speak HTTP/2 only; HTTP/1.0 on 8053 gets 505 |
+| Defaults | 8443 speaks HTTP/2, 8053 HTTP/1.0 |
+| `http1_port=0` | 8053 speaks HTTP/2 only; HTTP/1.0 there gets 505 |
 | `http1_port=8055` | HTTP/1.0 on 8055, cleartext HTTP/2 still on 8053 |
 | `http1_port=8053` | HTTP/1.0 on 8053; existing DDNS and metrics clients work unmodified |
 | `doh_tls_port=443` | HTTP/2 DoH on 443, no certificate requested |
@@ -313,13 +307,12 @@ row goes unnoticed in practice.
 1. **Dashboard:** change `DNS_METRICS_PORT` (`dashboard/app.py:47`, `:2300`)
    from 8053 to 8054, dnsd's own metrics port. It no longer depends on `apid`.
    That port listens on localhost only, so a dashboard on another host must keep
-   using `apid` with `http1_port` set.
+   using `apid`'s HTTP/1.0 port.
 2. **Makefile checks:** those that use the plain port (`check-apid-concurrency`,
    `check-apid-auth`) and `tests/client_probe.py` set `config:http1_port`
    and restore it afterwards. HTTPS checks using `curl` negotiate
    HTTP/2 without changes.
-3. **Release note**, marked breaking: the new default, who is affected (D1 list)
-   and the fix, `SET config:http1_port 8053` and restart `apid`.
+3. **Release note**, marked breaking: the HTTPS port is HTTP/2 only.
 
 `apid`'s own fetch of dnsd's `/metrics` (`apid.c:596`) is an HTTP/1.0 client
 request and does not change.
@@ -333,6 +326,19 @@ request and does not change.
 - Run the authorisation matrix from `check-apid-auth` on **all four** ports.
 - `make fuzz-apid-h2`: request assembly and `doh_extract`. nghttp2 is fuzzed
   upstream.
+
+## Notes from the implementation
+
+- nghttp2 1.59.0 has no `*2` functions, so `apid_h2.c` uses
+  `nghttp2_session_mem_recv`/`_send` and `nghttp2_submit_response`.
+- `h2spec` 2.6.0: 143 pass, 1 skipped, 2 listed exceptions (nghttp2 1.62+: 136 pass, 7 more listed, all for frames on closed or priority-only streams that it ignores)
+  (`tests/h2_probe.py`): an invalid preface on the cleartext port gets the `505`
+  of Add 3 step 6 rather than GOAWAY, and HEADERS for an already-passed stream
+  id are treated as nghttp2 treats them.
+- Added limits: 30 s to answer a request and to make progress writing; 1 MiB of
+  request data per connection; 100 relays in flight per connection (503).
+- A query above 65,479 octets cannot be relayed (502): the relay's UDP leg
+  carries the PROXY header in the same datagram.
 
 ## Out of scope
 
