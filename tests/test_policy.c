@@ -234,6 +234,21 @@ static void test_eval(void) {
     policy_free(p);
 }
 
+/* The shortcut over rules by a name's last octet must not lose a match. */
+static void test_root_and_endings(void) {
+    policy_t *p = compile("policy a\n identify any\n nodata name=. \n drop zone=a1,q\n"
+                          " refuse zone=.\n",
+                          NULL, 0);
+    if (!p)
+        return;
+    who_t w = {.addr = "192.0.2.1"};
+    check(ask(p, w, ".", "A").action == POL_NODATA, "name=. matches the root");
+    check(ask(p, w, "x.a1", "A").action == POL_DROP && ask(p, w, "Q.", "A").action == POL_DROP,
+          "zone list with different endings");
+    check(ask(p, w, "example.org", "A").action == POL_REFUSE, "zone=. matches everything");
+    policy_free(p);
+}
+
 static void test_log_mode(void) {
     policy_t *p = compile("policy a\n identify any\n refuse zone=x.test mode=log\n"
                           " nodata zone=x.test\n",
@@ -361,6 +376,7 @@ int main(int argc, char **argv) {
     } else {
         test_eval();
         test_log_mode();
+        test_root_and_endings();
         test_rejects();
         test_warnings();
     }

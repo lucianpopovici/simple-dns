@@ -69,6 +69,9 @@ typedef struct {
     pol_action_t action;
     strset_t zones;
     strset_t names;
+    /* one bit for each final octet (modulo 64) a matching name can have, so
+     * most rules are passed over without following zones or names */
+    uint64_t last_mask;
     uint16_t *types;
     int ntypes;
     uint32_t ttl_max;
@@ -739,6 +742,10 @@ static int merge_net_lines(parser_t *ps) {
     return 0;
 }
 
+static uint64_t last_bit(char c) {
+    return (uint64_t) 1 << ((unsigned char) c & 63);
+}
+
 static int build_indexes(parser_t *ps) {
     policy_t *p = ps->p;
     if (merge_net_lines(ps) != 0)
@@ -778,6 +785,13 @@ static int build_indexes(parser_t *ps) {
     }
     for (int i = 0; i < p->nrules; i++) {
         rule_t *r = &p->rules[i];
+        r->last_mask = !r->zones.n && !r->names.n ? ~(uint64_t) 0 : 0;
+        for (int set = 0; set < 2; set++) {
+            const strset_t *names = set ? &r->names : &r->zones;
+            for (int k = 0; k < names->n; k++)
+                r->last_mask |=
+                    names->len[k] ? last_bit(names->v[k][names->len[k] - 1]) : ~(uint64_t) 0;
+        }
         if (r->filter) {
             rangeset_finish(&r->filter->nets.v4);
             rangeset_finish(&r->filter->nets.v6);
@@ -1033,8 +1047,7 @@ static int rule_matches(const rule_t *r, const char *name, size_t nl, uint16_t q
         size_t zl = r->zones.len[i];
         if (zl == 0)
             return 1;
-        /* most zones differ in their last octet: no memcmp for those */
-        if (zl > nl || z[zl - 1] != name[nl - 1] || (zl < nl && name[nl - zl - 1] != '.'))
+        if (zl > nl || (zl < nl && name[nl - zl - 1] != '.'))
             continue;
         if (!memcmp(name + nl - zl, z, zl))
             return 1;
@@ -1058,9 +1071,11 @@ void policy_decide(const policy_t *p, const pol_identity_t *id, const char *qnam
         return;
     }
     size_t nl = strlen(name);
+    /* the root name "" ends in no octet: only rules for everything or "." */
+    uint64_t want = nl ? last_bit(name[nl - 1]) : ~(uint64_t) 0;
     for (int k = 0; k < pol->nrules; k++) {
         const rule_t *r = &p->rules[pol->first_rule + k];
-        if (!rule_matches(r, name, nl, qtype))
+        if (!(r->last_mask & want) || !rule_matches(r, name, nl, qtype))
             continue;
         if (r->log_only || pol->log_only) {
             if (!out->log_line) {
