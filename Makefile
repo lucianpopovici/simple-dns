@@ -265,13 +265,13 @@ apid_debug: $(APID_SRC) $(APID_HDR) | ossl-sanity apid-deps-sanity
 # doqd — DNS-over-QUIC (RFC 9250) sidecar. Needs OpenSSL >= 4.0 (server-side
 # QUIC API + SSL_get_peer_addr) — a higher floor than every other binary; see doqd-ossl-sanity.
 # =============================================================================
-doqd: doqd.c $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h | doqd-ossl-sanity
+doqd: doqd.c quic_srv.c $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h quic_srv.h | doqd-ossl-sanity
 	@echo "  CC [PROD]  $@"
 	$(CC) $(CSTD) $(WARN) $(PROD_FLAGS) $(VERSION_FLAGS) $(SECCOMP_CFLAGS) \
 	      $(INCLUDES) -o $@ $(filter %.c,$^) $(LIBS) $(SECCOMP_LIBS)
 	strip --strip-unneeded $@
 
-doqd_debug: doqd.c $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h | doqd-ossl-sanity
+doqd_debug: doqd.c quic_srv.c $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h quic_srv.h | doqd-ossl-sanity
 	@echo "  CC [DEBUG] $@"
 	$(CC) $(CSTD) $(WARN) $(DEBUG_FLAGS) $(VERSION_FLAGS) $(SECCOMP_CFLAGS) \
 	      $(INCLUDES) -o $@ $(filter %.c,$^) $(LIBS) $(SECCOMP_LIBS)
@@ -2277,12 +2277,12 @@ fuzz-tlv: fuzz/fuzz_tlv.c $(WIRE_SRC) dns_wire.h | ossl-sanity
 # valid frame is opaque and forwarded to dnsd untouched. #includes doqd.c
 # (same pattern as fuzz-response/resolverd.c) so -DUNIT_TEST drops doqd's own
 # main(). Needs the same OpenSSL >= 4.0 floor as doqd itself.
-fuzz-doq: fuzz/fuzz_doq.c doqd.c $(WIRE_SRC) dns_wire.h | doqd-ossl-sanity
+fuzz-doq: fuzz/fuzz_doq.c doqd.c quic_srv.c $(WIRE_SRC) dns_wire.h quic_srv.h | doqd-ossl-sanity
 	@echo "  CC [FUZZ]  fuzz_doq (doqd stream framing; clang, ASan+UBSan+libFuzzer)"
 	clang -g -O1 -fsanitize=fuzzer,address,undefined -DUNIT_TEST -I. -I$(OSSL_INC) \
 	      -Wno-unused-function \
 	      -o fuzz/fuzz_doq \
-	      fuzz/fuzz_doq.c $(WIRE_SRC) \
+	      fuzz/fuzz_doq.c quic_srv.c $(WIRE_SRC) \
 	      -L$(OSSL_LIB) -lssl -lcrypto -lpthread -Wl,-rpath,$(OSSL_LIB)
 	mkdir -p fuzz/corpus_doq
 	./fuzz/fuzz_doq -max_total_time=60 fuzz/corpus_doq
@@ -3876,7 +3876,7 @@ DOQ_SKIP_RC = $(if $(filter 1,$(CHECK_STRICT)),1,0)
 check-doq: $(BIN_DEBUG) doqd_debug
 	@echo "  CC [TEST]  tests/test_doq"
 	@clang -std=c99 -D_GNU_SOURCE -g -fsanitize=address,undefined -DUNIT_TEST -I. \
-	      -Wno-unused-function -I$(OSSL_INC) -o tests/test_doq tests/test_doq.c dns_wire.c \
+	      -Wno-unused-function -I$(OSSL_INC) -o tests/test_doq tests/test_doq.c quic_srv.c dns_wire.c \
 	      -L$(OSSL_LIB) -lssl -lcrypto -lpthread -Wl,-rpath,$(OSSL_LIB)
 	./tests/test_doq
 	@echo "  CHECK  RFC 9250 DNS-over-QUIC (requires Valkey + kdig +quic + openssl)"

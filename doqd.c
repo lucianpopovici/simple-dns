@@ -54,6 +54,7 @@
 #include <openssl/quic.h>
 
 #include "dns_wire.h"
+#include "quic_srv.h"
 #include "sandbox.h"
 
 #define MAX_PEM 65536
@@ -100,16 +101,9 @@ static int g_doq_max_conns = 1024;
 static char g_tls_cert_pem[MAX_PEM] = "";
 static char g_tls_key_pem[MAX_PEM] = "";
 static SSL_CTX *g_doq_ctx = NULL;
-/* The certificate every new connection is given (doq_cert_cb). */
-typedef struct {
-    X509 *leaf;
-    EVP_PKEY *key;
-    STACK_OF(X509) * chain;
-} doq_cert_t;
-static doq_cert_t g_cert; /* guarded by g_tls_mutex */
+static quic_cert_slot_t g_cert = QUIC_CERT_SLOT_INIT;
 static int g_doq_max_streams = DOQ_MAX_STREAMS_DEFAULT;
 static int g_stream_count = 0; /* guarded by g_conn_count_mutex */
-static pthread_mutex_t g_tls_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_conn_count_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int g_conn_count = 0;
 
@@ -164,108 +158,10 @@ static int doq_frame_next(const uint8_t *buf, int len, const uint8_t **msg, int 
     return 0;
 }
 
-/* ── TLS: QUIC-method SSL_CTX from cert:current ───────────────────────────
- * Deliberately NOT shared with libdnswire's tls_server_ctx_from_pem: that
- * function is TLS_server_method()-only and is linked by every daemon,
- * including ones that must keep building against OpenSSL 3.0+. Making it
- * QUIC-aware would need an unconditional `#include <openssl/quic.h>` in
- * dns_wire.c, which doesn't exist before OpenSSL 3.2 — that would silently
- * break the OpenSSL-3.0/3.1 build for dnsd/apid/certd/resolverd to serve
- * this one QUIC-only sidecar. The X.509/EVP_PKEY loading logic below is
- * otherwise identical; the QUIC method and ALPN token are the only real
- * difference, so a small doqd-local duplicate is the correct boundary, not
- * a shortcut. */
-static int doq_alpn_select_cb(SSL *ssl, const unsigned char **out, unsigned char *outlen,
-                              const unsigned char *in, unsigned int inlen, void *arg) {
-    (void) ssl;
-    (void) arg;
-    static const unsigned char doq_proto[] = {3, 'd', 'o', 'q'};
-    if (SSL_select_next_proto((unsigned char **) out, outlen, doq_proto, sizeof(doq_proto), in,
-                              inlen) != OPENSSL_NPN_NEGOTIATED)
-        return SSL_TLSEXT_ERR_NOACK;
-    return SSL_TLSEXT_ERR_OK;
-}
-
-static int doq_cert_cb(SSL *ssl, void *arg) {
-    (void) arg;
-    pthread_mutex_lock(&g_tls_mutex);
-    int ok =
-        g_cert.leaf && SSL_use_cert_and_key(ssl, g_cert.leaf, g_cert.key, g_cert.chain, 1) == 1;
-    pthread_mutex_unlock(&g_tls_mutex);
-    return ok;
-}
-
-/* Create the QUIC server SSL_CTX's *fixed* configuration — ALPN callback and
- * concurrency-model domain flags — once, ever, at startup. It carries no
- * certificate: doq_cert_cb gives each connection the current one, so a
- * rotation never changes a context the listeners are using. */
-static SSL_CTX *quic_ctx_new_base(void) {
-    SSL_CTX *ctx = SSL_CTX_new(OSSL_QUIC_server_method());
-    if (!ctx)
-        return NULL;
-    SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
-    SSL_CTX_set_alpn_select_cb(ctx, doq_alpn_select_cb, NULL);
-    SSL_CTX_set_cert_cb(ctx, doq_cert_cb, NULL);
-    /* Contentive Concurrency Model + explicit reliable blocking I/O: every
-     * worker thread here spends its idle time blocked in
-     * SSL_accept_stream/SSL_read_ex, so a QUIC domain that allows different
-     * stream/connection SSL objects to be safely used concurrently from
-     * different threads is required (openssl-quic-concurrency(7)) — the
-     * legacy default (no explicit domain flags) is documented as unreliable
-     * for multi-threaded use. NOTE: SSL_DOMAIN_FLAG_THREAD_ASSISTED (which
-     * implies MULTI_THREAD+BLOCKING and additionally runs a background
-     * assist thread for QUIC timer events) was tried first per the man
-     * page's own recommendation, but empirically made SSL_accept_connection
-     * return NULL immediately instead of blocking, on this OpenSSL 3.5.7
-     * build — verified via a minimal standalone repro before landing this.
-     * The explicit MULTI_THREAD|BLOCKING combination (without the assist
-     * thread) blocks correctly; our worker-per-connection architecture is
-     * always blocked in a QUIC call when idle, so we don't need an assist
-     * thread to service timers between calls the way a callback-driven
-     * application would. */
-    if (SSL_CTX_set_domain_flags(ctx, SSL_DOMAIN_FLAG_MULTI_THREAD | SSL_DOMAIN_FLAG_BLOCKING) !=
-        1) {
-        SSL_CTX_free(ctx);
-        return NULL;
-    }
-    return ctx;
-}
-
-static void doq_cert_free(doq_cert_t *c) {
-    X509_free(c->leaf);
-    EVP_PKEY_free(c->key);
-    OSSL_STACK_OF_X509_free(c->chain);
-    memset(c, 0, sizeof(*c));
-}
-
-/* Parse leaf, chain and key into *c. 1 on success; on 0 *c is empty and the
- * caller keeps what it had. */
-static int doq_cert_parse(const char *cert_pem, const char *key_pem, doq_cert_t *c) {
-    memset(c, 0, sizeof(*c));
-    if (!cert_pem || !cert_pem[0] || !key_pem || !key_pem[0])
-        return 0;
-    BIO *bc = BIO_new_mem_buf(cert_pem, -1);
-    BIO *bk = BIO_new_mem_buf(key_pem, -1);
-    c->chain = sk_X509_new_null();
-    int ok = bc && bk && c->chain;
-    if (ok) {
-        c->leaf = PEM_read_bio_X509_AUX(bc, NULL, NULL, NULL);
-        c->key = PEM_read_bio_PrivateKey(bk, NULL, NULL, NULL);
-        ok = c->leaf && c->key && X509_check_private_key(c->leaf, c->key) == 1;
-    }
-    X509 *ca;
-    while (ok && (ca = PEM_read_bio_X509(bc, NULL, NULL, NULL)) != NULL)
-        if (!sk_X509_push(c->chain, ca)) {
-            X509_free(ca);
-            ok = 0;
-        }
-    ERR_clear_error(); /* the end of the PEM blob is reported as an error */
-    BIO_free(bc);
-    BIO_free(bk);
-    if (!ok)
-        doq_cert_free(c);
-    return ok;
-}
+/* ── TLS: the QUIC context and its certificate come from quic_srv.c ──────
+ * Not shared with libdnswire's tls_server_ctx_from_pem, which every daemon
+ * links, including those built against OpenSSL 3.0. */
+static const unsigned char DOQ_ALPN[] = {3, 'd', 'o', 'q'};
 
 /* Load TLS material: cert:current preferred, config:tls_*_pem fallback —
  * same contract dnsd/apid use. */
@@ -294,19 +190,16 @@ static void tls_reload(void) {
                              "previous certificate (if any)\n");
         return;
     }
-    doq_cert_t next;
-    if (!doq_cert_parse(g_tls_cert_pem, g_tls_key_pem, &next)) {
+    quic_cert_t next;
+    if (!quic_cert_parse(g_tls_cert_pem, g_tls_key_pem, &next)) {
         dns_log(LOG_ERR, "[TLS] certificate or key unusable — keeping the previous "
                          "certificate (if any)\n");
         return;
     }
-    pthread_mutex_lock(&g_tls_mutex);
-    if (!g_doq_ctx)
-        g_doq_ctx = quic_ctx_new_base();
-    doq_cert_t old = g_cert;
-    g_cert = next;
-    pthread_mutex_unlock(&g_tls_mutex);
-    doq_cert_free(&old); /* connections hold their own references */
+    quic_cert_set(&g_cert, &next);
+    if (!g_doq_ctx) /* main only: before the other threads exist */
+        g_doq_ctx = quic_srv_ctx_new(
+            DOQ_ALPN, SSL_DOMAIN_FLAG_MULTI_THREAD | SSL_DOMAIN_FLAG_BLOCKING, &g_cert);
     dns_log(LOG_INFO, "[TLS] certificate (re)loaded\n");
 }
 
@@ -575,38 +468,6 @@ static void doq_dispatch(doq_conn_t *c, SSL *stream) {
     doq_job_done(c);
 }
 
-/* The QUIC peer's address as a sockaddr (0 on failure). */
-static int doq_peer_sockaddr(SSL *conn, struct sockaddr_storage *ss) {
-    memset(ss, 0, sizeof(*ss));
-    BIO_ADDR *ba = BIO_ADDR_new();
-    if (!ba)
-        return 0;
-    int ok = 0;
-    if (SSL_get_peer_addr(conn, ba) == 1) {
-        int fam = BIO_ADDR_family(ba);
-        size_t alen = 0;
-        if (fam == AF_INET) {
-            struct sockaddr_in *s4 = (struct sockaddr_in *) ss;
-            alen = sizeof(s4->sin_addr);
-            if (BIO_ADDR_rawaddress(ba, &s4->sin_addr, &alen) == 1) {
-                s4->sin_family = AF_INET;
-                s4->sin_port = BIO_ADDR_rawport(ba);
-                ok = 1;
-            }
-        } else if (fam == AF_INET6) {
-            struct sockaddr_in6 *s6 = (struct sockaddr_in6 *) ss;
-            alen = sizeof(s6->sin6_addr);
-            if (BIO_ADDR_rawaddress(ba, &s6->sin6_addr, &alen) == 1) {
-                s6->sin6_family = AF_INET6;
-                s6->sin6_port = BIO_ADDR_rawport(ba);
-                ok = 1;
-            }
-        }
-    }
-    BIO_ADDR_free(ba);
-    return ok;
-}
-
 /* One detached thread per accepted connection (same model as dnsd's
  * dot_thread); it accepts streams and hands each to a worker. */
 static void *doq_conn_thread(void *arg) {
@@ -615,7 +476,7 @@ static void *doq_conn_thread(void *arg) {
     doq_conn_t c = {.mutex = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER};
     /* Fail closed: without the peer address the relay would send no PROXY v2
      * header, and dnsd would judge the client as 127.0.0.1. */
-    int have_peer = doq_peer_sockaddr(conn, &c.peer);
+    int have_peer = quic_peer_sockaddr(conn, &c.peer);
     if (!have_peer) {
         SSL_SHUTDOWN_EX_ARGS args = {.quic_error_code = DOQ_INTERNAL_ERROR,
                                      .quic_reason = "peer address unavailable"};
@@ -647,53 +508,20 @@ static void *doq_conn_thread(void *arg) {
 /* Bound in main() before sandbox_apply() (853/udp needs root); a listener
  * thread only serves it. Returns the socket or -1. */
 static int doq_bind(int family) {
-    const char *name = family == AF_INET6 ? "IPv6" : "IPv4";
-    int level = family == AF_INET6 ? LOG_WARNING : LOG_ERR;
-    int fd = socket(family, SOCK_DGRAM, 0);
-    if (fd < 0) {
-        dns_log(level, "[DoQ] %s socket failed: %s\n", name, strerror(errno));
-        return -1;
-    }
-    int opt = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-    struct sockaddr_storage ss;
-    socklen_t sslen;
-    memset(&ss, 0, sizeof(ss));
-    if (family == AF_INET6) {
-        /* Separate sockets, as dnsd: IPv4 clients must not appear v4-mapped. */
-        if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &opt, sizeof(opt)) < 0) {
-            dns_log(level, "[DoQ] IPV6_V6ONLY failed: %s\n", strerror(errno));
-            close(fd);
-            return -1;
-        }
-        struct sockaddr_in6 *s6 = (struct sockaddr_in6 *) &ss;
-        s6->sin6_family = AF_INET6;
-        s6->sin6_addr = in6addr_any;
-        s6->sin6_port = htons((uint16_t) g_doq_port);
-        sslen = sizeof(*s6);
-    } else {
-        struct sockaddr_in *s4 = (struct sockaddr_in *) &ss;
-        s4->sin_family = AF_INET;
-        s4->sin_addr.s_addr = INADDR_ANY;
-        s4->sin_port = htons((uint16_t) g_doq_port);
-        sslen = sizeof(*s4);
-    }
-    if (bind(fd, (struct sockaddr *) &ss, sslen) < 0) {
-        dns_log(level, "[DoQ] %s bind :%d/udp failed: %s\n", name, g_doq_port, strerror(errno));
-        close(fd);
-        return -1;
-    }
+    const char *what;
+    int fd = quic_bind(family, g_doq_port, &what);
+    if (fd < 0)
+        dns_log(family == AF_INET6 ? LOG_WARNING : LOG_ERR, "[DoQ] %s %s failed (:%d/udp): %s\n",
+                family == AF_INET6 ? "IPv6" : "IPv4", what, g_doq_port, strerror(errno));
     return fd;
 }
 
 static void *doq_listen_thread(void *arg) {
     int fd = (int) (intptr_t) arg;
 
-    pthread_mutex_lock(&g_tls_mutex);
     SSL_CTX *ctx = g_doq_ctx;
     if (ctx)
         SSL_CTX_up_ref(ctx);
-    pthread_mutex_unlock(&g_tls_mutex);
     if (!ctx) {
         dns_log(LOG_ERR, "[DoQ] no TLS context yet — listener not started (waiting for a cert)\n");
         close(fd);
@@ -827,7 +655,7 @@ int main(int argc, char **argv) {
     if (schema_gate() != 0)
         return 1;
     tls_reload();
-    if (!g_doq_ctx || !g_cert.leaf) {
+    if (!g_doq_ctx || !quic_cert_loaded(&g_cert)) {
         dns_log(LOG_ERR, "[DoQ] no usable TLS material at startup — exiting\n");
         return 1;
     }
