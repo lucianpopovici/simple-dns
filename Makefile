@@ -139,7 +139,7 @@ VERSION_FLAGS := -DBUILD_VERSION='"$(GIT_SHA)"' -DBUILD_DATE='"$(BUILD_DATE)"'
 # Phony targets
 # =============================================================================
 .PHONY: all prod debug clean sign sign-openssl verify install uninstall \
-        check check-cds check-catalog check-scan-equivalence check-axfr-concurrency check-resolverd check-resolverd-cache check-resolverd-pog check-resolverd-cookie check-dnssec check-dnssec-live check-dnssec-validate check-ent check-tcp-plain check-resolverd-stress check-resolverd-tsan check-client-identity check-xfr-tsig-required check-qlog-escape check-sandbox-threads check-resolverd-acl check-resolverd-proxy check-relay-pool check-apid-concurrency check-mdnsd-lookup check-dashboard-csrf check-sidecar-sandbox check-oob-reads check-dashboard-throttle check-notify-secondary check-reload-serial check-reload-tsan check-dnsd-serve-stale check-valkey-reconnect check-rrsig-signer check-axfr check-ixfr check-ixfr-wrap check-ixfr-client check-xfr-client check-xfr-refresh check-xfr-tsig check-dot-mtls check-ddns-acl check-ddns-sweeper check-notify check-ptr check-role check-sig0 check-update-auth check-srp check-forwarder check-lb check-lb-health check-wire check-conformance check-frag check-negttl check-svcb check-zonemd check-csync check-dnsxl check-rr-rotate check-enum check-enum-provision check-apid-auth check-classless-atomic check-rollover-txn check-txn-atomicity check-2317 check-zoneversion check-xot check-parent-notify check-error-reporting check-id-server check-ari check-acme-challenges check-caa check-star check-dns0x20 check-serve-stale check-aggressive-nsec check-ede check-ddr check-dns64 check-dp check-dso check-doq check-doq-behaviour check-eppd fuzz-wire fuzz-response fuzz-dnsd fuzz-tlv fuzz-doq fuzz-eppd gen-signing-key help ossl-sanity doqd-ossl-sanity apid-deps-sanity check-apid-http2 fuzz-apid-h2 check-policy fuzz-policy policy-tools check-policy-store check-policy-dnsd \
+        check check-cds check-catalog check-scan-equivalence check-axfr-concurrency check-resolverd check-resolverd-cache check-resolverd-pog check-resolverd-cookie check-dnssec check-dnssec-live check-dnssec-validate check-ent check-tcp-plain check-resolverd-stress check-resolverd-tsan check-client-identity check-xfr-tsig-required check-qlog-escape check-sandbox-threads check-resolverd-acl check-resolverd-proxy check-relay-pool check-apid-concurrency check-mdnsd-lookup check-dashboard-csrf check-sidecar-sandbox check-oob-reads check-dashboard-throttle check-notify-secondary check-reload-serial check-reload-tsan check-dnsd-serve-stale check-valkey-reconnect check-rrsig-signer check-axfr check-ixfr check-ixfr-wrap check-ixfr-client check-xfr-client check-xfr-refresh check-xfr-tsig check-dot-mtls check-ddns-acl check-ddns-sweeper check-notify check-ptr check-role check-sig0 check-update-auth check-srp check-forwarder check-lb check-lb-health check-wire check-conformance check-frag check-negttl check-svcb check-zonemd check-csync check-dnsxl check-rr-rotate check-enum check-enum-provision check-apid-auth check-classless-atomic check-rollover-txn check-txn-atomicity check-2317 check-zoneversion check-xot check-parent-notify check-error-reporting check-id-server check-ari check-acme-challenges check-caa check-star check-dns0x20 check-serve-stale check-aggressive-nsec check-ede check-ddr check-dns64 check-dp check-dso check-doq check-doq-behaviour check-eppd fuzz-wire fuzz-response fuzz-dnsd fuzz-tlv fuzz-doq fuzz-eppd gen-signing-key help ossl-sanity doqd-ossl-sanity apid-deps-sanity check-apid-http2 fuzz-apid-h2 check-policy fuzz-policy policy-tools check-policy-store check-policy-dnsd check-policy-resolverd \
         certd certd_debug mdnsd mdnsd_debug apid apid_debug resolverd resolverd_debug doqd doqd_debug eppd eppd_debug
 
 # Fail fast, with an actionable message, if the OpenSSL paths are wrong —
@@ -291,13 +291,13 @@ doqd_debug: doqd.c $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h | doqd-ossl-s
 # see the header of object_graph.h) backing RESOLVERD_CACHE_BACKEND=objectdb.
 POG_SRC = object_graph.c
 
-resolverd: resolverd.c $(WIRE_SRC) $(SANDBOX_SRC) $(POG_SRC) dns_wire.h sandbox.h object_graph.h | ossl-sanity
+resolverd: resolverd.c $(POLICY_SRC) $(WIRE_SRC) $(SANDBOX_SRC) $(POG_SRC) $(POLICY_HDR) dns_wire.h sandbox.h object_graph.h | ossl-sanity
 	@echo "  CC [PROD]  $@"
 	$(CC) $(CSTD) $(WARN) -Wno-misleading-indentation $(PROD_FLAGS) $(VERSION_FLAGS) \
 	      $(SECCOMP_CFLAGS) $(INCLUDES) -o $@ $(filter %.c,$^) $(LIBS) $(SECCOMP_LIBS)
 	strip --strip-unneeded $@
 
-resolverd_tsan: resolverd.c $(WIRE_SRC) $(SANDBOX_SRC) $(POG_SRC) dns_wire.h sandbox.h object_graph.h | ossl-sanity
+resolverd_tsan: resolverd.c $(POLICY_SRC) $(WIRE_SRC) $(SANDBOX_SRC) $(POG_SRC) $(POLICY_HDR) dns_wire.h sandbox.h object_graph.h | ossl-sanity
 	@echo "  CC [TSAN]  $@"
 	$(CC) $(CSTD) $(WARN) -Wno-misleading-indentation $(TSAN_FLAGS) $(VERSION_FLAGS) \
 	      $(SECCOMP_CFLAGS) $(INCLUDES) -o $@ $(filter %.c,$^) $(LIBS) $(SECCOMP_LIBS)
@@ -312,7 +312,7 @@ dns_server_tsan: $(SRC) $(POLICY_HDR) dns_wire.h sandbox.h | ossl-sanity
 tests/udp_stress: tests/udp_stress.c
 	$(CC) $(CSTD) -O2 -Wall -Wextra -o $@ $< -lpthread
 
-resolverd_debug: resolverd.c $(WIRE_SRC) $(SANDBOX_SRC) $(POG_SRC) dns_wire.h sandbox.h object_graph.h | ossl-sanity
+resolverd_debug: resolverd.c $(POLICY_SRC) $(WIRE_SRC) $(SANDBOX_SRC) $(POG_SRC) $(POLICY_HDR) dns_wire.h sandbox.h object_graph.h | ossl-sanity
 	@echo "  CC [DEBUG] $@"
 	$(CC) $(CSTD) $(WARN) -Wno-misleading-indentation $(DEBUG_FLAGS) $(VERSION_FLAGS) \
 	      $(SECCOMP_CFLAGS) $(INCLUDES) -o $@ $(filter %.c,$^) $(LIBS) $(SECCOMP_LIBS)
@@ -442,27 +442,27 @@ uninstall:
 # DNSSEC known-answer + negative tests.
 # Includes resolverd.c with -DUNIT_TEST, so it inherits that file's (dense,
 # pre-clang-format) style — suppress the indentation warning for now.
-check-dnssec: tests/test_dnssec_verify.c tests/test_rollover.c resolverd.c $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h | ossl-sanity
+check-dnssec: tests/test_dnssec_verify.c tests/test_rollover.c resolverd.c $(POLICY_SRC) $(POLICY_HDR) $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h | ossl-sanity
 	@echo "  CC [TEST]  tests/test_dnssec_verify"
 	$(CC) $(CSTD) $(WARN) -Wno-misleading-indentation $(DEBUG_FLAGS) \
 	      $(INCLUDES) -I. -o tests/test_dnssec_verify \
-	      tests/test_dnssec_verify.c $(WIRE_SRC) $(SANDBOX_SRC) $(LIBS)
+	      tests/test_dnssec_verify.c $(POLICY_SRC) $(WIRE_SRC) $(SANDBOX_SRC) $(LIBS)
 	./tests/test_dnssec_verify
 	@echo "  CC [TEST]  tests/test_rollover"
 	$(CC) $(CSTD) $(WARN) -Wno-misleading-indentation -Wno-unused-function \
 	      $(DEBUG_FLAGS) \
 	      $(INCLUDES) -I. -o tests/test_rollover \
-	      tests/test_rollover.c $(WIRE_SRC) $(SANDBOX_SRC) $(LIBS)
+	      tests/test_rollover.c $(POLICY_SRC) $(WIRE_SRC) $(SANDBOX_SRC) $(LIBS)
 	./tests/test_rollover
 
 # RFC 8198 aggressive NSEC/NSEC3 cache: rdata extraction, gap-covering
 # lookup, and end-to-end SOA+NSEC authority-section validation.
-check-aggressive-nsec: tests/test_aggressive_nsec.c resolverd.c $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h | ossl-sanity
+check-aggressive-nsec: tests/test_aggressive_nsec.c resolverd.c $(POLICY_SRC) $(POLICY_HDR) $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h | ossl-sanity
 	@echo "  CC [TEST]  tests/test_aggressive_nsec"
 	$(CC) $(CSTD) $(WARN) -Wno-misleading-indentation -Wno-unused-function \
 	      $(DEBUG_FLAGS) \
 	      $(INCLUDES) -I. -o tests/test_aggressive_nsec \
-	      tests/test_aggressive_nsec.c $(WIRE_SRC) $(SANDBOX_SRC) $(LIBS)
+	      tests/test_aggressive_nsec.c $(POLICY_SRC) $(WIRE_SRC) $(SANDBOX_SRC) $(LIBS)
 	./tests/test_aggressive_nsec
 
 # name_from_wire compression-handling tests.
@@ -973,6 +973,11 @@ check-policy-store: tools/policy-test apid_debug tests/test_policy_store.py | os
 check-policy-dnsd: $(BIN_DEBUG) tools/policy-test tests/test_policy_dnsd.py
 	@python3 -c 'import dns.dnssec, cryptography' 2>/dev/null || { echo "  SKIP  python3 dnspython/cryptography not installed"; exit 0; }; \
 	 python3 tests/test_policy_dnsd.py ./$(BIN_DEBUG) ./tools/policy-test
+
+# Response policy enforced by a running resolverd (CLAUDE-policy.md Add 4).
+check-policy-resolverd: resolverd_debug tools/policy-test tests/test_policy_resolverd.py
+	@python3 -c 'import dns.message' 2>/dev/null || { echo "  SKIP  python3 dnspython not installed"; exit 0; }; \
+	 python3 tests/test_policy_resolverd.py ./resolverd_debug ./tools/policy-test
 
 check-relay-pool: tests/test_relay_pool.c relay_pool.c relay_pool.h $(WIRE_SRC) dns_wire.h | ossl-sanity
 	@echo "  CC [TEST]  tests/test_relay_pool"
@@ -2200,12 +2205,12 @@ check-star: certd_debug | ossl-sanity
 	 test -z "$$LEFTOVER" || { echo "  FAIL  acme:star_order_url still set after disabling with an active order"; exit 1; }; \
 	 echo "  OK  recurrent order established once, refreshed via star-certificate only (no reauthorization), and canceled on disable"
 
-check-wire: tests/test_name_from_wire.c resolverd.c $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h | ossl-sanity
+check-wire: tests/test_name_from_wire.c resolverd.c $(POLICY_SRC) $(POLICY_HDR) $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h | ossl-sanity
 	@echo "  CC [TEST]  tests/test_name_from_wire"
 	$(CC) $(CSTD) $(WARN) -Wno-misleading-indentation -Wno-unused-function \
 	      $(DEBUG_FLAGS) \
 	      $(INCLUDES) -I. -o tests/test_name_from_wire \
-	      tests/test_name_from_wire.c $(WIRE_SRC) $(SANDBOX_SRC) $(LIBS)
+	      tests/test_name_from_wire.c $(POLICY_SRC) $(WIRE_SRC) $(SANDBOX_SRC) $(LIBS)
 	./tests/test_name_from_wire
 
 # libFuzzer smoke target for the name parser (requires clang). Links OpenSSL
@@ -2239,12 +2244,12 @@ fuzz-dnsd: fuzz/fuzz_dnsd.c dns_server.c $(POLICY_SRC) $(POLICY_HDR) $(WIRE_SRC)
 	mkdir -p fuzz/corpus_dnsd
 	ASAN_OPTIONS=detect_leaks=0 ./fuzz/fuzz_dnsd -max_total_time=$(FUZZ_SECS) -rss_limit_mb=4096 fuzz/corpus_dnsd
 
-fuzz-response: fuzz/fuzz_response.c resolverd.c $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h | ossl-sanity
+fuzz-response: fuzz/fuzz_response.c resolverd.c $(POLICY_SRC) $(POLICY_HDR) $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h | ossl-sanity
 	@echo "  CC [FUZZ]  fuzz_response (resolverd response parser; clang, ASan+UBSan+libFuzzer)"
 	clang -g -O1 -fsanitize=fuzzer,address,undefined -DUNIT_TEST -I. -I$(OSSL_INC) \
 	      -Wno-unused-function \
 	      -o fuzz/fuzz_response \
-	      fuzz/fuzz_response.c $(WIRE_SRC) $(SANDBOX_SRC) \
+	      fuzz/fuzz_response.c $(POLICY_SRC) $(WIRE_SRC) $(SANDBOX_SRC) \
 	      -L$(OSSL_LIB) -lssl -lcrypto -lpthread -Wl,-rpath,$(OSSL_LIB)
 	mkdir -p fuzz/corpus_response
 	ASAN_OPTIONS=detect_leaks=1 ./fuzz/fuzz_response -max_total_time=60 fuzz/corpus_response
@@ -3628,12 +3633,12 @@ check-serve-stale: resolverd_debug
 # info-code mapping against a silently-wrong constant (tests/test_ede.c), and
 # a live dig-driven check that the OPT/EDE actually lands on the wire — gated
 # on the client having sent EDNS at all, and carrying the correct EDE code.
-check-ede: tests/test_ede.c resolverd.c $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h resolverd_debug | ossl-sanity
+check-ede: tests/test_ede.c resolverd.c $(POLICY_SRC) $(POLICY_HDR) $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h resolverd_debug | ossl-sanity
 	@echo "  CC [TEST]  tests/test_ede"
 	$(CC) $(CSTD) $(WARN) -Wno-misleading-indentation -Wno-unused-function \
 	      $(DEBUG_FLAGS) \
 	      $(INCLUDES) -I. -o tests/test_ede \
-	      tests/test_ede.c $(WIRE_SRC) $(SANDBOX_SRC) $(LIBS)
+	      tests/test_ede.c $(POLICY_SRC) $(WIRE_SRC) $(SANDBOX_SRC) $(LIBS)
 	./tests/test_ede
 	@echo "  CHECK  RFC 8914 EDE on the wire (requires python3 + dig)"
 	@command -v python3 >/dev/null 2>&1 || { echo "  SKIP  python3 not found"; exit 0; }; \
@@ -3694,12 +3699,12 @@ check-ddr: resolverd_debug
 # live upstream, and a live dig-driven check that the actual dns_resolve
 # integration synthesizes correctly, passes a real AAAA through unchanged,
 # and honors the exclude list.
-check-dns64: tests/test_dns64.c resolverd.c $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h resolverd_debug | ossl-sanity
+check-dns64: tests/test_dns64.c resolverd.c $(POLICY_SRC) $(POLICY_HDR) $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h resolverd_debug | ossl-sanity
 	@echo "  CC [TEST]  tests/test_dns64"
 	$(CC) $(CSTD) $(WARN) -Wno-misleading-indentation -Wno-unused-function \
 	      $(DEBUG_FLAGS) \
 	      $(INCLUDES) -I. -o tests/test_dns64 \
-	      tests/test_dns64.c $(WIRE_SRC) $(SANDBOX_SRC) $(LIBS)
+	      tests/test_dns64.c $(POLICY_SRC) $(WIRE_SRC) $(SANDBOX_SRC) $(LIBS)
 	./tests/test_dns64
 	@echo "  CHECK  RFC 6147 DNS64 on the wire (requires python3 + dig)"
 	@command -v python3 >/dev/null 2>&1 || { echo "  SKIP  python3 not found"; exit 0; }; \

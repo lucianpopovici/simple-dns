@@ -69,6 +69,14 @@ def main():
         check(m and m.group(1) not in dash.policy_tool("show", "1")[1], "the token is not stored")
         check("version 1 is active" in post("/policy/activate", version="1")
               and dash.vk.get("policy:active") == "1", "activate")
+        # hit counts come from dnsd's /metrics, here stood in for
+        dash.fetch_metrics = lambda: {"ok": True, "raw": {
+            'policy_hits_total{policy="staff",line="2",action="refuse"}': "7",
+            'policy_hits_total{policy="<b>",line="1",action="allow"}': "1",
+            "policy_loaded": "1"}}
+        page = c.get("/policy").get_data(as_text=True)
+        check("<td>staff</td><td>2</td><td>refuse</td><td>7</td>" in page
+              and "<td>&lt;b&gt;</td>" in page, "hit counts are shown, escaped")
     finally:
         for k in list(dash.vk.keys("policy:*")):
             dash.vk.delete(k)

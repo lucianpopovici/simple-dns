@@ -8,9 +8,9 @@ against `main` @ `0460878` (2026-11-16). **Status: D1–D6 decided
 | Add | Feature | Component | Status |
 |----:|---------|-----------|--------|
 | 1 | Policy engine: policies, identification, rules | libpolicy (new) | **Done** |
-| 2 | Policy storage, activation, rollback, test tool | Valkey, apid, dashboard | **Done**, except what needs enforcement (below) |
-| 3 | Enforcement in dnsd | dnsd | Specced; filtering and DNSSEC prototyped |
-| 4 | Enforcement in resolverd | resolverd | Specced |
+| 2 | Policy storage, activation, rollback, test tool | Valkey, apid, dashboard | **Done** |
+| 3 | Enforcement in dnsd | dnsd | **Done** (`make check-policy-dnsd`) |
+| 4 | Enforcement in resolverd | resolverd | **Done** (`make check-policy-resolverd`), except the token exception (with Add 6) |
 | 5 | ASN and location | libpolicy | Specced; lookup cost measured |
 | 6 | Identifying people and devices | apid, doh3d, dnsd, libdnswire | Specced |
 | 7 | EDNS Client Subnet | dnsd | Optional, last |
@@ -335,8 +335,21 @@ a startup check to the upgrade notes; the schema gate does not stop it.
   the base64url string). `tools/policy-test token` makes one.
 - The dashboard runs `tools/policy-test` (`make policy-tools`), so it has no
   second implementation of the format.
-- Still to come with enforcement: daemons following `policy:active` (item 3 and
-  the two acceptance points about switching), and the dashboard's hit counts.
+- `policy_live.{c,h}` is the runtime both daemons share. It polls the settings
+  and `policy:active` every 500 ms, so a change needs no keyspace event and
+  survives a Valkey restart.
+- A SOA query for a zone's apex from an address in its transfer list is not
+  judged, so that `deny` does not stop a secondary's serial check.
+- In dnsd, `nxdomain` on the apex, and `nodata` on the apex SOA, NS, DNSKEY,
+  CDS, CDNSKEY and DS, are ignored.
+- resolverd applies the filter to DNS64's source addresses too, so a removed
+  address does not return inside a synthesized AAAA.
+- resolverd resolves a CNAME chain before it can judge the targets: a name
+  blocked by its own name sends no upstream query, a blocked target does.
+- Hit counts come from dnsd's `/metrics`. resolverd only logs.
+- Not covered by a test: `srp:` records (same path as `zone:`), the DoT, DoH and
+  DoQ listeners one by one (TCP and PROXY v2 are tested), a Valkey reconnect,
+  and the 1 % throughput bound with policy disabled (not measured).
 
 ---
 

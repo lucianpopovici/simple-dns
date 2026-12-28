@@ -527,7 +527,7 @@ then add transports, then add rules that depend on the client.
 | 4 | **Done** — apid: split I/O, HTTP/2, one protocol per port, existing callers | apid-http2, Adds 1–3, 5, 6 | 3 |
 | 5 | **Done** — apid: public DoH port, `doh_backend` | apid-http2, Add 4 | 2, 4 |
 | 6 | **Done** — Policy engine, storage, tools | policy, Adds 1 + 2 | — |
-| 7 | Policy in dnsd, then resolverd | policy, Adds 3 + 4 | 6; 2 for relayed clients |
+| 7 | **Done** — Policy in dnsd, then resolverd | policy, Adds 3 + 4 | 6; 2 for relayed clients |
 | 8 | People and devices: bindings, tokens, certificates | policy, Add 6 | 5, 7 |
 | 9 | Remaining DoQ fixes: IPv6, certificate reload, streams, protocol errors | doq-fixes, Fixes 3–6 | 1 |
 | 10 | QUIC helpers, `doh3d` | DoH3, Add 2 (QUIC half) + Add 3 | 1–3, 9 |

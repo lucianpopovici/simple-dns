@@ -440,8 +440,22 @@ text, checked before they are stored, and versioned:
     tools/policy-test activate 3            # use it; also how you roll back
 
 The dashboard's Policy page and `apid`'s management port (`POST /policy/check`,
-`/policy/put`, `/policy/activate?version=N`) do the same. The daemons do not
-enforce policies yet.
+`/policy/put`, `/policy/activate?version=N`) do the same.
+
+Set `config:policy_enabled` to `1` to enforce. `dnsd` and `resolverd` notice a
+change within a second. Blocked queries are logged, and `dnsd` counts hits per
+rule in `/metrics`, which the Policy page shows. `resolverd` has no metrics, and
+with `--no-valkey` it has no policy.
+
+Before you rely on it:
+
+- Every name server of a zone needs the same policy, and a daemon from an older
+  build ignores policy and answers everyone.
+- Clients that validate DNSSEC themselves reject changed answers for signed names.
+- `filter` removes A and AAAA records. It does not edit the `ipv4hint` and
+  `ipv6hint` values inside HTTPS and SVCB records.
+- A rule with `type=` matches the type asked for.
+- Transfers, UPDATE and NOTIFY are not affected, also with a `deny` default.
 
 ## Build & test
 

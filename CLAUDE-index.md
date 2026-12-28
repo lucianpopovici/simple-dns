@@ -282,8 +282,8 @@ Full detail: `CLAUDE-apid-http2.md`.
 |----:|---------|-----------|--------|
 | 1 | Policy engine | libpolicy | **Done** (`make check-policy`, `make fuzz-policy`) |
 | 2 | Storage, activation, rollback, test tool | Valkey, apid, dashboard | **Done** (`make check-policy-store`) |
-| 3 | Enforcement in dnsd | dnsd | Specced |
-| 4 | Enforcement in resolverd | resolverd | Specced |
+| 3 | Enforcement in dnsd | dnsd | **Done** (`make check-policy-dnsd`) |
+| 4 | Enforcement in resolverd | resolverd | **Done** (`make check-policy-resolverd`); token exception with Add 6 |
 | 5 | ASN and location (MMDB) | libpolicy | Specced |
 | 6 | People and devices: bindings, tokens, certificates | apid, doh3d, dnsd, libdnswire | Specced |
 | 7 | EDNS Client Subnet (7871) | dnsd | Optional |

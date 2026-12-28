@@ -119,6 +119,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include "dns_wire.h"
+#include "policy_live.h"
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <netdb.h>
@@ -4108,6 +4109,11 @@ static int dns64_excluded(const char *qname) {
  * chain with the correct owner name at each hop. Split out from
  * dns64_maybe_synthesize below so it's unit-testable without a live
  * upstream (dns_resolve_core needs one; this doesn't). */
+/* The response-policy filter of the query this thread is resolving, or NULL.
+ * DNS64 needs it: an address removed by the filter must not come back inside a
+ * synthesized AAAA. Nothing filtered is ever cached. */
+static __thread const pol_filter_t *t_pol_filter;
+
 static void dns64_synthesize_from_a(const resolve_result_t *a_result, resolve_result_t *result) {
     int n = 0;
     for (int i = 0; i < a_result->ancount && n < 32; i++) {
@@ -4126,6 +4132,8 @@ static void dns64_synthesize_from_a(const resolve_result_t *a_result, resolve_re
             continue;
         struct in_addr a4;
         if (inet_pton(AF_INET, a_result->answers[i], &a4) != 1)
+            continue;
+        if (t_pol_filter && !policy_filter_keeps(t_pol_filter, AF_INET, (const uint8_t *) &a4))
             continue;
         uint8_t synth[16];
         dns64_synthesize(g_cfg.dns64_prefix, (const uint8_t *) &a4, synth);
@@ -4210,6 +4218,49 @@ static void ede_for_resolve_failure(int rc, int *ede_code, const char **ede_text
 static uint8_t g_ddr_svcb_rdata[512];
 static int g_ddr_svcb_rdata_len = 0;
 
+/* 1 if the decision means this query gets no records. */
+static int policy_stops(const pol_decision_t *d, int is_tcp) {
+    return d->not_ready || d->action == POL_REFUSE || d->action == POL_DROP ||
+           d->action == POL_NXDOMAIN || d->action == POL_NODATA ||
+           (d->action == POL_TCP && !is_tcp);
+}
+
+/* The reply for a query the response policy stops; `off` is the end of the
+ * question already in `resp`. Returns its length, or -1 for no reply. */
+static int policy_response(const uint8_t *pkt, int plen, int is_tcp, uint8_t *resp, int off,
+                           int cap, uint16_t flags, const pol_decision_t *d) {
+    if (!d->not_ready && d->action == POL_DROP)
+        return -1;
+    dns_hdr_t *rh = (dns_hdr_t *) resp;
+    int ede = d->ede;
+    if (d->not_ready) {
+        flags |= 2; /* SERVFAIL */
+    } else if (d->action == POL_REFUSE) {
+        flags |= 5;
+        if (ede < 0)
+            ede = POL_EDE_PROHIBITED;
+    } else if (d->action == POL_NXDOMAIN || d->action == POL_NODATA) {
+        flags |= d->action == POL_NXDOMAIN ? 3 : 0;
+        if (ede < 0)
+            ede = POL_EDE_BLOCKED;
+    } else {
+        flags |= DNS_TC; /* POL_TCP */
+    }
+    rh->flags = htons(flags);
+    rh->ancount = rh->nscount = rh->arcount = 0;
+    edns_info_t ei;
+    edns_parse(pkt, plen, &ei);
+    if (ei.present) {
+        int end = edns_append_opt(resp, off, cap, is_tcp, ei.do_bit, 0, &ei, NULL, NULL, ede, NULL,
+                                  -1, 0, NULL, 0, 0, 0, 0);
+        if (end > off) {
+            off = end;
+            rh->arcount = htons(1);
+        }
+    }
+    return off;
+}
+
 /*
  * build_dns_response — resolve the query in pkt[0..plen) and build a
  * complete response (header, question, answers, EDE) into resp[0..cap).
@@ -4218,7 +4269,8 @@ static int g_ddr_svcb_rdata_len = 0;
  * place. Returns the response length, or -1 if the query is malformed
  * enough that nothing should be sent back at all.
  */
-static int build_dns_response(const uint8_t *pkt, int plen, int is_tcp, uint8_t *resp, int cap) {
+static int build_dns_response(const uint8_t *pkt, int plen, int is_tcp, const client_addr_t *client,
+                              int relayed, uint8_t *resp, int cap) {
     if (plen < 12)
         return -1;
     const dns_hdr_t *qh = (const dns_hdr_t *) pkt;
@@ -4269,9 +4321,31 @@ static int build_dns_response(const uint8_t *pkt, int plen, int is_tcp, uint8_t 
         return off;
     }
 
+    /* Response policy (CLAUDE-policy.md Add 4): a stopped query goes no
+     * further, so it causes no upstream query. There are no server cookies
+     * here, so only TCP, TLS and a PROXY header prove an address. */
+    pol_decision_t pd;
+    memset(&pd, 0, sizeof(pd));
+    int pol = 0;
+    int qend = off;
+    if (pol_live_enabled()) {
+        pol_client_t c;
+        memset(&c, 0, sizeof(c));
+        c.addr = *client;
+        c.verified = is_tcp || relayed;
+        pol = pol_live_eval(&c, qname, qtype, 1, &pd);
+        if (pol && policy_stops(&pd, is_tcp)) {
+            int n = policy_response(pkt, plen, is_tcp, resp, qend, cap, flags, &pd);
+            pol_live_release(&pd);
+            return n;
+        }
+    }
+
     resolve_result_t result;
     memset(&result, 0, sizeof(result));
+    t_pol_filter = pol && pd.action == POL_FILTER ? pd.filter : NULL;
     int rc = dns_resolve(qname, qtype, &result);
+    t_pol_filter = NULL;
     rh->flags = htons(flags | (uint16_t) (rc < 0 ? 2 /* SERVFAIL */ : result.rcode));
 
     /* Append answer RRs */
@@ -4354,6 +4428,21 @@ static int build_dns_response(const uint8_t *pkt, int plen, int is_tcp, uint8_t 
         }
     }
     rh->ancount = htons((uint16_t) ancount);
+    /* Policy acts on the resolved answer; the cache stays unfiltered. CNAME
+     * targets can still stop the query here. */
+    if (pol && pol_live_wants_answer(&pd)) {
+        if (pol_live_answer(&pd, resp, &off, cap) != 0) {
+            pd.not_ready = 1; /* cannot be filtered, so must not be sent */
+            pd.ede = -1;
+        }
+        if (policy_stops(&pd, is_tcp)) {
+            int n = policy_response(pkt, plen, is_tcp, resp, qend, cap, flags, &pd);
+            pol_live_release(&pd);
+            return n;
+        }
+    }
+    if (pol)
+        pol_live_release(&pd);
     /* RFC 8914: tell an EDNS-speaking client why a failed resolution is
      * SERVFAIL. Only attach an OPT record at all if the client sent one. */
     edns_info_t req_ei;
@@ -4398,26 +4487,13 @@ static int acl_refused_response(const uint8_t *pkt, int plen, uint8_t *resp, int
     return qend;
 }
 
-static int client_allowed_sa(const struct sockaddr *sa) {
-    client_addr_t c;
-    client_from_sockaddr(&c, sa);
-    return acl_allows(g_cfg.client_allow, &c);
-}
-
-static int client_allowed_fd(int fd) {
-    struct sockaddr_storage ss;
-    socklen_t sl = sizeof(ss);
-    if (getpeername(fd, (struct sockaddr *) &ss, &sl) != 0)
-        return 0;
-    return client_allowed_sa((struct sockaddr *) &ss);
-}
-
 static void proxy_handle(int srv_fd, const uint8_t *pkt, int plen, const struct sockaddr *src,
                          socklen_t srclen) {
     uint8_t resp[DNS_BUF * 2];
     /* A loopback relay names its client in a PROXY v2 header; the ACL judges
      * that client, the reply goes back to the relay. */
     client_addr_t ca;
+    const uint8_t *wire = pkt;
     if (proxy_v2_resolve_dgram(&pkt, &plen, src, &ca, 1) != 0)
         return;
     if (!acl_allows(g_cfg.client_allow, &ca)) {
@@ -4426,7 +4502,8 @@ static void proxy_handle(int srv_fd, const uint8_t *pkt, int plen, const struct 
             sendto(srv_fd, resp, r, 0, src, srclen);
         return;
     }
-    int off = build_dns_response(pkt, plen, 0 /* is_tcp */, resp, (int) sizeof(resp));
+    int off =
+        build_dns_response(pkt, plen, 0 /* is_tcp */, &ca, pkt != wire, resp, (int) sizeof(resp));
     if (off < 0)
         return;
     sendto(srv_fd, resp, off, 0, src, srclen);
@@ -4552,7 +4629,7 @@ static void proxy_handle_tcp(int cfd) {
         goto done; /* ignore responses */
     uint8_t resp[DNS_BUF * 2];
     int off = acl_allows(g_cfg.client_allow, &ca)
-                  ? build_dns_response(pkt, qlen, 1 /* is_tcp */, resp, (int) sizeof(resp))
+                  ? build_dns_response(pkt, qlen, 1 /* is_tcp */, &ca, 0, resp, (int) sizeof(resp))
                   : acl_refused_response(pkt, qlen, resp, (int) sizeof(resp));
     if (off < 0)
         goto done;
@@ -4615,9 +4692,16 @@ static void proxy_handle_dot(int cfd) {
         if (pkt[2] & 0x80)
             goto done; /* ignore responses */
         uint8_t resp[DNS_BUF * 2];
-        int off = client_allowed_fd(cfd)
-                      ? build_dns_response(pkt, qlen, 1 /* is_tcp */, resp, (int) sizeof(resp))
-                      : acl_refused_response(pkt, qlen, resp, (int) sizeof(resp));
+        struct sockaddr_storage ss;
+        socklen_t sl = sizeof(ss);
+        if (getpeername(cfd, (struct sockaddr *) &ss, &sl) != 0)
+            goto done;
+        client_addr_t ca;
+        client_from_sockaddr(&ca, (struct sockaddr *) &ss);
+        int off =
+            acl_allows(g_cfg.client_allow, &ca)
+                ? build_dns_response(pkt, qlen, 1 /* is_tcp */, &ca, 0, resp, (int) sizeof(resp))
+                : acl_refused_response(pkt, qlen, resp, (int) sizeof(resp));
         if (off < 0)
             goto done;
         uint8_t hdr[2] = {(uint8_t) (off >> 8), (uint8_t) (off & 0xFF)};
@@ -4639,6 +4723,7 @@ static void *dot_client_thread(void *arg) {
 }
 
 static void apply_sandbox(void); /* defined below; drops privs + seccomp post-bind */
+static void resolverd_log(int level, const char *fmt, ...);
 
 static void *proxy_run(void *arg) {
     (void) arg;
@@ -4763,6 +4848,14 @@ static void *proxy_run(void *arg) {
     /* All listeners are bound. Drop root, confine the filesystem, and install the
      * syscall filter before the loop touches untrusted query/response bytes. */
     apply_sandbox();
+
+    /* Loaded before any query is served, then kept current by a thread of its
+     * own. It comes from Valkey, so --no-valkey means no policy. */
+    if (g_cfg.valkey_enabled) {
+        pol_live_cfg_t pc = {"resolverd", g_cfg.valkey_host, g_cfg.valkey_port, g_cfg.valkey_pass,
+                             resolverd_log};
+        pol_live_start(&pc);
+    }
 
     /* The embedded cache store opens after the sandbox: the path is
      * interpreted post-chroot and its files are created as the privdrop

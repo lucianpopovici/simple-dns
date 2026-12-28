@@ -505,6 +505,13 @@ jobs:
           DNS_VALKEY_PORT: 6379
         run: make check-policy-dnsd OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
+      - name: Response policy enforced by resolverd
+        if: ${{ !cancelled() }}
+        env:
+          DNS_VALKEY_HOST: 127.0.0.1
+          DNS_VALKEY_PORT: 6379
+        run: make check-policy-resolverd OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
       - name: mdnsd direct lookups + on-link check (CSA-DOS-005, CSA-INJ-001)
         if: ${{ !cancelled() }}
         env:

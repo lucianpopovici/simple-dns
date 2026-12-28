@@ -1648,6 +1648,19 @@ or set DASHBOARD_POLICY_TOOL.</p></div>
   </table>
 </div>
 {% endif %}
+<div class="card">
+  <p>Queries matched by dnsd since it loaded the active version.</p>
+  {% if hits %}
+  <table>
+    <tr><th>Policy</th><th>Line</th><th>Action</th><th>Queries</th></tr>
+    {% for h in hits %}
+    <tr><td>{{ h.policy }}</td><td>{{ h.line }}</td><td>{{ h.action }}</td><td>{{ h.count }}</td></tr>
+    {% endfor %}
+  </table>
+  {% else %}
+  <p>No hits, or dnsd's metrics cannot be read.</p>
+  {% endif %}
+</div>
 """
 
 
@@ -1686,6 +1699,21 @@ def policy_tool(*args, stdin=None):
     return p.returncode, p.stdout + p.stderr
 
 
+POLICY_HIT_RE = re.compile(
+    r'policy_hits_total\{policy="([^"]*)",line="(\d+)",action="([a-z:_-]+)"\}')
+
+
+def policy_hits():
+    """Hit counts per rule, from dnsd's /metrics. resolverd only logs them."""
+    hits = []
+    for key, value in fetch_metrics()["raw"].items():
+        m = POLICY_HIT_RE.fullmatch(key)
+        if m:
+            hits.append({"policy": m.group(1), "line": int(m.group(2)), "action": m.group(3),
+                         "count": value})
+    return sorted(hits, key=lambda h: (h["policy"], h["line"], h["action"]))
+
+
 def policy_render(bundle="", output=""):
     tool_ok = os.access(POLICY_TOOL, os.X_OK)
     versions = []
@@ -1694,6 +1722,7 @@ def policy_render(bundle="", output=""):
         versions = [ln.split()[0] for ln in out.splitlines() if rc == 0 and ln[:1].isdigit()]
     return render(POLICY_TMPL, active="policy", page_title="Response Policy",
                   active_version=vk_get("policy:active"), tool_ok=tool_ok, versions=versions, bundle=bundle, output=output,
+                  hits=policy_hits(),
                   enabled=vk_get("config:policy_enabled"),
                   default=vk_get("config:policy_default"),
                   settings={k: vk_get("config:" + k) for k in POLICY_SETTINGS})
