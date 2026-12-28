@@ -548,6 +548,36 @@ Before you rely on it:
 - A rule with `type=` matches the type asked for.
 - Transfers, UPDATE and NOTIFY are not affected, also with a `deny` default.
 
+### Copying policy to other instances
+
+Each instance reads policy from its own Valkey, and zone transfers do not carry
+it. Edit on one instance, then copy its active version to the others:
+
+    make policy-tools
+    tools/sync-policy.sh ns2 ns3          # HOST or HOST:PORT of each peer's Valkey
+
+The script stores and activates the version on every peer whose active text
+differs, so it is safe to run from cron. A rollback is copied the same way. It
+exits non-zero if any peer failed, and carries on with the rest. The source is
+`DNS_VALKEY_HOST`/`_PORT`; one `DNS_VALKEY_PASSWORD` serves source and peers.
+
+Valkey connections are not encrypted: do not expose Valkey, use a VPN or an SSH
+tunnel (`ssh -N -L 6381:127.0.0.1:6379 ns2`, then sync to `127.0.0.1:6381`).
+
+Only the policy version is copied. Set these up on each instance:
+
+- `config:policy_enabled`, `config:policy_default`, the `dnsd_`/`resolverd_`
+  overrides and the logging keys;
+- the location databases and their `config:policy_geo_*` paths;
+- `config:policy_token_key`, if token URLs are used. It may differ between
+  instances; `apid`, `doh3d` and the daemons they forward to share one Valkey;
+- `policy:bind:*` entries: they expire and are not part of a version, so the
+  DHCP or VPN hook must write them to every instance that serves that client.
+
+Instances switch one after another, and their version numbers may differ. Do not
+use Valkey's `REPLICAOF` for this: it copies every key, including settings and
+secrets, and leaves the replica read-only.
+
 ## Build & test
 
 ```bash

@@ -498,6 +498,15 @@ jobs:
           /tmp/policyvenv/bin/pip install -q -r dashboard/requirements.txt
           make check-policy-store DASH_PY=/tmp/policyvenv/bin/python3 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
+      - name: Policy copied to another instance (tools/sync-policy.sh)
+        if: ${{ !cancelled() }}
+        run: |
+          # The test starts two servers of its own. Masked first, so that the
+          # package's service does not try to take the Valkey service's port.
+          sudo systemctl mask redis-server.service
+          sudo apt-get install -y redis-server
+          make check-sync-policy CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
       - name: Response policy enforced by dnsd (denial proofs validated)
         if: ${{ !cancelled() }}
         env:
