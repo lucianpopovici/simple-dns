@@ -35,6 +35,9 @@ WIRE_SRC   := dns_wire.c
 SANDBOX_SRC := sandbox.c
 # apid: HTTP front end; nghttp2 (HTTP/2) is its only extra dependency.
 # libpolicy and its runtime: dnsd and resolverd enforce the same code.
+# Secrets encrypted at rest (CLAUDE-key-custody.md)
+SECRET_SRC := secret.c
+SECRET_HDR := secret.h
 POLICY_SRC := policy.c policy_store.c policy_live.c policy_geo.c
 POLICY_HDR := policy.h policy_store.h policy_live.h policy_geo.h
 # Location rules (CLAUDE-policy.md Add 5): libmaxminddb is optional, and only
@@ -146,7 +149,7 @@ VERSION_FLAGS := -DBUILD_VERSION='"$(GIT_SHA)"' -DBUILD_DATE='"$(BUILD_DATE)"'
 # Phony targets
 # =============================================================================
 .PHONY: all prod debug clean sign sign-openssl verify install uninstall \
-        check check-cds check-catalog check-scan-equivalence check-axfr-concurrency check-resolverd check-resolverd-cache check-resolverd-pog check-resolverd-cookie check-dnssec check-dnssec-live check-dnssec-validate check-ent check-tcp-plain check-resolverd-stress check-resolverd-tsan check-client-identity check-xfr-tsig-required check-qlog-escape check-sandbox-threads check-resolverd-acl check-resolverd-proxy check-relay-pool check-apid-concurrency check-mdnsd-lookup check-dashboard-csrf check-sidecar-sandbox check-oob-reads check-dashboard-throttle check-notify-secondary check-reload-serial check-reload-tsan check-dnsd-serve-stale check-valkey-reconnect check-rrsig-signer check-dnssec-key-safety check-dnssec-reload-race check-axfr check-ixfr check-ixfr-wrap check-ixfr-client check-xfr-client check-xfr-refresh check-xfr-tsig check-dot-mtls check-ddns-acl check-ddns-sweeper check-notify check-ptr check-role check-sig0 check-update-auth check-srp check-forwarder check-lb check-lb-health check-wire check-conformance check-frag check-negttl check-svcb check-zonemd check-csync check-dnsxl check-rr-rotate check-enum check-enum-provision check-apid-auth check-classless-atomic check-rollover-txn check-txn-atomicity check-2317 check-zoneversion check-xot check-parent-notify check-error-reporting check-id-server check-ari check-acme-challenges check-caa check-star check-dns0x20 check-serve-stale check-aggressive-nsec check-ede check-ddr check-dns64 check-dp check-dso check-doq check-doq-behaviour check-eppd fuzz-wire fuzz-response fuzz-dnsd fuzz-tlv fuzz-doq fuzz-eppd gen-signing-key help ossl-sanity doqd-ossl-sanity apid-deps-sanity check-apid-http2 fuzz-apid-h2 check-policy fuzz-policy policy-tools check-policy-store check-sync-policy check-policy-dnsd check-policy-resolverd check-policy-identity check-policy-geo bgp-tools check-bgp-asn check-asnfeedd fuzz-mrt check-doh3 fuzz-doh3 doh3d doh3d_debug doh3d-deps-sanity \
+        check check-cds check-catalog check-scan-equivalence check-axfr-concurrency check-resolverd check-resolverd-cache check-resolverd-pog check-resolverd-cookie check-dnssec check-dnssec-live check-dnssec-validate check-ent check-tcp-plain check-resolverd-stress check-resolverd-tsan check-client-identity check-xfr-tsig-required check-qlog-escape check-sandbox-threads check-resolverd-acl check-resolverd-proxy check-relay-pool check-apid-concurrency check-mdnsd-lookup check-dashboard-csrf check-sidecar-sandbox check-oob-reads check-dashboard-throttle check-notify-secondary check-reload-serial check-reload-tsan check-dnsd-serve-stale check-valkey-reconnect check-rrsig-signer check-dnssec-key-safety check-dnssec-reload-race check-axfr check-ixfr check-ixfr-wrap check-ixfr-client check-xfr-client check-xfr-refresh check-xfr-tsig check-dot-mtls check-ddns-acl check-ddns-sweeper check-notify check-ptr check-role check-sig0 check-update-auth check-srp check-forwarder check-lb check-lb-health check-wire check-conformance check-frag check-negttl check-svcb check-zonemd check-csync check-dnsxl check-rr-rotate check-enum check-enum-provision check-apid-auth check-classless-atomic check-rollover-txn check-txn-atomicity check-2317 check-zoneversion check-xot check-parent-notify check-error-reporting check-id-server check-ari check-acme-challenges check-caa check-star check-dns0x20 check-serve-stale check-aggressive-nsec check-ede check-ddr check-dns64 check-dp check-dso check-doq check-doq-behaviour check-eppd fuzz-wire fuzz-response fuzz-dnsd fuzz-tlv fuzz-doq fuzz-eppd gen-signing-key help ossl-sanity doqd-ossl-sanity apid-deps-sanity check-apid-http2 fuzz-apid-h2 check-policy fuzz-policy check-secret fuzz-secret policy-tools check-policy-store check-sync-policy check-policy-dnsd check-policy-resolverd check-policy-identity check-policy-geo bgp-tools check-bgp-asn check-asnfeedd fuzz-mrt check-doh3 fuzz-doh3 doh3d doh3d_debug doh3d-deps-sanity \
         certd certd_debug mdnsd mdnsd_debug apid apid_debug resolverd resolverd_debug doqd doqd_debug eppd eppd_debug
 
 # Fail fast, with an actionable message, if the OpenSSL paths are wrong —
@@ -978,6 +981,21 @@ check-policy: tests/test_policy.c policy.c policy.h $(WIRE_SRC) dns_wire.h | oss
 	@$(CC) $(CSTD) $(WARN) -O2 $(INCLUDES) -I. -o tests/test_policy_speed \
 	      tests/test_policy.c policy.c $(WIRE_SRC) $(LIBS)
 	./tests/test_policy_speed speed
+
+# Secrets at rest: sealed format, key file (CLAUDE-key-custody.md Add 1)
+check-secret: tests/test_secret.c $(SECRET_SRC) $(SECRET_HDR) dns_wire.h | ossl-sanity
+	@echo "  CC [TEST]  tests/test_secret"
+	@$(CC) $(CSTD) $(WARN) $(DEBUG_FLAGS) $(INCLUDES) -I. -o tests/test_secret \
+	      tests/test_secret.c $(LIBS)
+	./tests/test_secret
+
+fuzz-secret: fuzz/fuzz_secret.c $(SECRET_SRC) $(SECRET_HDR) | ossl-sanity
+	@echo "  CC [FUZZ]  fuzz_secret (sealed values + key file; clang, ASan+UBSan+libFuzzer)"
+	clang -g -O1 -fsanitize=fuzzer,address,undefined -D_GNU_SOURCE -I. -I$(OSSL_INC) \
+	      -o fuzz/fuzz_secret fuzz/fuzz_secret.c \
+	      -L$(OSSL_LIB) -lcrypto -Wl,-rpath,$(OSSL_LIB)
+	./fuzz/fuzz_secret fuzz/corpus_secret -max_total_time=60 -max_len=1024 \
+	      -timeout=10 -print_final_stats=1
 
 fuzz-policy: fuzz/fuzz_policy.c policy.c policy.h $(WIRE_SRC) dns_wire.h | ossl-sanity
 	@echo "  CC [FUZZ]  fuzz_policy (compile + evaluate; clang, ASan+UBSan+libFuzzer)"
@@ -4231,6 +4249,7 @@ help:
 	@echo "  make check-zoneversion RFC 9660 ZONEVERSION EDNS option echoes zone SOA serial (needs Valkey + dig)"
 	@echo "  make check-xot       RFC 9103 XoT: 'dot' ALPN actually selected on DoT/XFR listener (needs Valkey + openssl + dig)"
 	@echo "  make check-parent-notify RFC 9859 generalized NOTIFY(CDS/CDNSKEY) to a parent on KSK rollover (needs Valkey + python3)"
+	@echo "  make check-secret       Sealed secrets and the key file (unit test, no Valkey)"
 	@echo "  make check-dnssec-key-safety   unreadable DNSSEC/ACME keys are never overwritten (own Valkey)"
 	@echo "  make check-dnssec-reload-race  key reloads and rollovers under query load, ASan + TSan (own Valkey)"
 	@echo "  make check-rollover-txn  ADR-004 ZSK rollover phases are atomic transactions (needs Valkey + dig)"
