@@ -46,7 +46,7 @@ void strlower(char *s) {
 const char *json_escape(const char *in, char *out, size_t cap) {
     size_t o = 0;
     for (const unsigned char *p = (const unsigned char *) (in ? in : ""); *p; p++) {
-        char tmp[8];
+        char tmp[8] = {0};
         const char *e = tmp;
         if (*p == '"')
             e = "\\\"";

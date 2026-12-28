@@ -1148,6 +1148,17 @@ int policy_allows_something(const policy_t *p) {
     return 0;
 }
 
+uint32_t policy_max_line(const policy_t *p) {
+    uint32_t max = 0;
+    for (int i = 0; i < p->nrules; i++)
+        if (p->rules[i].line > max)
+            max = p->rules[i].line;
+    for (int i = 0; i < p->npol; i++)
+        if (p->pol[i].def_line > max)
+            max = p->pol[i].def_line;
+    return max;
+}
+
 int policy_count(const policy_t *p) {
     return p->npol;
 }

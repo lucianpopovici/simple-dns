@@ -367,6 +367,7 @@
 #include <openssl/bn.h>
 #include <openssl/bio.h>
 #include "dns_wire.h"
+#include "policy_live.h"
 
 /* ==========================================================================
  * Compile-time defaults
@@ -517,6 +518,22 @@ static void notify_parent(const zone_entry_t *z, uint16_t qtype);
  * record emission, and read by the SOA / NSEC / signing helpers so they operate
  * on the matched zone's data and keys instead of a single global zone. */
 static __thread zone_entry_t *t_zone = NULL;
+/* Response policy for the query being answered (CLAUDE-policy.md Add 3):
+ * the decision, which address types its filter removed, and whether the
+ * query came with a PROXY v2 header (a relayed, hence proven, address). */
+static __thread pol_decision_t t_pol;
+static __thread int t_pol_hid_a, t_pol_hid_aaaa;
+static __thread int t_relayed;
+static int pol_addr_hidden(uint16_t type, const uint8_t *addr) {
+    if (t_pol.action != POL_FILTER ||
+        policy_filter_keeps(t_pol.filter, type == DNS_TYPE_A ? AF_INET : AF_INET6, addr))
+        return 0;
+    if (type == DNS_TYPE_A)
+        t_pol_hid_a = 1;
+    else
+        t_pol_hid_aaaa = 1;
+    return 1;
+}
 
 /* Longest-suffix match of qname against the configured zones.
  * Returns the most specific zone that is equal to, or a parent of, qname. */
@@ -6103,6 +6120,11 @@ static int emit_rr(uint8_t *resp, int off, int resp_len, const char *name, uint1
                    uint32_t ttl, const uint8_t *rdata, uint16_t rdlen, int dnssec_ok,
                    int *answers) {
     ttl = ttl_clamp(ttl); /* RFC 2181 §8 */
+    if (t_pol.ttl_max && ttl > t_pol.ttl_max)
+        ttl = t_pol.ttl_max;
+    if (((type == DNS_TYPE_A && rdlen == 4) || (type == DNS_TYPE_AAAA && rdlen == 16)) &&
+        pol_addr_hidden(type, rdata))
+        return off;
     int sign = dnssec_ok && t_zone && t_zone->zsk;
     /* Close the pending RRset unless this RR belongs to it. */
     if (t_pend.active &&
@@ -6426,6 +6448,19 @@ static int emit_addr_rrset(uint8_t *resp, int off, int resp_len, const char *nam
         ips[n++] = ip;
     if (n == 0)
         return off;
+    /* 1a. policy filter, ahead of the health filter: that one falls back to
+     * every address it is given when none is up. */
+    if (t_pol.action == POL_FILTER) {
+        int kept = 0;
+        for (int i = 0; i < n; i++) {
+            uint8_t a[16];
+            if (inet_pton(af, ips[i], a) == 1 && !pol_addr_hidden(type, a))
+                ips[kept++] = ips[i];
+        }
+        n = kept;
+        if (n == 0)
+            return off;
+    }
     /* 1b. health filter (opt-in). Keep only up addresses; if that leaves none,
      * fall back to all of them (fail-open). No lock/scan when disabled. */
     char *healthy[LB_MAX_ADDRS];
@@ -6994,8 +7029,113 @@ static int name_types_present(const char *name, uint16_t *types, int max, int *e
     return rc < 0 ? -1 : n;
 }
 
-static int build_query_resp(const uint8_t *query, int qlen, uint8_t *resp, int resp_len, int is_tcp,
-                            const client_addr_t *cip) {
+static int axfr_ip_allowed(const client_addr_t *cip, const char *allow_list);
+
+/* Who is asking, for the policy engine. The address is proven on TCP and TLS,
+ * on a relayed query, and with a valid server cookie (a client that sent no
+ * cookie passes cookie_verify too, so test for one). */
+static void dnsd_policy_client(pol_client_t *c, const client_addr_t *cip, int is_tcp,
+                               const edns_info_t *ei) {
+    memset(c, 0, sizeof(*c));
+    if (cip)
+        c->addr = *cip;
+    c->verified =
+        is_tcp || t_relayed ||
+        (ei && cip && ei->has_client_cookie && ei->has_server_cookie && cookie_verify(ei, cip));
+}
+
+/* 1 if the decision stops the query here, without looking at any record. */
+static int dnsd_policy_blocks(const pol_decision_t *d, int is_tcp) {
+    return d->not_ready || d->action == POL_REFUSE || d->action == POL_DROP ||
+           (d->action == POL_TCP && !is_tcp);
+}
+
+/* The reply for a blocked query, or for nxdomain/nodata on a name outside the
+ * zones. Returns its length, or -1 for no reply. */
+static int dnsd_policy_reply(const uint8_t *query, int qsec_end, const char *qname, uint16_t qtype,
+                             uint8_t *resp, int resp_len, int is_tcp, const edns_info_t *ei,
+                             const client_addr_t *cip) {
+    const pol_decision_t *d = &t_pol;
+    if (d->action == POL_DROP)
+        return -1;
+    dns_hdr_t *rh = (dns_hdr_t *) resp;
+    uint16_t rcode = DNS_RCODE_NOERROR;
+    int ede = d->ede;
+    if (d->not_ready)
+        rcode = DNS_RCODE_SERVFAIL;
+    else if (d->action == POL_REFUSE) {
+        rcode = DNS_RCODE_REFUSED;
+        if (ede < 0)
+            ede = POL_EDE_PROHIBITED;
+        STAT_INC(g_stat_refused);
+    } else if (d->action == POL_NXDOMAIN)
+        rcode = DNS_RCODE_NXDOMAIN;
+    int truncate = d->action == POL_TCP;
+    if (!is_tcp && g_rrl_enabled) {
+        /* RRL still applies to what policy refuses or truncates */
+        int rrl = rrl_check(cip, qname, qtype, 1);
+        if (rrl == 1) {
+            STAT_INC(g_stat_rrl_drop);
+            return -1;
+        }
+        truncate |= rrl == 2;
+    }
+    int off = qsec_end;
+    if (off > resp_len)
+        return -1;
+    memcpy(resp + 12, query + 12, (size_t) (off - 12));
+    rh->id = ((const dns_hdr_t *) query)->id;
+    rh->flags = htons((uint16_t) (DNS_QR | (truncate ? DNS_TC : 0) | rcode));
+    rh->qdcount = htons(1);
+    rh->ancount = rh->nscount = rh->arcount = 0;
+    return dnsd_edns_opt(resp, off, resp_len, is_tcp, 0, 0, ei, cip, ede, NULL);
+}
+
+/* A forwarded answer under the current decision. Returns its length, or 0 if
+ * the caller must send dnsd_policy_reply() instead. */
+static int dnsd_policy_forwarded(uint8_t *resp, int rlen, int resp_len, int is_tcp) {
+    if (pol_live_answer(&t_pol, resp, &rlen, resp_len) != 0) {
+        /* it cannot be filtered, so it must not be sent: SERVFAIL */
+        t_pol.not_ready = 1;
+        t_pol.ede = -1;
+        return 0;
+    }
+    if (dnsd_policy_blocks(&t_pol, is_tcp) || t_pol.action == POL_NXDOMAIN ||
+        t_pol.action == POL_NODATA)
+        return 0;
+    return rlen;
+}
+
+/* 1 for the apex records that hiding would break validation of the zone. */
+static int pol_apex_keeps(const zone_entry_t *z, const char *qname, uint16_t qtype) {
+    return z && streq_ci(qname, z->name) &&
+           (qtype == DNS_TYPE_SOA || qtype == DNS_TYPE_NS || qtype == DNS_TYPE_DNSKEY ||
+            qtype == DNS_TYPE_CDS || qtype == DNS_TYPE_CDNSKEY || qtype == DNS_TYPE_DS);
+}
+
+/* Evaluate policy for one query. A secondary checks a zone's serial before it
+ * transfers it, and policy does not affect transfers. */
+static void dnsd_policy_eval(const char *qname, uint16_t qtype, const client_addr_t *cip,
+                             int is_tcp, const edns_info_t *ei) {
+    if (qtype == DNS_TYPE_SOA && t_zone && cip) {
+        const char *allow = t_zone->axfr_allow[0] ? t_zone->axfr_allow : g_axfr_allow;
+        if (streq_ci(qname, t_zone->name) && axfr_ip_allowed(cip, allow))
+            return;
+    }
+    pol_client_t c;
+    dnsd_policy_client(&c, cip, is_tcp, ei);
+    pol_live_eval(&c, qname, qtype, 1, &t_pol);
+}
+
+static void dnsd_policy_reset(void) {
+    pol_live_release(&t_pol);
+    memset(&t_pol, 0, sizeof(t_pol));
+    t_pol.action = POL_ALLOW;
+    t_pol_hid_a = t_pol_hid_aaaa = 0;
+}
+
+static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int resp_len,
+                             int is_tcp, const client_addr_t *cip) {
     if (qlen < 12)
         return -1;
     compress_reset();
@@ -7089,6 +7229,17 @@ static int build_query_resp(const uint8_t *query, int qlen, uint8_t *resp, int r
          * response below. */
         t_zone = zone_for_qname(qname);
         int in_zone = (t_zone != NULL);
+        if (pol_live_enabled()) {
+            dnsd_policy_eval(qname, qtype, cip, is_tcp, &ei);
+            /* the apex records a validator needs are never hidden by nodata */
+            if ((t_pol.action == POL_NODATA || t_pol.action == POL_NXDOMAIN) &&
+                pol_apex_keeps(t_zone, qname, qtype))
+                t_pol.action = POL_ALLOW;
+            if (dnsd_policy_blocks(&t_pol, is_tcp) ||
+                (!in_zone && (t_pol.action == POL_NXDOMAIN || t_pol.action == POL_NODATA)))
+                return dnsd_policy_reply(query, off, qname, qtype, resp, resp_len, is_tcp, &ei,
+                                         cip);
+        }
         if (!in_zone && !is_local_zone(qname)) {
             /* Out-of-zone forwarding (CLAUDE-forwarder.md Gap 2). Only here for
              * TCP/DoT/DoH, which already run one thread per connection so the
@@ -7100,6 +7251,12 @@ static int build_query_resp(const uint8_t *query, int qlen, uint8_t *resp, int r
             if (is_tcp && g_forward_enabled && (ntohs(qh->flags) & DNS_RD) && g_forward_allow[0] &&
                 ip_list_allowed(g_forward_allow, cip)) {
                 int fr = forward_query(query, qlen, resp, resp_len, is_tcp);
+                if (fr > 0 && pol_live_wants_answer(&t_pol)) {
+                    fr = dnsd_policy_forwarded(resp, fr, resp_len, is_tcp);
+                    if (fr == 0)
+                        return dnsd_policy_reply(query, off, qname, qtype, resp, resp_len, is_tcp,
+                                                 &ei, cip);
+                }
                 if (fr > 0)
                     return fr;
             }
@@ -7183,6 +7340,8 @@ static int build_query_resp(const uint8_t *query, int qlen, uint8_t *resp, int r
     uint16_t g_ksk_ed_next_tag = t_zone ? t_zone->ksk_ed_next_tag : 0;
     int cds_old = (ksk_phase != KROLL_RETIRE); /* advertise current KSK's DS */
     int cds_new = (ksk_phase != KROLL_NONE);   /* advertise incoming KSK's DS */
+    if (t_pol.action == POL_NXDOMAIN || t_pol.action == POL_NODATA)
+        goto finish_answer; /* policy: the signed negative path answers */
     /* RFC 9471 / delegation support: a qname at or below a configured NS
      * delegation point gets a non-authoritative referral, not an ordinary
      * in-zone answer — dnsd is not authoritative for content below a cut it
@@ -7891,6 +8050,27 @@ finish_answer:
              * denial bitmap is RRSIG NSEC (NSEC) / empty (NSEC3), never
              * NXNAME (RFC 9824 §3.2, §4). */
             int exists = (np > 0 || found || is_apex || ent);
+            if (t_pol.action == POL_NXDOMAIN) {
+                exists = 0;
+                np = 0;
+            } else if (pol_live_enabled()) {
+                /* the denial must not list a type this client is not shown */
+                if (t_pol.action == POL_NODATA)
+                    exists = 1;
+                int kept = 0;
+                for (int i = 0; i < np; i++) {
+                    uint16_t t = ptypes[i];
+                    int hidden =
+                        (t == DNS_TYPE_A && t_pol_hid_a) || (t == DNS_TYPE_AAAA && t_pol_hid_aaaa);
+                    if (t_pol.action == POL_NODATA)
+                        hidden = t == qtype || (t == DNS_TYPE_CNAME && qtype != DNS_TYPE_CNAME) ||
+                                 (!pol_apex_keeps(t_zone, qname, t) &&
+                                  pol_live_peek(&t_pol, qname, t) == POL_NODATA);
+                    if (!hidden)
+                        ptypes[kept++] = t;
+                }
+                np = kept;
+            }
             int signed_denial = dnssec_ok && t_zone && t_zone->zsk;
             uint16_t rcode = DNS_RCODE_NOERROR;
             if (!exists) {
@@ -7905,6 +8085,11 @@ finish_answer:
                 STAT_INC(g_stat_noerror);
             }
             rh->flags = htons(DNS_QR | DNS_AA | rcode);
+            if (t_pol.action == POL_NXDOMAIN || t_pol.action == POL_NODATA) {
+                /* no EDE unless the rule gives a reason: it would reveal that
+                 * the name exists */
+                ede_code = t_pol.ede;
+            }
             /* RFC 2308: SOA in authority for NXDOMAIN / NODATA */
             off = add_soa_authority(resp, off, resp_len, dnssec_ok, &auth_count);
             if (signed_denial)
@@ -7962,6 +8147,14 @@ finish_answer:
     /* EDNS OPT in response */
     off = dnsd_edns_opt(resp, off, resp_len, is_tcp, dnssec_ok, 0, &ei, cip, ede_code, ede_text);
     return off;
+}
+
+static int build_query_resp(const uint8_t *query, int qlen, uint8_t *resp, int resp_len, int is_tcp,
+                            const client_addr_t *cip) {
+    dnsd_policy_reset();
+    int rc = build_query_inner(query, qlen, resp, resp_len, is_tcp, cip);
+    dnsd_policy_reset();
+    return rc;
 }
 
 /* ==========================================================================
@@ -12443,6 +12636,8 @@ static void handle_metrics(int fd) {
              g_soa_serial, g_rrl_enabled, (g_forward_enabled && g_forward_allow[0]) ? 1 : 0,
              (unsigned long long) lbd, g_lb_health_enabled ? 1 : 0, (unsigned long long) tcr,
              atomic_load(&g_tcp_conns));
+    size_t used = strlen(body);
+    pol_live_metrics(body + used, sizeof(body) - used);
     metrics_send(fd, 200, "text/plain; version=0.0.4", body);
 }
 
@@ -12504,6 +12699,7 @@ typedef struct {
     socklen_t clen;
     client_addr_t cip; /* client identity for RRL keying (v4 or v6) */
     int plen;
+    int relayed; /* came with a PROXY header */
     uint8_t pkt[BUF_SIZE];
 } fwd_work_t;
 
@@ -12522,6 +12718,23 @@ static void fwd_handle(fwd_work_t *w) {
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     int rlen = forward_query(w->pkt, w->plen, resp, sizeof(resp), 0);
+    dnsd_policy_reset();
+    t_relayed = w->relayed;
+    if (rlen > 0 && pol_live_enabled()) {
+        edns_info_t ei;
+        edns_parse(w->pkt, w->plen, &ei);
+        t_zone = NULL;
+        dnsd_policy_eval(qn, qt, &w->cip, 0, &ei);
+        int after = name_from_wire(w->pkt, w->plen, 12, qn, sizeof(qn));
+        if (dnsd_policy_blocks(&t_pol, 0))
+            rlen = 0;
+        else if (pol_live_wants_answer(&t_pol))
+            rlen = dnsd_policy_forwarded(resp, rlen, sizeof(resp), 0);
+        if (rlen == 0 && after > 0 && after + 4 <= w->plen)
+            rlen =
+                dnsd_policy_reply(w->pkt, after + 4, qn, qt, resp, sizeof(resp), 0, &ei, &w->cip);
+    }
+    dnsd_policy_reset();
     clock_gettime(CLOCK_MONOTONIC, &t1);
     long rtt = (long) ((t1.tv_sec - t0.tv_sec) * 1000000L + (t1.tv_nsec - t0.tv_nsec) / 1000L);
     if (rlen > 0) {
@@ -12618,6 +12831,23 @@ static int forward_dispatch_udp(int sock, const uint8_t *pkt, int plen, const st
                                 socklen_t clen, const client_addr_t *cip) {
     if (!forward_should(pkt, plen, cip))
         return 0;
+    if (pol_live_enabled()) {
+        /* a query policy blocks is answered by the ordinary path, not sent on */
+        char qn[256];
+        int after = name_from_wire(pkt, plen, 12, qn, sizeof(qn));
+        if (after < 0 || after + 4 > plen)
+            return 0;
+        edns_info_t ei;
+        edns_parse(pkt, plen, &ei);
+        pol_client_t c;
+        dnsd_policy_client(&c, cip, 0, &ei);
+        pol_decision_t d;
+        pol_live_eval(&c, qn, get16(pkt, after), 0, &d);
+        int allowed = !d.not_ready && (d.action == POL_ALLOW || d.action == POL_FILTER);
+        pol_live_release(&d);
+        if (!allowed)
+            return 0;
+    }
     if (plen > (int) BUF_SIZE)
         return 0; /* shouldn't happen; let the normal path REFUSE it */
     pthread_once(&g_fwd_once, fwd_pool_start);
@@ -12630,6 +12860,7 @@ static int forward_dispatch_udp(int sock, const uint8_t *pkt, int plen, const st
     memcpy(&w->cli, cli, clen);
     w->clen = clen;
     w->cip = *cip;
+    w->relayed = t_relayed;
     w->plen = plen;
     memcpy(w->pkt, pkt, (size_t) plen);
     pthread_mutex_lock(&g_fwd_mutex);
@@ -12696,6 +12927,7 @@ static void *udp_worker_thread(void *arg) {
             client_addr_t ca;
             if (proxy_v2_resolve_dgram(&qp, &nn, (struct sockaddr *) &cli, &ca, 0) < 0)
                 continue;
+            t_relayed = qp != pkt;
             /* Out-of-zone forward → off-thread, so a slow upstream cannot stall
              * this worker's recv queue. */
             if (forward_dispatch_udp(w->sock, qp, nn, (struct sockaddr *) &cli, clen, &ca))
@@ -12753,6 +12985,7 @@ static void *udp_worker_thread(void *arg) {
             client_addr_t ca;
             if (proxy_v2_resolve_dgram(&qp, &nn, (struct sockaddr *) &addrs[i], &ca, 0) < 0)
                 continue;
+            t_relayed = qp != rxbuf[i];
             /* Forwardable queries are dispatched off-thread (they reply
              * themselves) and excluded from this sendmmsg batch. */
             if (forward_dispatch_udp(w->sock, qp, nn, (struct sockaddr *) &addrs[i],
@@ -13094,6 +13327,13 @@ int main(int argc, char **argv) {
     sb.log = dns_log;
     sb.tag = "dnsd";
     sandbox_apply(&sb);
+    {
+        /* Loaded before any query is served; then kept current by a thread of
+         * its own (under the sandbox, like the others). */
+        static const char *const daemon_name = "dnsd";
+        pol_live_cfg_t pc = {daemon_name, g_valkey_host, g_valkey_port, g_valkey_pass, dns_log};
+        pol_live_start(&pc);
+    }
     /* CSA-SBX-001: background threads start only now, under the sandbox — in
      * mountns mode unshare() moves only the calling thread, so a thread started
      * earlier would keep the original filesystem view (seccomp itself now
@@ -13254,6 +13494,7 @@ int main(int argc, char **argv) {
             client_addr_t ca;
             if (nr > 0 && proxy_v2_resolve_dgram(&qp, &nn, (struct sockaddr *) &cli, &ca, 0) < 0)
                 nn = 0; /* malformed PROXY header from loopback: drop */
+            t_relayed = qp != pkt;
             if (nn > 0 &&
                 forward_dispatch_udp(dns_sock, qp, nn, (struct sockaddr *) &cli, clen, &ca)) {
                 /* forwarded off-thread; nothing more to do in the select loop */
@@ -13294,6 +13535,7 @@ int main(int argc, char **argv) {
             if (nr6 > 0 &&
                 proxy_v2_resolve_dgram(&qp6, &nn6, (struct sockaddr *) &cli6, &ca6, 0) < 0)
                 nn6 = 0;
+            t_relayed = qp6 != pkt6;
             if (nn6 > 0) {
                 char cip6[INET6_ADDRSTRLEN];
                 client_ntop(&ca6, cip6, sizeof(cip6));

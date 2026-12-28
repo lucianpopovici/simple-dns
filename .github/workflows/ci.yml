@@ -498,6 +498,13 @@ jobs:
           /tmp/policyvenv/bin/pip install -q -r dashboard/requirements.txt
           make check-policy-store DASH_PY=/tmp/policyvenv/bin/python3 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
+      - name: Response policy enforced by dnsd (denial proofs validated)
+        if: ${{ !cancelled() }}
+        env:
+          DNS_VALKEY_HOST: 127.0.0.1
+          DNS_VALKEY_PORT: 6379
+        run: make check-policy-dnsd OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
       - name: mdnsd direct lookups + on-link check (CSA-DOS-005, CSA-INJ-001)
         if: ${{ !cancelled() }}
         env:

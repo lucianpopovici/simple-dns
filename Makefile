@@ -39,7 +39,10 @@ APID_HDR   := apid_req.h apid_h2.h relay_pool.h policy.h policy_store.h dns_wire
 NGHTTP2_MIN := 1.59.0
 NGHTTP2_CFLAGS = $(shell pkg-config --cflags libnghttp2 2>/dev/null)
 NGHTTP2_LIBS   = $(shell pkg-config --libs libnghttp2 2>/dev/null || echo -lnghttp2)
-SRC        := dns_server.c $(WIRE_SRC) $(SANDBOX_SRC)
+# libpolicy and its runtime: dnsd and resolverd enforce the same code.
+POLICY_SRC := policy.c policy_store.c policy_live.c
+POLICY_HDR := policy.h policy_store.h policy_live.h
+SRC        := dns_server.c $(POLICY_SRC) $(WIRE_SRC) $(SANDBOX_SRC)
 BIN        := dns_server
 BIN_DEBUG  := dns_server_debug
 # Port the test harness runs dnsd's DNS listener on. Default 5356 avoids the
@@ -136,7 +139,7 @@ VERSION_FLAGS := -DBUILD_VERSION='"$(GIT_SHA)"' -DBUILD_DATE='"$(BUILD_DATE)"'
 # Phony targets
 # =============================================================================
 .PHONY: all prod debug clean sign sign-openssl verify install uninstall \
-        check check-cds check-catalog check-scan-equivalence check-axfr-concurrency check-resolverd check-resolverd-cache check-resolverd-pog check-resolverd-cookie check-dnssec check-dnssec-live check-dnssec-validate check-ent check-tcp-plain check-resolverd-stress check-resolverd-tsan check-client-identity check-xfr-tsig-required check-qlog-escape check-sandbox-threads check-resolverd-acl check-resolverd-proxy check-relay-pool check-apid-concurrency check-mdnsd-lookup check-dashboard-csrf check-sidecar-sandbox check-oob-reads check-dashboard-throttle check-notify-secondary check-reload-serial check-reload-tsan check-dnsd-serve-stale check-valkey-reconnect check-rrsig-signer check-axfr check-ixfr check-ixfr-wrap check-ixfr-client check-xfr-client check-xfr-refresh check-xfr-tsig check-dot-mtls check-ddns-acl check-ddns-sweeper check-notify check-ptr check-role check-sig0 check-update-auth check-srp check-forwarder check-lb check-lb-health check-wire check-conformance check-frag check-negttl check-svcb check-zonemd check-csync check-dnsxl check-rr-rotate check-enum check-enum-provision check-apid-auth check-classless-atomic check-rollover-txn check-txn-atomicity check-2317 check-zoneversion check-xot check-parent-notify check-error-reporting check-id-server check-ari check-acme-challenges check-caa check-star check-dns0x20 check-serve-stale check-aggressive-nsec check-ede check-ddr check-dns64 check-dp check-dso check-doq check-doq-behaviour check-eppd fuzz-wire fuzz-response fuzz-dnsd fuzz-tlv fuzz-doq fuzz-eppd gen-signing-key help ossl-sanity doqd-ossl-sanity apid-deps-sanity check-apid-http2 fuzz-apid-h2 check-policy fuzz-policy policy-tools check-policy-store \
+        check check-cds check-catalog check-scan-equivalence check-axfr-concurrency check-resolverd check-resolverd-cache check-resolverd-pog check-resolverd-cookie check-dnssec check-dnssec-live check-dnssec-validate check-ent check-tcp-plain check-resolverd-stress check-resolverd-tsan check-client-identity check-xfr-tsig-required check-qlog-escape check-sandbox-threads check-resolverd-acl check-resolverd-proxy check-relay-pool check-apid-concurrency check-mdnsd-lookup check-dashboard-csrf check-sidecar-sandbox check-oob-reads check-dashboard-throttle check-notify-secondary check-reload-serial check-reload-tsan check-dnsd-serve-stale check-valkey-reconnect check-rrsig-signer check-axfr check-ixfr check-ixfr-wrap check-ixfr-client check-xfr-client check-xfr-refresh check-xfr-tsig check-dot-mtls check-ddns-acl check-ddns-sweeper check-notify check-ptr check-role check-sig0 check-update-auth check-srp check-forwarder check-lb check-lb-health check-wire check-conformance check-frag check-negttl check-svcb check-zonemd check-csync check-dnsxl check-rr-rotate check-enum check-enum-provision check-apid-auth check-classless-atomic check-rollover-txn check-txn-atomicity check-2317 check-zoneversion check-xot check-parent-notify check-error-reporting check-id-server check-ari check-acme-challenges check-caa check-star check-dns0x20 check-serve-stale check-aggressive-nsec check-ede check-ddr check-dns64 check-dp check-dso check-doq check-doq-behaviour check-eppd fuzz-wire fuzz-response fuzz-dnsd fuzz-tlv fuzz-doq fuzz-eppd gen-signing-key help ossl-sanity doqd-ossl-sanity apid-deps-sanity check-apid-http2 fuzz-apid-h2 check-policy fuzz-policy policy-tools check-policy-store check-policy-dnsd \
         certd certd_debug mdnsd mdnsd_debug apid apid_debug resolverd resolverd_debug doqd doqd_debug eppd eppd_debug
 
 # Fail fast, with an actionable message, if the OpenSSL paths are wrong —
@@ -187,7 +190,7 @@ all: prod
 # =============================================================================
 prod: $(BIN) sign
 
-$(BIN): $(SRC) dns_wire.h sandbox.h | ossl-sanity
+$(BIN): $(SRC) $(POLICY_HDR) dns_wire.h sandbox.h | ossl-sanity
 	@echo "  CC [PROD]  $@"
 	$(CC) $(CSTD) $(WARN) $(PROD_FLAGS) $(VERSION_FLAGS) $(SECCOMP_CFLAGS) \
 	      $(INCLUDES) -o $@ $(filter %.c,$^) $(LIBS) $(SECCOMP_LIBS)
@@ -206,7 +209,7 @@ $(BIN): $(SRC) dns_wire.h sandbox.h | ossl-sanity
 # =============================================================================
 debug: $(BIN_DEBUG)
 
-$(BIN_DEBUG): $(SRC) dns_wire.h sandbox.h | ossl-sanity
+$(BIN_DEBUG): $(SRC) $(POLICY_HDR) dns_wire.h sandbox.h | ossl-sanity
 	@echo "  CC [DEBUG] $@"
 	$(CC) $(CSTD) $(WARN) $(DEBUG_FLAGS) $(VERSION_FLAGS) $(SECCOMP_CFLAGS) \
 	      $(INCLUDES) -o $@ $(filter %.c,$^) $(LIBS) $(SECCOMP_LIBS)
@@ -301,7 +304,7 @@ resolverd_tsan: resolverd.c $(WIRE_SRC) $(SANDBOX_SRC) $(POG_SRC) dns_wire.h san
 
 # Built and run, not blocking: dnsd's live config reload is a known
 # reader/writer race (CSA-CONC-002) with its own fix.
-dns_server_tsan: $(SRC) dns_wire.h sandbox.h | ossl-sanity
+dns_server_tsan: $(SRC) $(POLICY_HDR) dns_wire.h sandbox.h | ossl-sanity
 	@echo "  CC [TSAN]  $@"
 	$(CC) $(CSTD) $(WARN) $(TSAN_FLAGS) $(VERSION_FLAGS) $(SECCOMP_CFLAGS) \
 	      $(INCLUDES) -o $@ $(filter %.c,$^) $(LIBS) $(SECCOMP_LIBS)
@@ -965,6 +968,11 @@ check-policy-store: tools/policy-test apid_debug tests/test_policy_store.py | os
 	@$(DASH_PY) tests/dashboard_policy.py; rc=$$?;                              \
 	 if [ $$rc = 77 ]; then echo "  SKIP  dashboard policy page: set DASH_PY"; exit 0; fi; \
 	 exit $$rc
+
+# Response policy enforced by a running dnsd (CLAUDE-policy.md Add 3).
+check-policy-dnsd: $(BIN_DEBUG) tools/policy-test tests/test_policy_dnsd.py
+	@python3 -c 'import dns.dnssec, cryptography' 2>/dev/null || { echo "  SKIP  python3 dnspython/cryptography not installed"; exit 0; }; \
+	 python3 tests/test_policy_dnsd.py ./$(BIN_DEBUG) ./tools/policy-test
 
 check-relay-pool: tests/test_relay_pool.c relay_pool.c relay_pool.h $(WIRE_SRC) dns_wire.h | ossl-sanity
 	@echo "  CC [TEST]  tests/test_relay_pool"
@@ -2222,11 +2230,11 @@ fuzz-wire: fuzz/fuzz_name_from_wire.c $(WIRE_SRC) dns_wire.h | ossl-sanity
 # closed port, so no input can reach a real Valkey. Seeds: fuzz/corpus_dnsd
 # (fuzz/gen_corpus_dnsd.py). FUZZ_SECS (default 60).
 FUZZ_SECS ?= 60
-fuzz-dnsd: fuzz/fuzz_dnsd.c dns_server.c $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h | ossl-sanity
+fuzz-dnsd: fuzz/fuzz_dnsd.c dns_server.c $(POLICY_SRC) $(POLICY_HDR) $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h | ossl-sanity
 	@echo "  CC [FUZZ]  fuzz_dnsd (dnsd dns_process + TSIG/SIG(0); clang, ASan+UBSan+libFuzzer)"
 	clang -g -O1 -fsanitize=fuzzer,address,undefined -DUNIT_TEST -D_GNU_SOURCE -I. -I$(OSSL_INC) \
 	      $(SECCOMP_CFLAGS) -Wno-unused-function -Wno-unused-variable \
-	      -o fuzz/fuzz_dnsd fuzz/fuzz_dnsd.c $(WIRE_SRC) $(SANDBOX_SRC) \
+	      -o fuzz/fuzz_dnsd fuzz/fuzz_dnsd.c $(POLICY_SRC) $(WIRE_SRC) $(SANDBOX_SRC) \
 	      -L$(OSSL_LIB) -lssl -lcrypto -lpthread $(SECCOMP_LIBS) -Wl,-rpath,$(OSSL_LIB)
 	mkdir -p fuzz/corpus_dnsd
 	ASAN_OPTIONS=detect_leaks=0 ./fuzz/fuzz_dnsd -max_total_time=$(FUZZ_SECS) -rss_limit_mb=4096 fuzz/corpus_dnsd

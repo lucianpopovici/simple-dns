@@ -121,6 +121,8 @@ int policy_has_token(const policy_t *p, const uint8_t hash[POL_HASH_LEN]);
  * every client is refused. */
 int policy_allows_something(const policy_t *p);
 
+/* The highest line number in the text: rule and default lines are below it. */
+uint32_t policy_max_line(const policy_t *p);
 int policy_count(const policy_t *p);
 const char *policy_name(const policy_t *p, int index);
 const char *policy_action_name(pol_action_t a);
