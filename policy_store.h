@@ -37,11 +37,23 @@ typedef struct {
     const char *const *apexes;
     int napexes;
     int have_geo;
+    /* filled by the writing functions from the configuration */
+    int check_sources;
+    pol_srclist_t priority;
+    unsigned sources;
     char *warnings;
     size_t warnlen;
+    /* config:policy_instance, filled by pol_store_fill_env if "" */
+    char instance[POL_INSTANCE_LEN + 2];
+    int dnsd_deny; /* pol_bundle_check adds the warnings of a deny default */
 } pol_env_t;
 
 #define POL_MAX_APEXES 64
+
+/* For whoever writes or checks a version: the priority list and the sources
+ * with a database, so that asn-source, asn=, rpki= and upstream= are checked
+ * against them. Left unchecked if Valkey cannot be asked. */
+void pol_store_fill_env(const pol_store_t *s, pol_env_t *env);
 
 /* The zones dnsd serves (zone_table:* and config:zone_name) and whether its
  * default is deny, read before compiling. */
@@ -56,6 +68,12 @@ int pol_store_served(const pol_store_t *s, pol_served_t *out);
 /* Compile a bundle. 0 and *out, or -1 with err. */
 int pol_bundle_compile(const char *bundle, const pol_env_t *env, policy_t **out, char *err,
                        size_t errlen);
+
+/* What a writer checks: compile as env->instance and, if the text uses
+ * only-on, once as each instance it declares. 0 and *out (as env->instance),
+ * with the warnings of every instance, each prefixed with its name; or -1. */
+int pol_bundle_check(const char *bundle, const pol_env_t *env, policy_t **out, char *err,
+                     size_t errlen);
 
 /* 1 if config:policy_geo_country_db or _asn_db is set. put and activate then
  * accept asn=, country= and continent= whatever env->have_geo says. */

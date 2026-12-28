@@ -9,6 +9,13 @@
  *             [keep=|remove=] [ttl=] [reason=] [mode=log]
  *     default allow|deny
  *
+ *   asn-source <source>[,<source>...]   (live, online, offline, db)
+ *     only-on <instance>[,<instance>...]
+ *
+ * "instances <name>[,<name>...]" before the first policy lists every instance
+ * that shares the text; a policy whose only-on does not name the one it is
+ * compiled for is left out (CLAUDE-policy.md Add 9).
+ *
  * '#' starts a comment at the start of a line or after a space. Conditions of
  * one identify line must all match; any line is enough. A client gets the first
  * policy that identifies it, and in it the first rule that matches. */
@@ -26,6 +33,8 @@
 #define POL_MAX_CREDENTIALS 10000 /* tokens and certificates */
 #define POL_MAX_PREFIXES 200000
 #define POL_HASH_LEN 32 /* SHA-256 */
+#define POL_MAX_INSTANCES 32
+#define POL_INSTANCE_LEN 32 /* a-z, 0-9 and '-' */
 
 typedef struct policy policy_t;
 typedef struct pol_filter pol_filter_t;
@@ -48,6 +57,41 @@ typedef struct {
     char role[64];
 } pol_binding_t;
 
+/* Where the ASN of an address can come from (CLAUDE-policy.md Add 8). */
+typedef enum { POL_SRC_LIVE, POL_SRC_ONLINE, POL_SRC_OFFLINE, POL_SRC_DB, POL_SRCS } pol_source_t;
+#define POL_SRC_BGP ((1u << POL_SRC_LIVE) | (1u << POL_SRC_ONLINE) | (1u << POL_SRC_OFFLINE))
+
+typedef struct {
+    int n;
+    uint8_t src[POL_SRCS]; /* best first */
+} pol_srclist_t;
+
+/* "live,online": 0 and *out, or -1 for an empty list, an unknown name or a
+ * name given twice. */
+int policy_srclist_parse(const char *text, pol_srclist_t *out);
+const char *policy_source_name(int source); /* "?" if out of range */
+
+#define POL_MAX_ORIGINS 8
+#define POL_MAX_UPSTREAMS 8
+
+typedef enum { POL_RPKI_UNKNOWN, POL_RPKI_VALID, POL_RPKI_INVALID, POL_RPKI_NOT_FOUND } pol_rpki_t;
+
+/* What one source says of an address. norigins 0: the ASN is unknown. */
+typedef struct {
+    int source; /* that answered, or -1 */
+    int norigins;
+    struct {
+        uint32_t asn;
+        pol_rpki_t rpki;
+    } origin[POL_MAX_ORIGINS]; /* most seen first */
+    int nupstreams;
+    uint32_t upstream[POL_MAX_UPSTREAMS];
+    int bits; /* length of the matched prefix, or 0 */
+} pol_route_t;
+
+/* What the sources in `list` (NULL: config:policy_asn_priority) say. */
+typedef void (*pol_route_fn)(void *ctx, const pol_srclist_t *list, pol_route_t *out);
+
 /* Where an address is. asn 0 and "" mean unknown. */
 typedef struct {
     uint32_t asn;
@@ -62,6 +106,8 @@ typedef struct {
     const uint8_t *cert;          /* SHA-256 of a verified certificate's key, or NULL */
     const pol_binding_t *binding; /* for addr, or NULL */
     const pol_geo_t *geo;         /* for addr, or NULL (all unknown) */
+    pol_route_fn route;           /* NULL: the ASN is geo->asn, from no source */
+    void *route_ctx;
 } pol_client_t;
 
 typedef struct {
@@ -91,6 +137,14 @@ typedef struct {
     const char *const *apexes; /* served zones: nxdomain on one is rejected */
     int napexes;
     int have_geo; /* asn=/country=/continent= can be answered */
+    /* For whoever writes a version: config:policy_asn_priority and the sources
+     * that have a database set. NULL (a daemon loading): not checked, a source
+     * no longer listed is merely ignored. */
+    const pol_srclist_t *priority;
+    unsigned sources; /* bit per pol_source_t, with priority */
+    /* The instance to compile for; NULL, "" or a name not in `instances`
+     * leaves out every policy that has only-on. */
+    const char *instance;
     char *warnings;
     size_t warnlen; /* warnings are appended, one per line */
 } pol_opts_t;
@@ -123,11 +177,23 @@ int policy_has_token(const policy_t *p, const uint8_t hash[POL_HASH_LEN]);
 /* 1 if anything in it can allow a query; with policy_default=deny and 0,
  * every client is refused. */
 int policy_allows_something(const policy_t *p);
+/* The name of policy `index` if it allows something and finds its clients by
+ * asn= without rpki=valid, where `priority` offers BGP data; else NULL. */
+const char *policy_trusts_asn(const policy_t *p, int index, const pol_srclist_t *priority);
 
 /* The highest line number in the text: rule and default lines are below it. */
 uint32_t policy_max_line(const policy_t *p);
 int policy_count(const policy_t *p);
 const char *policy_name(const policy_t *p, int index);
 const char *policy_action_name(pol_action_t a);
+
+/* The `instances` line, and whether any policy has only-on. */
+int policy_instance_count(const policy_t *p);
+const char *policy_instance_name(const policy_t *p, int index);
+int policy_instance_listed(const policy_t *p, const char *name);
+int policy_uses_only_on(const policy_t *p);
+/* Policies left out because their only-on does not name the instance. */
+int policy_skipped_count(const policy_t *p);
+const char *policy_skipped_name(const policy_t *p, int index);
 
 #endif

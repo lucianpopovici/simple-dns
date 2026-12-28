@@ -39,7 +39,7 @@ CONFIG = {
     "forward_allow": "127.0.0.0/8", "metrics_port": str(METRICS), "lb_health_enabled": "1",
     "lb_health_interval": "1", "lb_health_targets": "lbf.%s:%d" % (ZONE, HEALTH),
     "policy_default": None, "dnsd_policy_default": None, "policy_log": None, "zone_name": None,
-    "dns_port": None, "rrl_enabled": None,
+    "dns_port": None, "rrl_enabled": None, "policy_instance": None,
 }
 failed = False
 
@@ -330,6 +330,37 @@ def default_deny(policy_test):
     check(addrs(ask(OTHER, "www." + ZONE)), "the shared default applies without an override")
 
 
+def metrics():
+    with urllib.request.urlopen("http://127.0.0.1:%d/metrics" % METRICS, timeout=5) as f:
+        return f.read().decode()
+
+
+def instances(policy_test):
+    """only-on follows config:policy_instance without a restart (Add 9)."""
+    text = ("instances paris,rome\npolicy south\n only-on rome\n identify net=%s\n"
+            " refuse name=www.pol.test\npolicy all\n identify any\n refuse zone=secret.pol.test\n"
+            " allow\n" % GUEST)
+    tool(policy_test, text)
+    time.sleep(1.2)
+    check(addrs(ask(GUEST, "www." + ZONE)), "no instance name: its policy does not apply")
+    check(rc(ask(GUEST, "host.secret." + ZONE)) == "REFUSED", "the shared policy does")
+    check("policy_instance_unknown 1" in metrics(), "no instance name: the metric says so")
+    vk("set", "config:policy_instance", "rome")
+    time.sleep(1.2)
+    check(rc(ask(GUEST, "www." + ZONE)) == "REFUSED", "named: its own policy applies")
+    check("policy_instance_unknown 0" in metrics(), "and the metric is clear")
+    state = vk("get", "stats:policy:dnsd")
+    check("instance=rome;known=1" in state, "the daemon reports its instance")
+    vk("set", "config:policy_instance", "paris")
+    time.sleep(1.2)
+    check(addrs(ask(GUEST, "www." + ZONE)), "renamed: the policy is left out again")
+    vk("set", "config:policy_instance", "oslo")
+    time.sleep(1.2)
+    check(addrs(ask(GUEST, "www." + ZONE)) and "policy_instance_unknown 1" in metrics(),
+          "an unlisted name applies the shared policies only")
+    vk("del", "config:policy_instance")
+
+
 def main():
     dnsd_bin, policy_test = (os.path.abspath(a) for a in sys.argv[1:3])
     if vk("keys", "policy:*").strip():
@@ -374,6 +405,8 @@ def main():
         vk("set", "config:policy_enabled", "1")
         time.sleep(1.2)
         default_deny(policy_test)
+        vk("set", "config:policy_default", "allow")
+        instances(policy_test)
     finally:
         if daemon:
             alive, out = daemon.stop()

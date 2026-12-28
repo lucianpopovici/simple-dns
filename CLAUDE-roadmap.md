@@ -534,8 +534,8 @@ then add transports, then add rules that depend on the client.
 | 11 | **Done** — `dohpath`, DDR for HTTP/2 and HTTP/3 | DoH3, Adds 4 + 5 | 5, 10 |
 | 12 | **Done** — ASN and location | policy, Add 5 | 7 |
 | 13 | EDNS Client Subnet — **optional**, only if location rules in dnsd prove too coarse | policy, Add 7 | 12 |
-| 14 | ASN from BGP routing data, with RPKI: lookup and `offline` first, then `online`, then `live` | policy, Add 8 | 12 |
-| 15 | Several instances: sync checks first (step 7 of the Add), then `only-on` | policy, Add 9 | 7; 14 only for ASN data |
+| 14 | **Done** (real-table run open) — ASN from BGP routing data, with RPKI: lookup and `offline` first, then `online`, then `live` | policy, Add 8 | 12 |
+| 15 | **Done** — Several instances: sync checks first (step 7 of the Add), then `only-on` | policy, Add 9 | 7; 14 only for ASN data |
 
 Steps 1, 2, 3 and 6 are independent and can run in parallel. Step 9 may move
 earlier; nothing before step 10 waits for it.

@@ -88,6 +88,8 @@ unreachable the server opens a config portal on `CONFIG_PORT` (default 8080).
 | `policy.{c,h}` | **libpolicy** — compiles a response policy and answers which rule a client and question get. No I/O, no packets (`make check-policy`, `make fuzz-policy`). |
 | `policy_store.{c,h}` | The one place that knows the `policy:*` key layout: put, check, load, activate (`make check-policy-store`). `tools/policy-test` is its command line. |
 | `policy_geo.{c,h}` | Location lookups from MaxMind DB files (`CLAUDE-policy.md` Add 5, `make check-policy-geo`). libmaxminddb is optional; only `dnsd`, `resolverd` and `policy-test` link it. |
+| `tools/mrt.{c,h}`, `tools/bgp-rib-extract.c` | Reader of MRT `TABLE_DUMP_V2` routing tables (`make fuzz-mrt`); no daemon links it. |
+| `tools/bgp-asn-build`, `tools/asnfeedd`, `tools/asnfeed/` | BGP ASN databases (`CLAUDE-policy.md` Add 8): the builder, the daemon that keeps the `online`, `live` and `offline` files (`make check-bgp-asn`, `check-asnfeedd`), and the BIRD templates. |
 | `policy_live.{c,h}` | The policy runtime `dnsd` and `resolverd` share: load, poll, evaluate, apply to an answer (`make check-policy-dnsd`, `check-policy-resolverd`). |
 | `relay_pool.{c,h}` | Worker threads that run loopback DNS relays for an event loop (bounded queue, eventfd completion). |
 | `apid.c` (+ `apid_req.{c,h}`, `apid_h2.{c,h}`) | **`apid`** — HTTP/2 front for DoH + management (migration Step 4, done). Forwards DoH to `dnsd`; all writes go to Valkey. |
@@ -610,7 +612,7 @@ HTTP front-ends. Define and enforce this.
 
 | Namespace | Writer | Readers | Purpose |
 |---|---|---|---|
-| `config:*` | dashboard, apid (mgmt API) | dnsd, mdnsd, resolverd, certd, apid, doqd, eppd | Runtime configuration |
+| `config:*` | dashboard, apid (mgmt API) | dnsd, mdnsd, resolverd, certd, apid, doqd, eppd, asnfeedd | Runtime configuration |
 | `zone:*` | dashboard, apid (mgmt API), certd (challenge TXT only), dnsd (TLSA on cert change; apex ZONEMD digest, RFC 8976), eppd (NS/A/AAAA/DS delegation only, from its own `epp:*` object store — DS per RFC 5910, Phase 2) | dnsd, mdnsd (shared records, read-only), certd (CAA only, read-only pre-flight before requesting a cert, RFC 8659) | Authoritative records |
 | `ddns:*` | dnsd (RFC 2136 UPDATE), apid (HTTP `/update`, `ddns_secret`-gated) | dnsd | Dynamic records |
 | `srp:*` | dnsd (RFC 9665 SRP UPDATE, SIG(0)-authenticated, `config:srp_enabled`-gated) | dnsd (mdnsd read-only in a future add) | Service-registration records + FCFS ownership + lease/key-lease expiry (RFC 9664) |
@@ -624,7 +626,8 @@ HTTP front-ends. Define and enforce this.
 | `cache:*` | resolverd | resolverd | Persisted resolver cache. ADR-008 pilot: with `RESOLVERD_CACHE_BACKEND=objectdb` this namespace moves out of Valkey into resolverd's embedded objectdb store (`object_graph.{c,h}`, vendored+pinned) — same single-owner contract, no bus change |
 | `epp:*` | eppd | eppd | RFC 5731/5732/5733 domain/host/contact object store (TLV-encoded, ADR-003; hex-encoded before storing) |
 | `metrics:*` (or live `/metrics`) | each daemon | dashboard | Observability |
-| `stats:policy:<daemon>` | dnsd, resolverd (each its own, 15 s TTL, renewed every 5 s) | `tools/policy-test status`, `tools/sync-policy.sh` | What the daemon enforces: `version=;refused=;enabled=;default=;missing=`. Readers ignore unknown fields |
+| `stats:policy:<daemon>` | dnsd, resolverd (each its own, 15 s TTL, renewed every 5 s) | `tools/policy-test status`, `tools/sync-policy.sh` | What the daemon enforces: `version=;refused=;enabled=;default=;missing=;source=;instance=;known=`. Readers ignore unknown fields |
+| `stats:asnfeed:<source>:*` | asnfeedd (its only writes; 7 day TTL) | dashboard | `build_epoch`, `built`, `checked`, `error`, and for `live` `session` |
 | `schema:version` | dnsd (seeds on absent; raises an older minor) | dnsd, mdnsd, resolverd, certd, apid, doqd, eppd | ADR-003 schema-version contract (`major.minor`) |
 | `zidx:*` | dnsd (from zone:/ddns:/srp: keyspace events; reconciled on reconnect) | dnsd | Zone name index (schema 1.1): empty non-terminals answered NODATA (RFC 8020), wildcard never applied to an existing name (RFC 4592). Other writers do **not** maintain it — dnsd derives it from their writes |
 
@@ -689,8 +692,12 @@ The Valkey bus is a **versioned contract**, not an ad-hoc set of strings
   that connection are the TLS handshake itself (ALPN + SNI), never
   application data (RFC 8737 §3 — the server sends none and closes right
   after the handshake).
-- **Outbound network:** only `certd` (to the CA / EST server) and `resolverd`
-  (to upstreams). `dnsd` should reach nothing but Valkey.
+- **Outbound network:** only `certd` (to the CA / EST server), `resolverd`
+  (to upstreams) and, when `online` is a listed source, `asnfeedd` (to the
+  RouteViews and RIS archives). `dnsd` should reach nothing but Valkey.
+- **Routing data** (MRT files, RPKI JSON) is untrusted input of `asnfeedd` and
+  its builder, which run as their own user. The daemons only read the finished
+  MMDB files.
 - **Link-local:** `mdnsd` only.
 - **Privileged secrets** (TSIG key, cookie secret, DNSSEC private keys) live in
   Valkey and are read by `dnsd` only. The control plane must authenticate before

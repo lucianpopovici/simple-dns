@@ -370,6 +370,131 @@ static void test_speed(void) {
     policy_free(p);
 }
 
+/* A source callback that records which list it was asked with. */
+static pol_route_t g_route;
+static int g_asked, g_list_n;
+static void fake_route(void *ctx, const pol_srclist_t *list, pol_route_t *out) {
+    (void) ctx;
+    g_asked++;
+    g_list_n = list ? list->n : 0;
+    *out = g_route;
+}
+
+static void bgp_conditions(void) {
+    pol_srclist_t l;
+    check(policy_srclist_parse("live,online,offline,db", &l) == 0 && l.n == 4 &&
+              l.src[0] == POL_SRC_LIVE && l.src[3] == POL_SRC_DB,
+          "a source list");
+    check(policy_srclist_parse("", &l) != 0 && policy_srclist_parse("live,", &l) != 0 &&
+              policy_srclist_parse("live,live", &l) != 0 && policy_srclist_parse("lives", &l) != 0,
+          "bad source lists");
+
+    rejects("policy p\n identify rpki=maybe\n", "line 2", "rpki=");
+    rejects("policy p\n identify upstream=x\n", "line 2", "AS number");
+    rejects("policy p\n asn-source\n identify any\n", "line 2", "asn-source");
+    rejects("policy p\n asn-source db extra\n identify any\n", "line 2", "asn-source");
+    rejects("policy p\n identify any\n allow rpki=valid\n", "line 3", "identify");
+
+    policy_t *p = compile("policy p\n asn-source online,db\n identify net=192.0.2.0/24 asn=5 "
+                          "rpki=valid\n refuse\npolicy o\n identify any\n allow\n",
+                          NULL, 0);
+    if (!p)
+        return;
+    check(policy_uses_geo(p) == POL_GEO_ASN, "rpki= uses the ASN databases");
+    pol_client_t c;
+    memset(&c, 0, sizeof(c));
+    c.addr.family = AF_INET;
+    inet_pton(AF_INET, "198.51.100.1", &c.addr.u.v4);
+    c.route = fake_route;
+    pol_verdict_t v;
+    policy_eval(p, &c, "example.org", str2type("A"), &v);
+    check(g_asked == 0 && is(v, "o", POL_ALLOW), "no source is asked for another address");
+    inet_pton(AF_INET, "192.0.2.1", &c.addr.u.v4);
+    g_route.norigins = 2;
+    g_route.origin[0].asn = 5;
+    g_route.origin[0].rpki = POL_RPKI_INVALID;
+    g_route.origin[1].asn = 6;
+    g_route.origin[1].rpki = POL_RPKI_VALID;
+    policy_eval(p, &c, "example.org", str2type("A"), &v);
+    check(g_asked == 1 && g_list_n == 2 && is(v, "o", POL_ALLOW),
+          "one origin must satisfy asn= and rpki=");
+    g_route.origin[0].rpki = POL_RPKI_VALID;
+    policy_eval(p, &c, "example.org", str2type("A"), &v);
+    check(is(v, "p", POL_REFUSE), "and then it matches");
+    policy_free(p);
+}
+
+static policy_t *compile_as(const char *text, const char *instance, char *warnings, size_t wn) {
+    pol_opts_t o = opts_with(warnings, wn);
+    o.instance = instance;
+    policy_t *p = NULL;
+    char err[200];
+    if (policy_compile(text, &o, &p, err, sizeof(err)) != 0) {
+        printf("  FAIL  compile: %s\n", err);
+        g_fail = 1;
+    }
+    return p;
+}
+
+/* instances and only-on (CLAUDE-policy.md Add 9). */
+static void only_on(void) {
+    rejects("instances a\npolicy p\n only-on b\n identify any\n", "line 3", "does not list");
+    rejects("policy p\n only-on a\n identify any\n", "line 2", "instances line");
+    rejects("instances a\npolicy p\n only-on a\n only-on a\n identify any\n", "line 4", "twice");
+    rejects("instances a\ninstances b\n", "line 2", "twice");
+    rejects("instances a,a\n", "line 1", "twice");
+    rejects("instances A\n", "line 1", "names are");
+    rejects("instances a,\n", "line 1", "empty name");
+    rejects("instances aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n", "line 1", "names are");
+    rejects("policy p\n identify any\ninstances a\n", "line 3", "before the first");
+    /* a mistake in a policy for another instance is still one */
+    rejects("instances a,b\npolicy p\n only-on b\n identify colour=red\n", "line 4", "colour");
+
+    static const char text[] = "instances paris,rome\n"
+                               "policy south\n"
+                               " identify net=192.0.2.0/24\n"
+                               " identify token=sha256:" H1 "\n"
+                               " only-on rome\n"
+                               " refuse\n"
+                               "policy all\n"
+                               " identify any\n"
+                               " allow\n";
+    uint8_t h[32];
+    hash_of(0x11, h);
+    const char *const names[] = {"paris", "rome", "oslo", "", NULL};
+    for (int i = 0; i < 5; i++) {
+        char warnings[400] = "";
+        policy_t *p = compile_as(text, names[i], warnings, sizeof(warnings));
+        if (!p)
+            return;
+        int rome = names[i] && !strcmp(names[i], "rome");
+        check(policy_count(p) == (rome ? 2 : 1) && policy_skipped_count(p) == !rome,
+              "a policy of another instance is left out");
+        check(policy_has_token(p, h) == rome, "and its token is unknown here");
+        check(policy_uses_only_on(p) && policy_instance_count(p) == 2 &&
+                  policy_instance_listed(p, names[i]) == (i < 2),
+              "the declared instances");
+        check(!warnings[0], "no warning about it");
+        if (!rome)
+            check(!strcmp(policy_skipped_name(p, 0), "south") && !strcmp(policy_name(p, 0), "all"),
+                  "which one was left out");
+        policy_free(p);
+    }
+    /* line numbers stay those of the text */
+    policy_t *p = compile_as(text, "paris", NULL, 0);
+    if (p) {
+        check(policy_max_line(p) == 9, "line numbers are unchanged");
+        policy_free(p);
+    }
+    /* a skipped "identify any" does not make later policies unreachable */
+    char warnings[400] = "";
+    p = compile_as("instances a,b\npolicy x\n only-on a\n identify any\n"
+                   "policy y\n identify any\n",
+                   "b", warnings, sizeof(warnings));
+    check(p && !warnings[0], "a skipped policy does not shadow");
+    policy_free(p);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "speed")) {
         test_speed();
@@ -379,6 +504,8 @@ int main(int argc, char **argv) {
         test_root_and_endings();
         test_rejects();
         test_warnings();
+        bgp_conditions();
+        only_on();
     }
     if (g_fail)
         printf("  FAILED\n");

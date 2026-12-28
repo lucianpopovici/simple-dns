@@ -14,8 +14,8 @@ against `main` @ `0460878` (2026-11-16). **Status: D1–D6 decided
 | 5 | ASN and location | libpolicy | **Done** (`make check-policy-geo`) |
 | 6 | Identifying people and devices | apid, doh3d, dnsd, libdnswire | **Done** (`make check-policy-identity`, `check-doh3`) |
 | 7 | EDNS Client Subnet | dnsd | Optional, last |
-| 8 | ASN from BGP routing data, with RPKI | tools (new), libpolicy | Specced; D7, D8 decided 2026-12-28 |
-| 9 | Several instances: `only-on`, sync checks | libpolicy, tools, dashboard | Specced; D13 decided 2026-12-28 |
+| 8 | ASN from BGP routing data, with RPKI | tools (new), libpolicy | **Done** (`make check-bgp-asn`, `check-policy-geo`, `check-asnfeedd`); not yet run on a real table or ISP session |
+| 9 | Several instances: `only-on`, sync checks | libpolicy, tools, dashboard | **Done** (`make check-policy`, `check-policy-dnsd`, `check-sync-policy`) |
 
 Adds 1–3 are useful alone, for networks and address bindings. Add 4
 needs `CLAUDE-DoH3.md` Add 1 before policy can apply to relayed clients. Roaming

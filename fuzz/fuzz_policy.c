@@ -23,6 +23,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                     .apexes = apexes,
                     .napexes = 1,
                     .have_geo = 1,
+                    .instance = (size & 2) ? "a" : NULL,
                     .warnings = warnings,
                     .warnlen = sizeof(warnings)};
     policy_t *p = NULL;

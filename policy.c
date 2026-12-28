@@ -51,6 +51,9 @@ typedef struct {
     uint32_t *asns;
     int nasns;
     int asn_cond;
+    unsigned rpki; /* bit per pol_rpki_t, 0 = not asked */
+    uint32_t *ups;
+    int nups;
     strset_t country;
     strset_t continent;
     strset_t user;
@@ -90,6 +93,10 @@ typedef struct {
     int nrules;
     int nidents;
     int has_any;
+    pol_srclist_t sources; /* asn-source; n 0 = the priority list */
+    uint32_t sources_line;
+    uint32_t only_mask; /* only-on: bit per instance */
+    uint32_t only_line; /* 0: applies everywhere */
 } pol_t;
 
 typedef struct {
@@ -112,6 +119,11 @@ struct policy {
     int nprefixes;
     int uses_geo; /* POL_GEO_* */
     int uses_bindings;
+    char inst[POL_MAX_INSTANCES][POL_INSTANCE_LEN + 1];
+    int ninst;
+    int only_on;
+    char (*skipped)[ID_NAME_LEN + 1];
+    int nskipped;
 };
 
 typedef struct {
@@ -375,8 +387,8 @@ static int item_code(parser_t *ps, void *arg, char *item) {
     return strset_add(arg, item) ? fail(ps, "out of memory") : 0;
 }
 
-static int item_asn(parser_t *ps, void *arg, char *item) {
-    ident_t *id = arg;
+/* An AS number or "unknown" (0), appended to *list. */
+static int add_asn(parser_t *ps, uint32_t **list, int *n, const char *item) {
     uint64_t v = 0;
     if (strcasecmp(item, "unknown")) {
         for (const char *p = item; *p; p++) {
@@ -386,12 +398,63 @@ static int item_asn(parser_t *ps, void *arg, char *item) {
         if (v == 0)
             return fail(ps, "AS 0 is reserved; write unknown");
     }
-    uint32_t *g = realloc(id->asns, (size_t) (id->nasns + 1) * sizeof(uint32_t));
+    uint32_t *g = realloc(*list, (size_t) (*n + 1) * sizeof(uint32_t));
     if (!g)
         return fail(ps, "out of memory");
-    id->asns = g;
-    id->asns[id->nasns++] = (uint32_t) v;
+    *list = g;
+    (*list)[(*n)++] = (uint32_t) v;
     return 0;
+}
+
+static int item_asn(parser_t *ps, void *arg, char *item) {
+    ident_t *id = arg;
+    return add_asn(ps, &id->asns, &id->nasns, item);
+}
+
+static int item_upstream(parser_t *ps, void *arg, char *item) {
+    ident_t *id = arg;
+    return add_asn(ps, &id->ups, &id->nups, item);
+}
+
+static const char *const rpki_names[] = {"unknown", "valid", "invalid", "not-found"};
+
+static int item_rpki(parser_t *ps, void *arg, char *item) {
+    ident_t *id = arg;
+    for (unsigned i = 0; i < sizeof(rpki_names) / sizeof(rpki_names[0]); i++) {
+        if (!strcmp(item, rpki_names[i])) {
+            id->rpki |= 1u << i;
+            return 0;
+        }
+    }
+    return fail(ps, "rpki= is valid, invalid, not-found or unknown, not '%.20s'", item);
+}
+
+static const char *const source_names[POL_SRCS] = {"live", "online", "offline", "db"};
+
+const char *policy_source_name(int source) {
+    return source >= 0 && source < POL_SRCS ? source_names[source] : "?";
+}
+
+int policy_srclist_parse(const char *text, pol_srclist_t *out) {
+    unsigned seen = 0;
+    out->n = 0;
+    const char *p = text;
+    for (;;) {
+        size_t n = strcspn(p, ",");
+        int src = -1;
+        for (int i = 0; i < POL_SRCS; i++)
+            if (strlen(source_names[i]) == n && !memcmp(p, source_names[i], n))
+                src = i;
+        if (src < 0 || (seen & (1u << src))) {
+            out->n = 0;
+            return -1;
+        }
+        seen |= 1u << src;
+        out->src[out->n++] = (uint8_t) src;
+        if (!p[n])
+            return 0;
+        p += n + 1;
+    }
 }
 
 static int item_zone(parser_t *ps, void *arg, char *item) {
@@ -516,6 +579,14 @@ static int parse_identify(parser_t *ps, char *rest) {
             p->uses_geo |= POL_GEO_ASN;
             if (each_item(ps, "asn", val, item_asn, id) != 0)
                 return -1;
+        } else if (!strcmp(w, "rpki")) {
+            p->uses_geo |= POL_GEO_ASN;
+            if (each_item(ps, "rpki", val, item_rpki, id) != 0)
+                return -1;
+        } else if (!strcmp(w, "upstream")) {
+            p->uses_geo |= POL_GEO_ASN;
+            if (each_item(ps, "upstream", val, item_upstream, id) != 0)
+                return -1;
         } else if (!strcmp(w, "country") || !strcmp(w, "continent")) {
             p->uses_geo |= POL_GEO_COUNTRY;
             if (each_item(ps, w, val, item_code, w[3] == 'n' ? &id->country : &id->continent) != 0)
@@ -552,7 +623,8 @@ static int parse_identify(parser_t *ps, char *rest) {
     }
     if (!conditions)
         return fail(ps, "identify needs a condition (or any)");
-    if (ps->opts && !ps->opts->have_geo && (id->asn_cond || id->country.n || id->continent.n))
+    if (ps->opts && !ps->opts->have_geo &&
+        ((id->asn_cond && !ps->opts->priority) || id->country.n || id->continent.n))
         return fail(ps, "asn=, country= and continent= need a location database");
     if ((id->user.n || id->role.n) && id->verified != 1)
         warn(ps, "line %u: user=/role= without verified=yes: a forged source address matches",
@@ -637,10 +709,10 @@ static int parse_rule(parser_t *ps, pol_action_t action, char *rest) {
             if (strcmp(val, "log"))
                 return fail(ps, "the only mode is log");
             r->log_only = 1;
-        } else if (!strcmp(w, "net") || !strcmp(w, "asn") || !strcmp(w, "country") ||
-                   !strcmp(w, "continent") || !strcmp(w, "user") || !strcmp(w, "device") ||
-                   !strcmp(w, "role") || !strcmp(w, "token") || !strcmp(w, "cert") ||
-                   !strcmp(w, "verified")) {
+        } else if (!strcmp(w, "net") || !strcmp(w, "asn") || !strcmp(w, "rpki") ||
+                   !strcmp(w, "upstream") || !strcmp(w, "country") || !strcmp(w, "continent") ||
+                   !strcmp(w, "user") || !strcmp(w, "device") || !strcmp(w, "role") ||
+                   !strcmp(w, "token") || !strcmp(w, "cert") || !strcmp(w, "verified")) {
             return fail(ps, "%s= describes a client; it belongs in identify", w);
         } else {
             return fail(ps, "unknown condition '%.40s='", w);
@@ -662,6 +734,43 @@ static int parse_rule(parser_t *ps, pol_action_t action, char *rest) {
     return 0;
 }
 
+static int instance_index(const policy_t *p, const char *name) {
+    for (int i = 0; i < p->ninst; i++)
+        if (!strcmp(p->inst[i], name))
+            return i;
+    return -1;
+}
+
+/* The one word of an instances or only-on line, each name handed to add. */
+static int instance_names(parser_t *ps, const char *key, char *rest, uint32_t *mask) {
+    char *v = word(&rest);
+    if (!v || word(&rest))
+        return fail(ps, "%s takes a comma-separated list of names", key);
+    char *sp = NULL;
+    int n = 0;
+    if (v[0] == ',' || v[strlen(v) - 1] == ',' || strstr(v, ",,"))
+        return fail(ps, "%s: an empty name", key);
+    for (char *name = strtok_r(v, ",", &sp); name; name = strtok_r(NULL, ",", &sp), n++) {
+        size_t len = strlen(name);
+        if (len > POL_INSTANCE_LEN || strspn(name, "abcdefghijklmnopqrstuvwxyz0123456789-") != len)
+            return fail(ps, "%s: names are 1 to %d of a-z, 0-9 and '-'", key, POL_INSTANCE_LEN);
+        policy_t *p = ps->p;
+        int i = instance_index(p, name);
+        if (mask) {
+            if (i < 0)
+                return fail(ps, "only-on names '%s', which instances does not list", name);
+            *mask |= (uint32_t) 1 << i;
+        } else {
+            if (i >= 0)
+                return fail(ps, "instance '%s' is listed twice", name);
+            if (p->ninst >= POL_MAX_INSTANCES)
+                return fail(ps, "more than %d instances", POL_MAX_INSTANCES);
+            safe_strcpy(p->inst[p->ninst++], name, sizeof(p->inst[0]));
+        }
+    }
+    return n ? 0 : fail(ps, "%s takes a comma-separated list of names", key);
+}
+
 static int parse_line(parser_t *ps, char *line) {
     char *rest = line;
     char *w = word(&rest);
@@ -669,6 +778,13 @@ static int parse_line(parser_t *ps, char *line) {
         return 0;
     if (!strcmp(w, "policy"))
         return parse_policy_line(ps, rest);
+    if (!strcmp(w, "instances")) {
+        if (ps->p->npol)
+            return fail(ps, "instances belongs before the first policy");
+        if (ps->p->ninst)
+            return fail(ps, "instances given twice");
+        return instance_names(ps, "instances", rest, NULL);
+    }
     if (ps->p->npol == 0)
         return fail(ps, "'%.40s' before the first policy line", w);
     if (!strcmp(w, "identify"))
@@ -682,6 +798,24 @@ static int parse_line(parser_t *ps, char *line) {
             return fail(ps, "default takes allow or deny");
         pol->def = !strcmp(v, "allow");
         pol->def_line = ps->line;
+        return 0;
+    }
+    if (!strcmp(w, "only-on")) {
+        if (pol->only_line)
+            return fail(ps, "only-on given twice");
+        if (!ps->p->ninst)
+            return fail(ps, "only-on needs an instances line before the first policy");
+        pol->only_line = ps->line;
+        ps->p->only_on = 1;
+        return instance_names(ps, "only-on", rest, &pol->only_mask);
+    }
+    if (!strcmp(w, "asn-source")) {
+        char *v = word(&rest);
+        if (pol->sources.n)
+            return fail(ps, "asn-source given twice");
+        if (!v || word(&rest) || policy_srclist_parse(v, &pol->sources) != 0)
+            return fail(ps, "asn-source takes a list of live, online, offline and db");
+        pol->sources_line = ps->line;
         return 0;
     }
     int a = action_of(w);
@@ -700,8 +834,9 @@ static size_t hash_slot(const uint8_t *h, int is_cert, int size) {
 /* A line whose only condition is net=: several in one policy, alike in
  * everything else, mean one set, and one search. */
 static int net_only(const ident_t *id) {
-    return id->net && !id->asn_cond && !id->country.n && !id->continent.n && !id->user.n &&
-           !id->device.n && !id->role.n && !id->has_token && !id->has_cert && !id->as;
+    return id->net && !id->asn_cond && !id->rpki && !id->nups && !id->country.n &&
+           !id->continent.n && !id->user.n && !id->device.n && !id->role.n && !id->has_token &&
+           !id->has_cert && !id->as;
 }
 
 static int rangeset_append(rangeset_t *to, const rangeset_t *from) {
@@ -800,6 +935,60 @@ static int build_indexes(parser_t *ps) {
     return 0;
 }
 
+static unsigned list_mask(const pol_srclist_t *l) {
+    unsigned m = 0;
+    for (int i = 0; i < l->n; i++)
+        m |= 1u << l->src[i];
+    return m;
+}
+
+/* What the conditions ask of the sources. It needs the whole policy: its
+ * asn-source line may follow the identify lines. */
+static void check_sources(parser_t *ps) {
+    policy_t *p = ps->p;
+    const pol_srclist_t *priority = ps->opts ? ps->opts->priority : NULL;
+    if (!priority)
+        return;
+    for (int i = 0; i < p->npol && !ps->failed; i++) {
+        const pol_t *pol = &p->pol[i];
+        for (int k = 0; k < pol->sources.n; k++) {
+            ps->line = pol->sources_line;
+            if (!(list_mask(priority) & (1u << pol->sources.src[k])))
+                fail(ps, "asn-source %s is not in config:policy_asn_priority",
+                     source_names[pol->sources.src[k]]);
+        }
+    }
+    for (int i = 0; i < p->nids && !ps->failed; i++) {
+        const ident_t *id = &p->ids[i];
+        if (!id->asn_cond && !id->rpki && !id->nups)
+            continue;
+        const pol_t *pol = &p->pol[id->policy];
+        /* with no database set at all, as when a text is only being checked,
+         * the supplied one is assumed */
+        unsigned set = ps->opts->sources    ? ps->opts->sources
+                       : ps->opts->have_geo ? 1u << POL_SRC_DB
+                                            : 0;
+        unsigned have = list_mask(pol->sources.n ? &pol->sources : priority) & set;
+        ps->line = id->line;
+        if (!have)
+            fail(ps, "asn=, country= and continent= need a location database");
+        else if ((id->rpki || id->nups) && !(have & POL_SRC_BGP))
+            fail(ps, "rpki= and upstream= need a BGP database (live, online or offline)");
+    }
+}
+
+/* 1 if a rule or default of the policy keeps something from its clients. */
+static int withholds(const policy_t *p, const pol_t *pol) {
+    if (pol->def == 0)
+        return 1;
+    for (int k = 0; k < pol->nrules; k++) {
+        const rule_t *r = &p->rules[pol->first_rule + k];
+        if (r->action != POL_ALLOW && r->action != POL_TCP && !r->log_only)
+            return 1;
+    }
+    return 0;
+}
+
 static int rule_mentions(const rule_t *r, const char *name) {
     size_t nl = strlen(name);
     for (int i = 0; i < r->zones.n; i++) {
@@ -831,6 +1020,14 @@ static void check_reach(parser_t *ps) {
                 break;
             }
         }
+    }
+    for (int i = 0; i < p->npol; i++) {
+        const pol_t *pol = &p->pol[i];
+        if (pol->sources.n == 1 && !pol->log_only && withholds(p, pol))
+            warn(ps,
+                 "line %u: '%s' keeps something from clients found by one source: they get "
+                 "past it when %s is unavailable",
+                 pol->sources_line, pol->name, source_names[pol->sources.src[0]]);
     }
     if (closing < 0)
         return;
@@ -868,6 +1065,7 @@ void policy_free(policy_t *p) {
             free(id->net);
         }
         free(id->asns);
+        free(id->ups);
         strset_free(&id->country);
         strset_free(&id->continent);
         strset_free(&id->user);
@@ -890,11 +1088,12 @@ void policy_free(policy_t *p) {
     free(p->pol);
     free(p->plain);
     free(p->table);
+    free(p->skipped);
     free(p);
 }
 
-int policy_compile(const char *text, const pol_opts_t *opts, policy_t **out, char *err,
-                   size_t errlen) {
+static int compile_text(const char *text, const pol_opts_t *opts, policy_t **out, char *err,
+                        size_t errlen) {
     *out = NULL;
     if (err && errlen)
         err[0] = 0;
@@ -941,6 +1140,8 @@ int policy_compile(const char *text, const pol_opts_t *opts, policy_t **out, cha
         }
     }
     if (!ps.failed)
+        check_sources(&ps);
+    if (!ps.failed)
         build_indexes(&ps);
     if (ps.failed) {
         policy_free(ps.p);
@@ -951,26 +1152,143 @@ int policy_compile(const char *text, const pol_opts_t *opts, policy_t **out, cha
     return 0;
 }
 
+/* Turn the lines [from, to) into blanks, so that the rest keeps its numbers. */
+static void blank_lines(char *text, uint32_t from, uint32_t to) {
+    uint32_t line = 1;
+    for (char *s = text; *s && line < to; s++) {
+        if (*s == '\n')
+            line++;
+        else if (line >= from)
+            *s = ' ';
+    }
+}
+
+/* With only-on, the text is read twice: once whole, for its syntax and to see
+ * which policies are for this instance, then without the others, so that they
+ * play no part in any further check, warning or decision. */
+int policy_compile(const char *text, const pol_opts_t *opts, policy_t **out, char *err,
+                   size_t errlen) {
+    if (!strstr(text, "only-on"))
+        return compile_text(text, opts, out, err, errlen);
+    *out = NULL;
+    pol_opts_t syntax = {.have_geo = 1};
+    if (opts) {
+        syntax.list = opts->list;
+        syntax.ctx = opts->ctx;
+    }
+    policy_t *all = NULL;
+    if (compile_text(text, &syntax, &all, err, errlen) != 0)
+        return -1;
+    int here = opts && opts->instance ? instance_index(all, opts->instance) : -1;
+    char *mine = strdup(text);
+    char (*skipped)[ID_NAME_LEN + 1] = calloc((size_t) all->npol + 1, sizeof(*skipped));
+    int nskipped = 0;
+    int rc = -1;
+    if (!mine || !skipped) {
+        if (err && errlen)
+            safe_strcpy(err, "out of memory", errlen);
+        goto out;
+    }
+    for (int i = 0; i < all->npol; i++) {
+        const pol_t *pol = &all->pol[i];
+        if (!pol->only_line || (here >= 0 && (pol->only_mask & ((uint32_t) 1 << here))))
+            continue;
+        blank_lines(mine, pol->line, i + 1 < all->npol ? all->pol[i + 1].line : UINT32_MAX);
+        safe_strcpy(skipped[nskipped++], pol->name, sizeof(skipped[0]));
+    }
+    rc = compile_text(mine, opts, out, err, errlen);
+    if (rc == 0) {
+        (*out)->only_on = all->only_on;
+        (*out)->skipped = skipped;
+        (*out)->nskipped = nskipped;
+        skipped = NULL;
+    }
+out:
+    free(mine);
+    free(skipped);
+    policy_free(all);
+    return rc;
+}
+
+int policy_instance_count(const policy_t *p) {
+    return p->ninst;
+}
+
+const char *policy_instance_name(const policy_t *p, int index) {
+    return index >= 0 && index < p->ninst ? p->inst[index] : NULL;
+}
+
+int policy_instance_listed(const policy_t *p, const char *name) {
+    return name && instance_index(p, name) >= 0;
+}
+
+int policy_uses_only_on(const policy_t *p) {
+    return p->only_on;
+}
+
+int policy_skipped_count(const policy_t *p) {
+    return p->nskipped;
+}
+
+const char *policy_skipped_name(const policy_t *p, int index) {
+    return index >= 0 && index < p->nskipped ? p->skipped[index] : NULL;
+}
+
 /* ── Evaluation ──────────────────────────────────────────────────────────── */
 static int code_matches(const strset_t *s, const char *code) {
     return !s->n || strset_has(s, code[0] ? code : "unknown");
 }
 
-static int ident_matches(const ident_t *id, const pol_client_t *c) {
+static int asn_listed(const uint32_t *list, int n, uint32_t asn) {
+    for (int i = 0; i < n; i++)
+        if (list[i] == asn)
+            return 1;
+    return 0;
+}
+
+/* asn=, rpki= and upstream=. With both of the first two, one origin must
+ * satisfy both. */
+static int route_matches(const policy_t *p, const ident_t *id, const pol_client_t *c) {
+    pol_route_t r;
+    memset(&r, 0, sizeof(r));
+    r.source = -1;
+    if (c->route) {
+        const pol_srclist_t *list = &p->pol[id->policy].sources;
+        c->route(c->route_ctx, list->n ? list : NULL, &r);
+    } else if (c->geo && c->geo->asn) {
+        r.norigins = 1;
+        r.origin[0].asn = c->geo->asn;
+    }
+    if (id->asn_cond || id->rpki) {
+        int hit = 0;
+        /* no origin at all reads as one: AS unknown, RPKI unknown */
+        for (int i = 0; i < (r.norigins ? r.norigins : 1) && !hit; i++) {
+            uint32_t asn = r.norigins ? r.origin[i].asn : 0;
+            pol_rpki_t state = r.norigins ? r.origin[i].rpki : POL_RPKI_UNKNOWN;
+            hit = (!id->asn_cond || asn_listed(id->asns, id->nasns, asn)) &&
+                  (!id->rpki || (id->rpki & (1u << state)));
+        }
+        if (!hit)
+            return 0;
+    }
+    if (id->nups) {
+        if (!r.nupstreams)
+            return asn_listed(id->ups, id->nups, 0);
+        for (int i = 0; i < r.nupstreams; i++)
+            if (asn_listed(id->ups, id->nups, r.upstream[i]))
+                return 1;
+        return 0;
+    }
+    return 1;
+}
+
+static int ident_matches(const policy_t *p, const ident_t *id, const pol_client_t *c) {
     if (id->verified >= 0 && id->verified != (c->verified != 0))
         return 0;
     if (id->net) {
         const uint8_t *a =
             c->addr.family == AF_INET ? (const uint8_t *) &c->addr.u.v4 : c->addr.u.v6.s6_addr;
         if (!netset_has(id->net, c->addr.family, a))
-            return 0;
-    }
-    if (id->asn_cond) {
-        uint32_t asn = c->geo ? c->geo->asn : 0;
-        int hit = 0;
-        for (int i = 0; i < id->nasns && !hit; i++)
-            hit = id->asns[i] == asn;
-        if (!hit)
             return 0;
     }
     if (!code_matches(&id->country, c->geo ? c->geo->country : "") ||
@@ -987,6 +1305,9 @@ static int ident_matches(const ident_t *id, const pol_client_t *c) {
         return 0;
     if (id->has_cert && !(c->cert && !memcmp(c->cert, id->cert, POL_HASH_LEN)))
         return 0;
+    /* last, so that sources are asked only for a line that otherwise matches */
+    if (id->asn_cond || id->rpki || id->nups)
+        return route_matches(p, id, c);
     return 1;
 }
 
@@ -999,7 +1320,7 @@ static int by_credential(const policy_t *p, const pol_client_t *c, const uint8_t
     while (p->table[s].ident1) {
         int i = p->table[s].ident1 - 1;
         if (p->table[s].is_cert == is_cert && (best < 0 || i < best) &&
-            ident_matches(&p->ids[i], c))
+            ident_matches(p, &p->ids[i], c))
             best = i;
         s = (s + 1) % (size_t) p->table_size;
     }
@@ -1017,7 +1338,7 @@ void policy_identify(const policy_t *p, const pol_client_t *c, pol_identity_t *o
         int i = p->plain[k];
         if (best >= 0 && i > best)
             break;
-        if (ident_matches(&p->ids[i], c)) {
+        if (ident_matches(p, &p->ids[i], c)) {
             best = i;
             break;
         }
@@ -1146,6 +1467,25 @@ int policy_allows_something(const policy_t *p) {
         if (p->rules[i].action == POL_ALLOW || p->rules[i].action == POL_FILTER)
             return 1;
     return 0;
+}
+
+const char *policy_trusts_asn(const policy_t *p, int index, const pol_srclist_t *priority) {
+    if (index < 0 || index >= p->npol || p->pol[index].log_only)
+        return NULL;
+    const pol_t *pol = &p->pol[index];
+    if (!(list_mask(pol->sources.n ? &pol->sources : priority) & POL_SRC_BGP))
+        return NULL;
+    int allows = pol->def == 1;
+    for (int k = 0; k < pol->nrules; k++) {
+        const rule_t *r = &p->rules[pol->first_rule + k];
+        allows |= !r->log_only && (r->action == POL_ALLOW || r->action == POL_FILTER);
+    }
+    for (int i = 0; allows && i < p->nids; i++) {
+        const ident_t *id = &p->ids[i];
+        if (id->policy == index && id->asn_cond && id->rpki != (1u << POL_RPKI_VALID))
+            return pol->name;
+    }
+    return NULL;
 }
 
 uint32_t policy_max_line(const policy_t *p) {

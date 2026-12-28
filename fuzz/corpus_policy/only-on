@@ -1,0 +1,12 @@
+instances a,b
+policy one
+  only-on a
+  identify any
+  refuse
+policy two
+  only-on b,a
+  identify asn=1
+  allow
+policy last
+  identify any
+  allow

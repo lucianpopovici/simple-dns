@@ -77,7 +77,31 @@ def main():
         page = c.get("/policy").get_data(as_text=True)
         check("<td>staff</td><td>2</td><td>refuse</td><td>7</td>" in page
               and "<td>&lt;b&gt;</td>" in page, "hit counts are shown, escaped")
+        dash.vk.set("config:policy_asn_priority", "live,offline,db")
+        dash.vk.set("stats:policy:dnsd", "version=1;source=offline")
+        dash.vk.set("stats:asnfeed:live:build_epoch", "1000")
+        dash.vk.set("stats:asnfeed:live:error", "<the session is down>")
+        dash.vk.set("stats:asnfeed:live:session", "down")
+        page = c.get("/policy").get_data(as_text=True)
+        check("<code>live,offline,db</code>" in page and "dnsd <code>offline</code>" in page
+              and "<td>expired</td>" in page and "&lt;the session is down&gt;" in page
+              and "<td>offline</td><td>in use</td>" in page, "the ASN sources are shown")
+        text = ("instances paris,rome\npolicy south\n  only-on rome\n  identify any\n"
+                "  refuse\npolicy all\n  identify any\n  allow\n")
+        check("stored version 2" in post("/policy/save", bundle=text, do="put"), "only-on saved")
+        post("/policy/activate", version="2")
+        dash.vk.set("config:policy_instance", "paris")
+        page = c.get("/policy").get_data(as_text=True)
+        check("<code>paris</code>" in page and "<code>south</code>" in page
+              and "not listed in instances" not in page, "the skipped policies are shown")
+        dash.vk.set("config:policy_instance", "oslo")
+        check("not listed in instances" in c.get("/policy").get_data(as_text=True),
+              "an unknown instance name is shown")
     finally:
+        for k in ("config:policy_asn_priority", "config:policy_instance", "stats:policy:dnsd",
+                  "stats:asnfeed:live:build_epoch", "stats:asnfeed:live:error",
+                  "stats:asnfeed:live:session"):
+            dash.vk.delete(k)
         for k in list(dash.vk.keys("policy:*")):
             dash.vk.delete(k)
         for k in names:

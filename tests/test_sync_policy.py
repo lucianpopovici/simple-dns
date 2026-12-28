@@ -15,6 +15,7 @@ import mmdb_make
 SERVER = shutil.which("valkey-server") or shutil.which("redis-server")
 ONE = "policy everyone\n  identify any\n  allow\n%list office\n192.0.2.0/24\n"
 TWO = "policy everyone\n  identify any\n  refuse\n"
+NAMED = "instances paris,rome\npolicy everyone\n  identify any\n  allow\n"
 GEO = "policy abroad\n  identify country=DE\n  refuse\npolicy everyone\n  identify any\n  allow\n"
 STUB = """#!/bin/sh
 echo "$DNS_VALKEY_HOST $DNS_VALKEY_PORT" >> "$STUB_LOG"
@@ -133,8 +134,21 @@ def peer_checks(d, src, dst, policy, sync, resolverd, geo):
         policy(src, "activate", "3")
         good("a new version: the run waits until it is in use")
 
-        policy(src, "put", "-", text=GEO)
+        policy(src, "put", "-", text=NAMED)
         policy(src, "activate", "4")
+        expect("an instance without a name is reported", "config:policy_instance is unset")
+        command(dst, "SET", "config:policy_instance", "oslo")
+        expect("a name instances does not list is reported", "not in instances")
+        command(src, "SET", "config:policy_instance", "paris")
+        command(dst, "SET", "config:policy_instance", "paris")
+        expect("two instances with one name are reported", "also another instance's")
+        command(dst, "SET", "config:policy_instance", "rome")
+        good("a name of its own")
+        check(command(dst, "GET", "config:policy_instance").split()[-1] == "rome",
+              "the name is not copied")
+
+        policy(src, "put", "-", text=GEO)
+        policy(src, "activate", "5")
         if policy(src, "show", "active").stdout != GEO:
             check(not geo, "built without location support: the rule is not stored")
             return
