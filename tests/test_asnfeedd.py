@@ -393,6 +393,39 @@ def live(tmp, bgp_dir):
         us.start()
         check(wait(lambda: status("live", "session") == "established", 90), "live: BIRD is back")
 
+        # BIRD keeping routes itself must not make them look current
+        with open(us_path) as f:
+            text = f.read().replace("graceful restart off;", "graceful restart on;").replace(
+                "long lived graceful restart off;", "long lived graceful restart on;")
+        with open(us_path, "w") as f:
+            f.write(text)
+        with open(isp_path) as f:
+            text = f.read().replace("multihop;", "multihop; graceful restart on; "
+                                    "long lived graceful restart on;")
+        with open(isp_path, "w") as f:
+            f.write(text)
+        isp.ask("configure")
+        us.ask("configure")
+
+        def negotiated():
+            text = us.ask("show", "protocols", "all", "isp")
+            return "Established" in text and "Long-lived graceful restart" in text
+
+        check(wait(negotiated, 90), "live: graceful restart is on")
+        time.sleep(1)  # asnfeedd looks twice a second
+        check(wait(lambda: status("live", "session") == "established", 60), "and it settles")
+        isp.kill()
+        check(wait(lambda: status("live", "session") == "down", 20),
+              "live: the router crashes with graceful restart: seen as down")
+        kept = us.ask("show", "route")
+        check("20.0.0.0/8" in kept, "although BIRD keeps the routes",
+              us.ask("show", "protocols", "all", "isp")[:900] + kept[:200])
+        before = content(out)
+        time.sleep(6)
+        check(content(out) == before, "the file stays")
+        isp.start()
+        check(wait(lambda: status("live", "session") == "established", 90), "and returns")
+
         # an ISP that sends only a default route
         before = content(out)
         isp_config(isp_path, default_only=True)
