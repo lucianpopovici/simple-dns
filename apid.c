@@ -65,6 +65,7 @@
 #include "apid_h2.h"
 #include "apid_req.h"
 #include "dns_wire.h"
+#include "policy_store.h"
 #include "relay_pool.h"
 #include "sandbox.h"
 
@@ -652,6 +653,120 @@ static int http_read_request(int fd, SSL *ssl, char *buf, int bufsz) {
     return total > 0 ? total : -1;
 }
 
+/* ── Policy versions (CLAUDE-policy.md Add 2), management only ───────────── */
+#define POLICY_WARN_MAX 8192
+#define POLICY_REPLY_MAX (3 * POLICY_WARN_MAX)
+
+/* {"ok":...,"version":N,"warnings":[...]} from newline-separated warnings. */
+static void policy_reply(api_resp_t *rs, long version, char *warnings) {
+    char *out = malloc(POLICY_REPLY_MAX);
+    if (!out) {
+        api_send(rs, 500, "out of memory\n");
+        return;
+    }
+    int n = snprintf(out, POLICY_REPLY_MAX, "{\"ok\":true,\"version\":%ld,\"warnings\":[", version);
+    const char *sep = "";
+    char *sp = NULL;
+    for (char *w = strtok_r(warnings, "\n", &sp); w && n < POLICY_REPLY_MAX - 1024;
+         w = strtok_r(NULL, "\n", &sp)) {
+        char esc[900];
+        json_escape(w, esc, sizeof(esc));
+        n += snprintf(out + n, (size_t) (POLICY_REPLY_MAX - n), "%s\"%s\"", sep, esc);
+        sep = ",";
+    }
+    n += snprintf(out + n, (size_t) (POLICY_REPLY_MAX - n), "]}\n");
+    api_reply(rs, 200, "application/json", out, n);
+    free(out);
+}
+
+static void policy_error(api_resp_t *rs, int code, const char *msg) {
+    char esc[600];
+    char out[700];
+    json_escape(msg, esc, sizeof(esc));
+    int n = snprintf(out, sizeof(out), "{\"ok\":false,\"error\":\"%s\"}\n", esc);
+    api_reply(rs, code, "application/json", out, n);
+}
+
+/* POST /policy/check and /policy/put take the bundle as the body;
+ * POST /policy/activate?version=N. */
+static void handle_policy(const api_req_t *rq, api_resp_t *rs) {
+    int check = !strcmp(rq->path, "/policy/check");
+    int put = !strcmp(rq->path, "/policy/put");
+    int activate = !strcmp(rq->path, "/policy/activate");
+    if (!check && !put && !activate) {
+        api_send(rs, 404, "not found\n");
+        return;
+    }
+    if (strcasecmp(rq->method, "POST") != 0) {
+        api_send(rs, 405, "use POST\n");
+        return;
+    }
+    if (!activate && (rq->blen == 0 || strlen((const char *) rq->body) != (size_t) rq->blen)) {
+        policy_error(rs, 400, "the body must be the policy text");
+        return;
+    }
+    long version = 0;
+    if (activate) {
+        char v[24] = "";
+        char *end = NULL;
+        qs_get(rq->qs, "version", v, sizeof(v));
+        version = strtol(v, &end, 10);
+        if (!v[0] || *end || version <= 0) {
+            policy_error(rs, 400, "version=N is required");
+            return;
+        }
+    }
+    pol_served_t *served = malloc(sizeof(*served));
+    char *warnings = calloc(1, POLICY_WARN_MAX);
+    char err[512] = "cannot read from Valkey";
+    int rc = -1;
+    int code = 503;
+    pthread_mutex_lock(&g_vk_mutex);
+    pol_store_t st = {&vk, g_valkey_host, g_valkey_port, g_valkey_pass};
+    if (served && warnings && vkc_ensure_to(&vk, st.host, st.port, st.pass) >= 0 &&
+        pol_store_served(&st, served) == 0) {
+        pol_env_t env = {.apexes = served->ptrs,
+                         .napexes = served->n,
+                         .warnings = warnings,
+                         .warnlen = POLICY_WARN_MAX};
+        code = 400;
+        policy_t *p = NULL;
+        char *bundle = NULL;
+        if (check) {
+            rc = pol_bundle_compile((const char *) rq->body, &env, &p, err, sizeof(err));
+        } else if (put) {
+            version = pol_store_put(&st, (const char *) rq->body, &env, err, sizeof(err));
+            rc = version > 0 ? 0 : -1;
+            if (rc == 0)
+                rc = pol_bundle_compile((const char *) rq->body, &env, &p, err, sizeof(err));
+        } else {
+            bundle = pol_store_bundle(&st, version, err, sizeof(err));
+            if (bundle)
+                rc = pol_bundle_compile(bundle, &env, &p, err, sizeof(err));
+        }
+        if (rc == 0 && served->dnsd_deny)
+            pol_deny_warnings(p, &env);
+        if (rc == 0 && activate) {
+            /* activation compiles again; keep the warnings of the pass above */
+            pol_env_t quiet = env;
+            quiet.warnings = NULL;
+            rc = pol_store_activate(&st, version, &quiet, err, sizeof(err));
+        }
+        policy_free(p);
+        free(bundle);
+    }
+    pthread_mutex_unlock(&g_vk_mutex);
+    if (rc == 0) {
+        if (activate)
+            dns_log(LOG_INFO, "[apid] policy version %ld activated\n", version);
+        policy_reply(rs, version, warnings);
+    } else {
+        policy_error(rs, code, err);
+    }
+    free(served);
+    free(warnings);
+}
+
 /* ── Request handler (ported from the monolith's handle_api; every side
  *    effect is a Valkey write — nothing reaches into dnsd's memory) ──────── */
 static void api_handle(const api_req_t *rq, api_resp_t *rs) {
@@ -707,6 +822,14 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
         }
         pthread_mutex_unlock(&g_vk_mutex);
         api_send(rs, 200, body);
+        return;
+    }
+
+    if (!strncmp(path, "/policy/", 8)) {
+        if (!is_mgmt)
+            api_send(rs, 403, "forbidden\n");
+        else
+            handle_policy(rq, rs);
         return;
     }
 

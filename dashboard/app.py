@@ -23,6 +23,7 @@ import json
 import socket
 import secrets
 import ipaddress
+import subprocess
 import threading
 from collections import OrderedDict
 import urllib.request
@@ -45,6 +46,12 @@ app.secret_key = os.getenv("FLASK_SECRET_KEY", "")
 vk: ValkeyClient = None
 DNS_HOST = "127.0.0.1"
 DNS_METRICS_PORT = 8054
+
+# Policy versions are checked and stored by tools/policy-test (make
+# policy-tools), which links the engine the daemons use.
+POLICY_TOOL = os.getenv("DASHBOARD_POLICY_TOOL") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "tools", "policy-test")
+POLICY_MAX_BYTES = 2 * 1024 * 1024
 
 # ── Authentication (migration Step 5) ─────────────────────────────────────
 # Single admin account. The password hash is provisioned out-of-band; the app
@@ -958,6 +965,9 @@ BASE = r"""<!DOCTYPE html>
       <a href="{{ url_for('dnssec_page') }}" class="nav-link {% if active=='dnssec' %}active{% endif %}">
         <span class="icon">✦</span> DNSSEC
       </a>
+      <a href="{{ url_for('policy_page') }}" class="nav-link {% if active=='policy' %}active{% endif %}">
+        <span class="icon">⛨</span> Policy
+      </a>
       <a href="{{ url_for('pki') }}" class="nav-link {% if active=='pki' %}active{% endif %}">
         <span class="icon">⬤</span> PKI / TLS
       </a>
@@ -1585,6 +1595,163 @@ def mdns_upsert():
     except ValkeyError as e:
         flash(f"Valkey error: {e}", "error")
     return redirect(url_for("mdns"))
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# ── Response policy (CLAUDE-policy.md Add 2) ──────────────────────────────
+# ══════════════════════════════════════════════════════════════════════════
+POLICY_TMPL = r"""
+<div class="page-header">
+  <div class="page-title">⛨ <span>Response Policy</span></div>
+  <div class="page-meta">config:policy_enabled={{ enabled or '0' }} ·
+    default {{ default or 'allow' }} · active version {{ active_version or 'none' }}</div>
+</div>
+<form class="card" method="POST" action="{{ url_for('policy_settings') }}">
+  {% for key, choices in [('policy_enabled', ['0', '1']), ('policy_default', ['allow', 'deny']),
+       ('dnsd_policy_default', ['', 'allow', 'deny']),
+       ('resolverd_policy_default', ['', 'allow', 'deny'])] %}
+  <label>config:{{ key }}
+    <select name="{{ key }}">
+      {% for c in choices %}<option value="{{ c }}" {% if settings[key] == c %}selected{% endif %}>
+        {{ c or '(not set)' }}</option>{% endfor %}
+    </select></label>
+  {% endfor %}
+  <button type="submit" class="btn btn-success">Save settings</button>
+</form>
+{% if not tool_ok %}
+<div class="card"><p>tools/policy-test is not built. Run <code>make policy-tools</code>
+or set DASHBOARD_POLICY_TOOL.</p></div>
+{% else %}
+<form class="card" method="POST" action="{{ url_for('policy_save') }}">
+  <textarea name="bundle" rows="24" style="width:100%;font-family:monospace" spellcheck="false"
+    placeholder="policy everyone&#10;  identify any&#10;  allow">{{ bundle }}</textarea>
+  <button type="submit" class="btn btn-ghost" name="do" value="check">Check</button>
+  <button type="submit" class="btn btn-success" name="do" value="put">Save as new version</button>
+  <p>Create a token for
+    <input type="text" name="token_as" placeholder="alice/phone">
+    in policy <input type="text" name="token_policy" placeholder="staff">
+    <button type="submit" class="btn btn-ghost" name="do" value="token">Create token</button></p>
+</form>
+{% if output %}<div class="card"><pre style="white-space:pre-wrap">{{ output }}</pre></div>{% endif %}
+<div class="card">
+  <table>
+    <tr><th>Version</th><th></th><th></th></tr>
+    {% for v in versions %}
+    <tr>
+      <td>{{ v }}{% if v == active_version %} (active){% endif %}</td>
+      <td><a href="{{ url_for('policy_page', version=v) }}">Open</a></td>
+      <td><form method="POST" action="{{ url_for('policy_activate') }}">
+        <input type="hidden" name="version" value="{{ v }}">
+        <button type="submit" class="btn btn-ghost btn-sm">Activate</button></form></td>
+    </tr>
+    {% endfor %}
+  </table>
+</div>
+{% endif %}
+"""
+
+
+# config key -> allowed values; "" removes an override
+POLICY_SETTINGS = {
+    "policy_enabled": ("0", "1"),
+    "policy_default": ("allow", "deny"),
+    "dnsd_policy_default": ("", "allow", "deny"),
+    "resolverd_policy_default": ("", "allow", "deny"),
+}
+
+
+@app.route("/policy/settings", methods=["POST"])
+def policy_settings():
+    for key, allowed in POLICY_SETTINGS.items():
+        value = request.form.get(key, "")
+        if value not in allowed:
+            continue
+        if value:
+            vk_set("config:" + key, value)
+        else:
+            vk_del("config:" + key)
+    flash("Policy settings saved.", "success")
+    return redirect(url_for("policy_page"))
+
+
+def policy_tool(*args, stdin=None):
+    """(exit code, stdout + stderr) of tools/policy-test against this Valkey."""
+    env = dict(os.environ, DNS_VALKEY_HOST=vk.host, DNS_VALKEY_PORT=str(vk.port),
+               DNS_VALKEY_PASSWORD=vk.password or "")
+    try:
+        p = subprocess.run([POLICY_TOOL] + list(args), input=stdin, env=env, timeout=30,
+                           capture_output=True, text=True)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, str(e)
+    return p.returncode, p.stdout + p.stderr
+
+
+def policy_render(bundle="", output=""):
+    tool_ok = os.access(POLICY_TOOL, os.X_OK)
+    versions = []
+    if tool_ok:
+        rc, out = policy_tool("versions")
+        versions = [ln.split()[0] for ln in out.splitlines() if rc == 0 and ln[:1].isdigit()]
+    return render(POLICY_TMPL, active="policy", page_title="Response Policy",
+                  active_version=vk_get("policy:active"), tool_ok=tool_ok, versions=versions, bundle=bundle, output=output,
+                  enabled=vk_get("config:policy_enabled"),
+                  default=vk_get("config:policy_default"),
+                  settings={k: vk_get("config:" + k) for k in POLICY_SETTINGS})
+
+
+@app.route("/policy")
+def policy_page():
+    version = request.args.get("version") or vk_get("policy:active")
+    bundle = ""
+    if version.isdigit() and os.access(POLICY_TOOL, os.X_OK):
+        rc, out = policy_tool("show", version)
+        bundle = out if rc == 0 else ""
+    return policy_render(bundle=bundle)
+
+
+def policy_add_token(bundle, policy, label):
+    """Append an identify line holding the new token's hash to `policy`.
+    Returns (bundle, message); the token itself appears only in the message."""
+    if not re.fullmatch(r"[A-Za-z0-9._/-]{1,63}", label or "") or \
+       not re.fullmatch(r"[A-Za-z0-9._-]{1,63}", policy or ""):
+        return bundle, "Give a label such as alice/phone and the name of a policy."
+    lines = bundle.split("\n")
+    at = next((i for i, ln in enumerate(lines)
+               if ln.split()[:2] == ["policy", policy]), None)
+    if at is None:
+        return bundle, f"No policy named {policy} in the text."
+    rc, out = policy_tool("token")
+    fields = dict(ln.split(" ", 1) for ln in out.splitlines() if " " in ln)
+    if rc != 0 or "token" not in fields:
+        return bundle, "Could not create a token."
+    lines.insert(at + 1, f"  identify token={fields['hash']} as={label}")
+    return "\n".join(lines), (
+        f"Token for {label}, shown only now:\n\n  /dns-query/{fields['token']}\n\n"
+        "Its hash was added to the text. Save and activate the version to use it.")
+
+
+@app.route("/policy/save", methods=["POST"])
+def policy_save():
+    bundle = request.form.get("bundle", "").replace("\r\n", "\n")
+    action = request.form.get("do", "check")
+    if len(bundle.encode()) > POLICY_MAX_BYTES:
+        return policy_render(output="The text is larger than 2 MB.")
+    if action == "token":
+        bundle, output = policy_add_token(bundle, request.form.get("token_policy", "").strip(),
+                                          request.form.get("token_as", "").strip())
+    else:
+        _, output = policy_tool("put" if action == "put" else "check", "-", stdin=bundle)
+    return policy_render(bundle=bundle, output=output)
+
+
+@app.route("/policy/activate", methods=["POST"])
+def policy_activate():
+    version = request.form.get("version", "")
+    if not version.isdigit():
+        abort(400)
+    rc, out = policy_tool("activate", version)
+    flash(out.strip(), "success" if rc == 0 else "error")
+    return redirect(url_for("policy_page"))
 
 
 # ══════════════════════════════════════════════════════════════════════════

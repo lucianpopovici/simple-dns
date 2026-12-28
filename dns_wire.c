@@ -39,6 +39,36 @@ void strlower(char *s) {
             *s += 32;
 }
 
+/* RFC 8259 JSON string escape (CSA-INJ-002): quote and backslash are
+ * escaped, and every byte < 0x20, 0x7f or >= 0x80 becomes \u00XX, so the output
+ * is plain ASCII and one log record stays one line. Always NUL-terminates;
+ * truncates rather than overflows. */
+const char *json_escape(const char *in, char *out, size_t cap) {
+    size_t o = 0;
+    for (const unsigned char *p = (const unsigned char *) (in ? in : ""); *p; p++) {
+        char tmp[8];
+        const char *e = tmp;
+        if (*p == '"')
+            e = "\\\"";
+        else if (*p == '\\')
+            e = "\\\\";
+        else if (*p < 0x20 || *p >= 0x7f)
+            snprintf(tmp, sizeof(tmp), "\\u%04x", *p);
+        else {
+            tmp[0] = (char) *p;
+            tmp[1] = 0;
+        }
+        size_t el = strlen(e);
+        if (o + el + 1 > cap)
+            break;
+        memcpy(out + o, e, el);
+        o += el;
+    }
+    if (cap)
+        out[o < cap ? o : cap - 1] = 0;
+    return out;
+}
+
 int dns_name_in_suffix(const char *name, const char *suffix) {
     if (!suffix)
         return 1;

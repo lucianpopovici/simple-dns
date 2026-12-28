@@ -14,6 +14,8 @@
 #define APID_MAX_DNS_B64 87380                    /* unpadded base64url of APID_MAX_DNS octets */
 #define APID_MAX_TARGET (APID_MAX_DNS_B64 + 1024) /* path + query */
 #define APID_MAX_MGMT_BODY 16383
+/* a policy bundle (POL_MAX_BUNDLE), management connections only */
+#define APID_MAX_POLICY_BODY (2 * 1024 * 1024)
 #define APID_MAX_HEADER_LIST (96 * 1024)
 #define APID_HDR_OVERHEAD 32 /* RFC 9113 §6.5.2, per field */
 
@@ -72,6 +74,7 @@ typedef struct {
     size_t header_bytes;
     size_t held; /* octets allocated, for the per-connection cap */
     int status;  /* non-zero: refused while receiving (413, 414, 431, 500) */
+    int mgmt;    /* a verified management connection */
 } apid_h2req_t;
 
 void apid_h2req_header(apid_h2req_t *r, const uint8_t *name, size_t nlen, const uint8_t *value,

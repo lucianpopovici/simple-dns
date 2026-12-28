@@ -242,9 +242,18 @@
  *                              soa_ttl is an optional additive trailing field
  *                              (ADR-003); absent → soa_minimum (RFC 9077).
  *   schema:version             ADR-003 inter-daemon schema contract "major.minor"
- *                              (current 1.1; dnsd seeds it — and raises an older
+ *                              (current 1.2; dnsd seeds it — and raises an older
  *                              minor to its own — every daemon checks it at
  *                              startup: major mismatch is fatal, minor warns).
+ *   policy:<ver>:rules[:<n>]   Response policy text in 60 KB chunks (schema 1.2,
+ *                              CLAUDE-policy.md; written by apid's management
+ *                              API and tools/policy-test, see policy_store.h).
+ *   policy:<ver>:list:<name>[:<n>]  A CIDR list of that version, likewise.
+ *   policy:<ver>:manifest      Chunks, octets and SHA-256 of each part.
+ *   policy:active              The version in use. policy:seq: the last number.
+ *   config:policy_enabled      "1" turns policy on (default 0).
+ *   config:policy_default      allow (default) | deny; per-daemon override in
+ *                              config:{dnsd,resolverd}_policy_default.
  *   zidx:<zone>                Zone name index (schema 1.1, written ONLY by dnsd):
  *                              sorted set, one member per zone:/ddns:/srp: record
  *                              key, "rev(owner)\x01<key>" (rev = labels reversed,
@@ -841,36 +850,6 @@ static pthread_mutex_t g_qlog_mutex = PTHREAD_MUTEX_INITIALIZER;
  * Format: {"ts":<unix>,"client":"<ip>","qname":"<n>","qtype":"<t>",
  *           "rcode":<r>,"answers":<n>,"rtt_us":<t>,"transport":"<udp|tcp|dot|doh>"}
  */
-/* RFC 8259 JSON string escape (CSA-INJ-002): a qname's label bytes are
- * client-chosen — '"', '\\', newlines and any other byte. Quote and
- * backslash are escaped, and every byte < 0x20, 0x7f or >= 0x80 becomes
- * \\u00XX, so the output is plain ASCII and one log record stays one line.
- * Always NUL-terminates; truncates rather than overflows. */
-static const char *json_escape(const char *in, char *out, size_t cap) {
-    size_t o = 0;
-    for (const unsigned char *p = (const unsigned char *) (in ? in : ""); *p; p++) {
-        char tmp[8];
-        const char *e = tmp;
-        if (*p == '"')
-            e = "\\\"";
-        else if (*p == '\\')
-            e = "\\\\";
-        else if (*p < 0x20 || *p >= 0x7f)
-            snprintf(tmp, sizeof(tmp), "\\u%04x", *p);
-        else {
-            tmp[0] = (char) *p;
-            tmp[1] = 0;
-        }
-        size_t el = strlen(e);
-        if (o + el + 1 > cap)
-            break;
-        memcpy(out + o, e, el);
-        o += el;
-    }
-    if (cap)
-        out[o < cap ? o : cap - 1] = 0;
-    return out;
-}
 
 static void qlog_write(const char *client_ip, const char *qname, uint16_t qtype, uint8_t rcode,
                        int answers, long rtt_us, const char *transport) {

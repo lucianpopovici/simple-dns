@@ -192,6 +192,8 @@ static int body_limit(const apid_h2req_t *r) {
     if (r->target && !strncasecmp(r->target, "/dns-query", 10) &&
         (r->target[10] == 0 || r->target[10] == '?'))
         return APID_MAX_DNS;
+    if (r->mgmt && r->target && !strncmp(r->target, "/policy/", 8))
+        return APID_MAX_POLICY_BODY;
     return APID_MAX_MGMT_BODY;
 }
 

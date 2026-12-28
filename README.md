@@ -427,6 +427,22 @@ Three sinks run in parallel: stdout/stderr with ISO-8601 timestamps, local
 syslog (level via `config:syslog_*`), and optional remote syslog. Query logs go
 to `config:query_log_path` when set.
 
+## Response policy
+
+`dnsd` and `resolverd` can give different clients different answers, by network,
+user, device, token or certificate (`CLAUDE-policy.md`). Policies are written as
+text, checked before they are stored, and versioned:
+
+    make policy-tools
+    tools/policy-test check policy.txt
+    tools/policy-test eval -f policy.txt --client 10.20.0.5 www.example.com A
+    tools/policy-test put policy.txt        # store a version
+    tools/policy-test activate 3            # use it; also how you roll back
+
+The dashboard's Policy page and `apid`'s management port (`POST /policy/check`,
+`/policy/put`, `/policy/activate?version=N`) do the same. The daemons do not
+enforce policies yet.
+
 ## Build & test
 
 ```bash

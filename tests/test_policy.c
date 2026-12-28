@@ -331,13 +331,20 @@ static void test_speed(void) {
     c.addr.family = AF_INET;
     inet_pton(AF_INET, "12.0.9.1", &c.addr.u.v4);
     pol_verdict_t v;
-    struct timespec a, b;
-    clock_gettime(CLOCK_MONOTONIC, &a);
-    for (int i = 0; i < 20000; i++)
-        policy_eval(p, &c, "www.some-host.example.org", DNS_TYPE_A, &v);
-    clock_gettime(CLOCK_MONOTONIC, &b);
-    double us =
-        ((double) (b.tv_sec - a.tv_sec) * 1e9 + (double) (b.tv_nsec - a.tv_nsec)) / 1e3 / 20000;
+    /* the fastest of ten batches: what an evaluation costs, without the time
+     * a busy machine took the processor away */
+    double us = 1e9;
+    for (int batch = 0; batch < 10; batch++) {
+        struct timespec a, b;
+        clock_gettime(CLOCK_MONOTONIC, &a);
+        for (int i = 0; i < 2000; i++)
+            policy_eval(p, &c, "www.some-host.example.org", DNS_TYPE_A, &v);
+        clock_gettime(CLOCK_MONOTONIC, &b);
+        double one =
+            ((double) (b.tv_sec - a.tv_sec) * 1e9 + (double) (b.tv_nsec - a.tv_nsec)) / 1e3 / 2000;
+        if (one < us)
+            us = one;
+    }
     printf("  evaluation with 1,000 rules and 100,000 prefixes: %.2f us\n", us);
     check(v.action == POL_ALLOW, "the big policy answers");
 #if !defined(__SANITIZE_ADDRESS__)

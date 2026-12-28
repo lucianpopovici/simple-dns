@@ -90,7 +90,7 @@ typedef struct {
 } pol_t;
 
 typedef struct {
-    int ident; /* -1 = empty */
+    int ident1; /* identify line + 1; 0 = empty */
     int is_cert;
 } slot_t;
 
@@ -745,11 +745,9 @@ static int build_indexes(parser_t *ps) {
         return -1;
     p->plain = malloc((size_t) (p->nids ? p->nids : 1) * sizeof(int));
     p->table_size = 2 * p->ncred + 1;
-    p->table = malloc((size_t) p->table_size * sizeof(slot_t));
+    p->table = calloc((size_t) p->table_size, sizeof(slot_t));
     if (!p->plain || !p->table)
         return fail(ps, "out of memory");
-    for (int i = 0; i < p->table_size; i++)
-        p->table[i].ident = -1;
     for (int i = 0; i < p->nids; i++) {
         ident_t *id = &p->ids[i];
         if (id->net) {
@@ -765,8 +763,8 @@ static int build_indexes(parser_t *ps) {
         const uint8_t *h = is_cert ? id->cert : id->token;
         size_t s = hash_slot(h, is_cert, p->table_size);
         int dup = 0;
-        while (p->table[s].ident >= 0) {
-            const ident_t *o = &p->ids[p->table[s].ident];
+        while (p->table[s].ident1) {
+            const ident_t *o = &p->ids[p->table[s].ident1 - 1];
             if (p->table[s].is_cert == is_cert &&
                 !memcmp(is_cert ? o->cert : o->token, h, POL_HASH_LEN) && !dup) {
                 warn(ps, "line %u: %s already listed on line %u", id->line,
@@ -775,7 +773,7 @@ static int build_indexes(parser_t *ps) {
             }
             s = (s + 1) % (size_t) p->table_size;
         }
-        p->table[s].ident = i;
+        p->table[s].ident1 = i + 1;
         p->table[s].is_cert = is_cert;
     }
     for (int i = 0; i < p->nrules; i++) {
@@ -984,8 +982,8 @@ static int by_credential(const policy_t *p, const pol_client_t *c, const uint8_t
     if (!h)
         return best;
     size_t s = hash_slot(h, is_cert, p->table_size);
-    while (p->table[s].ident >= 0) {
-        int i = p->table[s].ident;
+    while (p->table[s].ident1) {
+        int i = p->table[s].ident1 - 1;
         if (p->table[s].is_cert == is_cert && (best < 0 || i < best) &&
             ident_matches(&p->ids[i], c))
             best = i;
@@ -1035,7 +1033,8 @@ static int rule_matches(const rule_t *r, const char *name, size_t nl, uint16_t q
         size_t zl = r->zones.len[i];
         if (zl == 0)
             return 1;
-        if (zl > nl || (zl < nl && name[nl - zl - 1] != '.'))
+        /* most zones differ in their last octet: no memcmp for those */
+        if (zl > nl || z[zl - 1] != name[nl - 1] || (zl < nl && name[nl - zl - 1] != '.'))
             continue;
         if (!memcmp(name + nl - zl, z, zl))
             return 1;
@@ -1115,8 +1114,9 @@ int policy_uses_bindings(const policy_t *p) {
 
 int policy_has_token(const policy_t *p, const uint8_t hash[POL_HASH_LEN]) {
     size_t s = hash_slot(hash, 0, p->table_size);
-    while (p->table[s].ident >= 0) {
-        if (!p->table[s].is_cert && !memcmp(p->ids[p->table[s].ident].token, hash, POL_HASH_LEN))
+    while (p->table[s].ident1) {
+        if (!p->table[s].is_cert &&
+            !memcmp(p->ids[p->table[s].ident1 - 1].token, hash, POL_HASH_LEN))
             return 1;
         s = (s + 1) % (size_t) p->table_size;
     }

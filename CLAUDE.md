@@ -85,6 +85,8 @@ unreachable the server opens a config portal on `CONFIG_PORT` (default 8080).
 | `dns_server.c` | **`dnsd`** — the authoritative core (~3600 lines). ACME/EST extracted in Step 2, mDNS in Step 3, the HTTP/DoH/portal surface in Step 4. Now: DNS/DoT + localhost `/health`+`/metrics` only. |
 | `certd.c` | **`certd`** — ACME + EST certificate sidecar (migration Step 2, done). Talks only to Valkey and the CA. |
 | `mdnsd.c` | **`mdnsd`** — mDNS/DNS-SD responder (migration Step 3, done). Link-local only; explicit interface allowlist via `config:mdns_interfaces`. |
+| `policy.{c,h}` | **libpolicy** — compiles a response policy and answers which rule a client and question get. No I/O, no packets (`make check-policy`, `make fuzz-policy`). |
+| `policy_store.{c,h}` | The one place that knows the `policy:*` key layout: put, check, load, activate (`make check-policy-store`). `tools/policy-test` is its command line. |
 | `relay_pool.{c,h}` | Worker threads that run loopback DNS relays for an event loop (bounded queue, eventfd completion). |
 | `apid.c` (+ `apid_req.{c,h}`, `apid_h2.{c,h}`) | **`apid`** — HTTP/2 front for DoH + management (migration Step 4, done). Forwards DoH to `dnsd`; all writes go to Valkey. |
 | `resolverd.c` | **`resolverd`** — recursive/forwarding resolver + cache + DNSSEC **validation** (the recursive role; formerly `dns_client.c`). Distinct daemon from `dnsd`; own `make resolverd` target + `make check-resolverd`. |
@@ -583,6 +585,8 @@ HTTP front-ends. Define and enforce this.
 | `ixfr:*` | dnsd (records each A/AAAA change) | dnsd | RFC 1995 IXFR journal (incremental diff; gap → AXFR fallback) |
 | `mdns:*` | dashboard | mdnsd | mDNS/DNS-SD records |
 | `dnssec:*` | dnsd / key tooling | dnsd | ZSK/KSK material |
+| `policy:*` (except `policy:bind:*`) | dashboard, apid (both through `policy_store.c` / `tools/policy-test`) | dnsd, resolverd, apid, doh3d | Response-policy versions, `policy:active`, `policy:seq` (`CLAUDE-policy.md`) |
+| `policy:bind:<ip>` | DHCP, VPN or SSO hook (`tools/policy-bind`), with a TTL | dnsd, resolverd | Which user or device holds an address |
 | `cert:current` | certd | dnsd, apid, doqd, eppd (hot-reload) | Active TLS cert + key |
 | `acme:*` | certd | certd | ACME account key, order state |
 | `cache:*` | resolverd | resolverd | Persisted resolver cache. ADR-008 pilot: with `RESOLVERD_CACHE_BACKEND=objectdb` this namespace moves out of Valkey into resolverd's embedded objectdb store (`object_graph.{c,h}`, vendored+pinned) — same single-owner contract, no bus change |
@@ -613,8 +617,8 @@ storm.
 The Valkey bus is a **versioned contract**, not an ad-hoc set of strings
 (`CLAUDE-architecture.md` ADR-003, Accepted option C):
 
-- **Version key.** `schema:version` holds `major.minor` (current **1.1** — adds
-  the dnsd-owned `zidx:*` name index). Every
+- **Version key.** `schema:version` holds `major.minor` (current **1.2** — 1.1
+  added the dnsd-owned `zidx:*` name index, 1.2 the `policy:*` versions). Every
   daemon compares it against its compiled `SCHEMA_VERSION` at startup via
   `schema_version_check()` (in `libdnswire`): a **major** mismatch is fatal —
   the daemon refuses to start; a **minor** mismatch warns and continues

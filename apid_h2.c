@@ -15,10 +15,11 @@
 #include <unistd.h>
 
 #define H2_MAX_STREAMS 100
-#define H2_REQUEST_MS 10000         /* to receive a request, not restarted by data */
-#define H2_RESPONSE_MS 30000        /* to answer it and get the answer out */
-#define H2_IDLE_MS 30000            /* with no stream open */
-#define H2_CONN_BYTES (1024 * 1024) /* request data held per connection */
+#define H2_REQUEST_MS 10000                  /* to receive a request, not restarted by data */
+#define H2_RESPONSE_MS 30000                 /* to answer it and get the answer out */
+#define H2_IDLE_MS 30000                     /* with no stream open */
+#define H2_CONN_BYTES (1024 * 1024)          /* request data held per connection */
+#define H2_MGMT_CONN_BYTES (5 * 1024 * 1024) /* room for one policy upload */
 #define H2_RESET_BURST 100
 #define H2_RESET_RATE 10
 #define H2_IN_BUF 16384
@@ -66,6 +67,10 @@ static h2_stream_t *stream_find(h2_conn_t *c, int32_t id) {
         if (s->id == id)
             return s;
     return NULL;
+}
+
+static size_t conn_bytes(const h2_conn_t *c) {
+    return c->is_mgmt ? H2_MGMT_CONN_BYTES : H2_CONN_BYTES;
 }
 
 static void stream_free(h2_conn_t *c, h2_stream_t *s) {
@@ -176,6 +181,7 @@ static int on_begin_headers(nghttp2_session *session, const nghttp2_frame *frame
     if (!s)
         return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
     s->id = frame->hd.stream_id;
+    s->req.mgmt = c->is_mgmt;
     s->deadline = now_ms() + H2_REQUEST_MS;
     s->next = c->streams;
     c->streams = s;
@@ -209,7 +215,7 @@ static int on_data(nghttp2_session *session, uint8_t flags, int32_t id, const ui
     c->held += s->req.held - before;
     if (s->req.status == 413)
         refuse(c, s, 413, "request body too large\n");
-    else if (c->held > H2_CONN_BYTES)
+    else if (c->held > conn_bytes(c))
         refuse(c, s, 503, "too much request data in flight\n");
     return 0;
 }
@@ -223,7 +229,7 @@ static int on_frame_recv(nghttp2_session *session, const nghttp2_frame *frame, v
         return 0;
     if (s->req.status)
         refuse(c, s, s->req.status, "request refused\n");
-    else if (c->held > H2_CONN_BYTES)
+    else if (c->held > conn_bytes(c))
         refuse(c, s, 503, "too much request data in flight\n");
     else if (frame->hd.flags & NGHTTP2_FLAG_END_STREAM)
         dispatch(c, s);

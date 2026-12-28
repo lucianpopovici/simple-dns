@@ -2,13 +2,13 @@
 
 Feature spec for client-based response filtering in `dnsd` and `resolverd`: by
 IP/CIDR, ASN, geographic location, and user or device identity. Anchors are
-against `main` @ `0460878` (2026-11-16). **Status: specced; D1–D6 decided
-2026-12-27. Nothing is implemented.**
+against `main` @ `0460878` (2026-11-16). **Status: D1–D6 decided
+2026-12-27; status per Add below.**
 
 | Add | Feature | Component | Status |
 |----:|---------|-----------|--------|
-| 1 | Policy engine: policies, identification, rules | libpolicy (new) | Specced |
-| 2 | Policy storage, activation, rollback, test tool | Valkey, apid, dashboard | Specced |
+| 1 | Policy engine: policies, identification, rules | libpolicy (new) | **Done** |
+| 2 | Policy storage, activation, rollback, test tool | Valkey, apid, dashboard | **Done**, except what needs enforcement (below) |
 | 3 | Enforcement in dnsd | dnsd | Specced; filtering and DNSSEC prototyped |
 | 4 | Enforcement in resolverd | resolverd | Specced |
 | 5 | ASN and location | libpolicy | Specced; lookup cost measured |
@@ -322,6 +322,21 @@ a startup check to the upgrade notes; the schema gate does not stop it.
 - Both daemons pick up a change within 1 s and after a Valkey reconnect.
 - Every cell of the D4 default table, for the shared value and each override.
 - An invalid `policy_default` never turns `deny` into `allow`.
+
+### Notes from the implementation
+
+- A policy is handed over as one text, the **bundle**: the rules, then a
+  `%list <name>` section for each list. apid, `tools/policy-test` and the
+  dashboard share it; the keys stay as in the table above.
+- `policy:seq` numbers the versions.
+- Versions are checked against the zones in `zone_table:*` and
+  `config:zone_name` at the time of compiling.
+- The token in `token=sha256:` is hashed as written in the URL (the SHA-256 of
+  the base64url string). `tools/policy-test token` makes one.
+- The dashboard runs `tools/policy-test` (`make policy-tools`), so it has no
+  second implementation of the format.
+- Still to come with enforcement: daemons following `policy:active` (item 3 and
+  the two acceptance points about switching), and the dashboard's hit counts.
 
 ---
 

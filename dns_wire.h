@@ -199,6 +199,9 @@ void strlower(char *s);
  * Pass the real destination size: safe_strcpy(dst, src, sizeof(dst)). */
 void safe_strcpy(char *dst, const char *src, size_t dstsz);
 
+/* JSON-escape `in` for a string literal (plain ASCII out). Returns out. */
+const char *json_escape(const char *in, char *out, size_t cap);
+
 /* Returns 1 if `name` equals `suffix` or is a child of it on a label boundary
  * (case-insensitive; leading dots on `suffix` ignored), else 0. An empty
  * suffix matches every name — the config:ddns_allow_suffix "unset" default.
@@ -766,8 +769,8 @@ void *keyspace_watch_loop(void *arg);
  * major.minor: a major bump is a breaking change (incompatible — fail closed); a
  * minor bump is additive (compatible — warn). */
 #define SCHEMA_VERSION_MAJOR 1
-#define SCHEMA_VERSION_MINOR 1 /* 1.1: zidx:<zone> name index (additive) */
-#define SCHEMA_VERSION_STR "1.1"
+#define SCHEMA_VERSION_MINOR 2 /* 1.1: zidx:<zone>; 1.2: policy:* (both additive) */
+#define SCHEMA_VERSION_STR "1.2"
 
 enum {
     SCHEMA_OK = 0,          /* stored == compiled */

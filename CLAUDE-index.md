@@ -280,8 +280,8 @@ Full detail: `CLAUDE-apid-http2.md`.
 
 | Add | Feature | Component | Status |
 |----:|---------|-----------|--------|
-| 1 | Policy engine | libpolicy | Specced |
-| 2 | Storage, activation, rollback, test tool | Valkey, apid, dashboard | Specced |
+| 1 | Policy engine | libpolicy | **Done** (`make check-policy`, `make fuzz-policy`) |
+| 2 | Storage, activation, rollback, test tool | Valkey, apid, dashboard | **Done** (`make check-policy-store`) |
 | 3 | Enforcement in dnsd | dnsd | Specced |
 | 4 | Enforcement in resolverd | resolverd | Specced |
 | 5 | ASN and location (MMDB) | libpolicy | Specced |
