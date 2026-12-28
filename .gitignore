@@ -60,3 +60,6 @@ dns_server_tsan
 tests/udp_stress
 tests/test_mdnsd_lookup
 tests/test_sandbox_caps
+fuzz/fuzz_policy
+tests/test_policy
+tests/test_policy_speed

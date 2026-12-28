@@ -71,6 +71,7 @@ jobs:
           make check-dnssec           OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
           make check-wire             OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
           make check-relay-pool       OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+          POLICY_SPEED_LIMIT_US=10 make check-policy OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
           make check-conformance      OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
           make check-svcb             OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
           make check-aggressive-nsec  OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
@@ -807,6 +808,17 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y clang libssl-dev
       - name: Build + 60s smoke + corpus replay
         run: make fuzz-apid-h2 OSSL_INC=/usr/include OSSL_LIB=/usr/lib/x86_64-linux-gnu
+
+  fuzz-policy-smoke:
+    name: Fuzz smoke (policy compiler and evaluation)
+    runs-on: ubuntu-latest
+    # libFuzzer over policy.c: the input is a policy text followed by a query.
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clang + OpenSSL headers
+        run: sudo apt-get update && sudo apt-get install -y clang libssl-dev
+      - name: Build + 60s smoke + corpus replay
+        run: make fuzz-policy OSSL_INC=/usr/include OSSL_LIB=/usr/lib/x86_64-linux-gnu
 
   fuzz-tlv-smoke:
     name: Fuzz smoke (TLV codec)
