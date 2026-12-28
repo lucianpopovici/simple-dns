@@ -23,6 +23,7 @@ The backlog files are not all the same kind of work. Sort before sequencing:
 | **Feature specs** | `CLAUDE-rfc-additions-batch3.md`, `CLAUDE-ENUM.md`, `CLAUDE-libdnswire.md`, `CLAUDE-eppd.md` | Phase 2 |
 | **Encrypted transports + client policy (2026-12-27)** | `CLAUDE-doq-fixes.md`, `CLAUDE-DoH3.md`, `CLAUDE-apid-http2.md`, `CLAUDE-policy.md` | Phase 3 |
 | **Feature specs — done, archived untracked** | `specs/CLAUDE-rfc-additions.md`, `specs/CLAUDE-rfc-additions-batch4.md`, `specs/CLAUDE-discovery.md`, `specs/CLAUDE-hidden-master.md`, `specs/CLAUDE-loadbalance.md`, `specs/CLAUDE-mdnsd.md`, `specs/CLAUDE-resolverd.md`, `specs/CLAUDE-DoQ.md`, `specs/CLAUDE-certd.md` | Done — see below |
+| **Key custody (2026-12-28)** | `CLAUDE-key-custody.md` | Phase 4 — steps 1 and 2 done, the rest open |
 | **Skill edits (not codebase)** | `c-security-audit-improvements.md`, `c-security-audit.patch.md` | Out-of-band — Settings → Capabilities |
 | **Research playbook (not code)** | `CLAUDE-sec.md` | Background, parallel |
 | **Triage / exclusion record** | `CLAUDE-rfc-skipped.md` | Read-and-track only (no code) |
@@ -564,8 +565,33 @@ earlier; nothing before step 10 waits for it.
 remaining Phase 2 items. Step 1 goes first regardless: a shipped daemon does not
 build (step 1 has since landed). Open owner decisions: none.
 
-**Status 2026-12-28:** steps 1–12 are implemented and merged (PRs #47–#50). Open:
-step 13 (optional), step 14 and step 15.
+**Status 2026-12-28:** all 15 steps are implemented and merged (PRs #47–#53).
+Open: the real-table run of step 14.
+
+---
+
+## Phase 4 — Key custody (specced 2026-12-28)
+
+Spec: `CLAUDE-key-custody.md` (ADR-006, option B). Behind the security-sensitive
+change gate.
+
+| Step | Work | Spec | Needs |
+|-----:|------|------|-------|
+| 1 | **Done** — Never replace a key that cannot be read (CSA-KEY-001) | Fix 1 | — |
+| 2 | **Done** — Key reload must not free keys in use (CSA-CONC-003) | Fix 2 | — |
+| 3 | Sealed format, key file, `secret.{c,h}` | Add 1 | — |
+| 4 | Readers in every daemon | Add 2 | 1, 3 |
+| 5 | Writers, schema 2.x switch | Add 3 | 2, 4 |
+| 6 | `tools/dns-secret` | Add 4 | 3, 5 |
+| 7 | Dashboard | Add 5 | 6 |
+| 8 | KSK in an HSM — **deferred** | Add 6 | 5 |
+
+**Release steps 1 and 2 on their own, before the rest.** Builds without them overwrite
+an unreadable KSK, and crash when keys are reloaded under load, including during an
+ordinary ZSK rollover. Open owner decisions: none.
+
+**Release note:** `dnsd` no longer starts when a zone's DNSSEC key cannot be read;
+`config:dnssec_key_error=servfail` limits that to the zone.
 
 ---
 

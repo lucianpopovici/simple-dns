@@ -146,7 +146,7 @@ VERSION_FLAGS := -DBUILD_VERSION='"$(GIT_SHA)"' -DBUILD_DATE='"$(BUILD_DATE)"'
 # Phony targets
 # =============================================================================
 .PHONY: all prod debug clean sign sign-openssl verify install uninstall \
-        check check-cds check-catalog check-scan-equivalence check-axfr-concurrency check-resolverd check-resolverd-cache check-resolverd-pog check-resolverd-cookie check-dnssec check-dnssec-live check-dnssec-validate check-ent check-tcp-plain check-resolverd-stress check-resolverd-tsan check-client-identity check-xfr-tsig-required check-qlog-escape check-sandbox-threads check-resolverd-acl check-resolverd-proxy check-relay-pool check-apid-concurrency check-mdnsd-lookup check-dashboard-csrf check-sidecar-sandbox check-oob-reads check-dashboard-throttle check-notify-secondary check-reload-serial check-reload-tsan check-dnsd-serve-stale check-valkey-reconnect check-rrsig-signer check-axfr check-ixfr check-ixfr-wrap check-ixfr-client check-xfr-client check-xfr-refresh check-xfr-tsig check-dot-mtls check-ddns-acl check-ddns-sweeper check-notify check-ptr check-role check-sig0 check-update-auth check-srp check-forwarder check-lb check-lb-health check-wire check-conformance check-frag check-negttl check-svcb check-zonemd check-csync check-dnsxl check-rr-rotate check-enum check-enum-provision check-apid-auth check-classless-atomic check-rollover-txn check-txn-atomicity check-2317 check-zoneversion check-xot check-parent-notify check-error-reporting check-id-server check-ari check-acme-challenges check-caa check-star check-dns0x20 check-serve-stale check-aggressive-nsec check-ede check-ddr check-dns64 check-dp check-dso check-doq check-doq-behaviour check-eppd fuzz-wire fuzz-response fuzz-dnsd fuzz-tlv fuzz-doq fuzz-eppd gen-signing-key help ossl-sanity doqd-ossl-sanity apid-deps-sanity check-apid-http2 fuzz-apid-h2 check-policy fuzz-policy policy-tools check-policy-store check-sync-policy check-policy-dnsd check-policy-resolverd check-policy-identity check-policy-geo bgp-tools check-bgp-asn check-asnfeedd fuzz-mrt check-doh3 fuzz-doh3 doh3d doh3d_debug doh3d-deps-sanity \
+        check check-cds check-catalog check-scan-equivalence check-axfr-concurrency check-resolverd check-resolverd-cache check-resolverd-pog check-resolverd-cookie check-dnssec check-dnssec-live check-dnssec-validate check-ent check-tcp-plain check-resolverd-stress check-resolverd-tsan check-client-identity check-xfr-tsig-required check-qlog-escape check-sandbox-threads check-resolverd-acl check-resolverd-proxy check-relay-pool check-apid-concurrency check-mdnsd-lookup check-dashboard-csrf check-sidecar-sandbox check-oob-reads check-dashboard-throttle check-notify-secondary check-reload-serial check-reload-tsan check-dnsd-serve-stale check-valkey-reconnect check-rrsig-signer check-dnssec-key-safety check-dnssec-reload-race check-axfr check-ixfr check-ixfr-wrap check-ixfr-client check-xfr-client check-xfr-refresh check-xfr-tsig check-dot-mtls check-ddns-acl check-ddns-sweeper check-notify check-ptr check-role check-sig0 check-update-auth check-srp check-forwarder check-lb check-lb-health check-wire check-conformance check-frag check-negttl check-svcb check-zonemd check-csync check-dnsxl check-rr-rotate check-enum check-enum-provision check-apid-auth check-classless-atomic check-rollover-txn check-txn-atomicity check-2317 check-zoneversion check-xot check-parent-notify check-error-reporting check-id-server check-ari check-acme-challenges check-caa check-star check-dns0x20 check-serve-stale check-aggressive-nsec check-ede check-ddr check-dns64 check-dp check-dso check-doq check-doq-behaviour check-eppd fuzz-wire fuzz-response fuzz-dnsd fuzz-tlv fuzz-doq fuzz-eppd gen-signing-key help ossl-sanity doqd-ossl-sanity apid-deps-sanity check-apid-http2 fuzz-apid-h2 check-policy fuzz-policy policy-tools check-policy-store check-sync-policy check-policy-dnsd check-policy-resolverd check-policy-identity check-policy-geo bgp-tools check-bgp-asn check-asnfeedd fuzz-mrt check-doh3 fuzz-doh3 doh3d doh3d_debug doh3d-deps-sanity \
         certd certd_debug mdnsd mdnsd_debug apid apid_debug resolverd resolverd_debug doqd doqd_debug eppd eppd_debug
 
 # Fail fast, with an actionable message, if the OpenSSL paths are wrong —
@@ -1256,6 +1256,22 @@ check-reload-tsan: dns_server_tsan tests/udp_stress
 	 if [ "$$N" != 0 ]; then cat $$LOG.* | grep -A12 'WARNING: ThreadSanitizer' | head -60; fi; \
 	 test "$$N" = 0 || { echo "  FAIL  data race between config reload and query threads (CSA-CONC-002)"; exit 1; }; \
 	 echo "  OK  no data race under reload + query load"
+
+# CSA-KEY-001 (CLAUDE-key-custody.md Fix 1): a DNSSEC or ACME account key that
+# cannot be read is never replaced; config:dnssec_key_error at startup. Starts
+# its own Valkey.
+check-dnssec-key-safety: $(BIN_DEBUG) certd_debug tests/dnssec_keys.py
+	@echo "  CHECK  an unreadable key is never overwritten (own Valkey, dnspython)"
+	@python3 -c 'import dns.dnssec, cryptography' 2>/dev/null || { echo "  SKIP  python3 dnspython/cryptography not installed"; exit $(if $(filter 1,$(CHECK_STRICT)),1,0); }; \
+	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/dnssec_keys.py safety ./$(BIN_DEBUG) ./certd_debug
+
+# CSA-CONC-003 (CLAUDE-key-custody.md Fix 2): key reloads and full ZSK/KSK
+# rollovers while clients query, under ASan and then TSan. Starts its own Valkey.
+check-dnssec-reload-race: $(BIN_DEBUG) dns_server_tsan tests/dnssec_keys.py
+	@echo "  CHECK  key reload and rollover vs. query threads, ASan + TSan (own Valkey, dnspython)"
+	@python3 -c 'import dns.dnssec, cryptography' 2>/dev/null || { echo "  SKIP  python3 dnspython/cryptography not installed"; exit $(if $(filter 1,$(CHECK_STRICT)),1,0); }; \
+	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/dnssec_keys.py reload ./$(BIN_DEBUG) 20 && \
+	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/dnssec_keys.py reload ./dns_server_tsan 20
 
 # CSA-CONC-002 (CLAUDE-low-fixes.md 8g): a serial bump (config:zone_serial,
 # written on every UPDATE / apid write) updates the zone's serial without a
@@ -4215,6 +4231,8 @@ help:
 	@echo "  make check-zoneversion RFC 9660 ZONEVERSION EDNS option echoes zone SOA serial (needs Valkey + dig)"
 	@echo "  make check-xot       RFC 9103 XoT: 'dot' ALPN actually selected on DoT/XFR listener (needs Valkey + openssl + dig)"
 	@echo "  make check-parent-notify RFC 9859 generalized NOTIFY(CDS/CDNSKEY) to a parent on KSK rollover (needs Valkey + python3)"
+	@echo "  make check-dnssec-key-safety   unreadable DNSSEC/ACME keys are never overwritten (own Valkey)"
+	@echo "  make check-dnssec-reload-race  key reloads and rollovers under query load, ASan + TSan (own Valkey)"
 	@echo "  make check-rollover-txn  ADR-004 ZSK rollover phases are atomic transactions (needs Valkey + dig)"
 	@echo "  make check-txn-atomicity ADR-004 write+serial-bump atomicity under concurrent polling (needs Valkey + dig + nsupdate)"
 	@echo "  make check-apid-auth  apid: /list + /zone mTLS-only, DDNS suffix ACL + name/value hygiene (needs Valkey + openssl + curl)"

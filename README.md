@@ -368,6 +368,21 @@ owning zone in the key:
   incoming key set, present only during a rollover), `:zsk_rollover_seen` (the
   last manual-trigger value `dnsd` has acted on)
 
+**Unreadable keys.** `dnsd` creates a DNSSEC key only when Valkey says there is
+none. A damaged value, or a read that fails, is logged and left alone:
+
+- **While running**, the keys already in memory stay in use and the read is retried
+  at every rollover tick. A rollover is not finished until its new key is readable.
+- **At startup**, `config:dnssec_key_error` decides. `exit` (default): `dnsd` does not
+  start (it first retries for 30 s if Valkey refuses the read). `servfail`: that zone
+  answers SERVFAIL, refuses transfers and sends no NOTIFY; the others are served, and
+  the zone comes back once its key is readable. `config:zone:<zone>:dnssec_key_error`
+  overrides it for one zone, and the environment variable `DNS_DNSSEC_KEY_ERROR`
+  overrides both. `/metrics`: `dnssec_key_error{zone="…"}`.
+
+To get a new key on purpose, delete the old one. A new KSK needs a new DS at the
+parent.
+
 `dnsd` picks the most specific zone for each query by longest-suffix match; that
 zone supplies the SOA, NSEC/NSEC3 denial, and signing keys. mDNS-only records
 still use `mdns:<TYPE>:<fqdn>`; the active TLS cert+key blob from `certd` is

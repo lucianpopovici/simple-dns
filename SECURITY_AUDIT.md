@@ -840,3 +840,24 @@ steers an answer. Hostile inputs considered:
 
 Cost: up to four evaluations instead of one for a listed resolver's query, and
 a second build when the filter would leave nothing.
+
+## Key handling (2026-12-28, `CLAUDE-key-custody.md`, @ commit 55f93e2)
+
+Found while specifying ADR-006. Both reproduced against a live `dnsd`.
+
+#### CSA-KEY-001 — An unreadable DNSSEC key is overwritten with a new one  [High] [Fixed 2026-12-28]
+
+`dnssec_init_key` (`dns_server.c:3999`) cannot tell an absent key from one it
+failed to read or parse, and generates and stores a replacement in every case. A
+damaged value, or a Valkey ACL that refuses the read, replaces the zone's KSK
+without an error in the log; validators then reject the zone until the parent has a
+new DS. The rollover finish functions and certd's ACME account key have the same
+flaw (by reading). Fix 1.
+
+#### CSA-CONC-003 — Key reload frees keys that queries are using  [High] [Fixed 2026-12-28]
+
+Query threads use `EVP_PKEY` pointers without a reference while
+`zone_dnssec_reload` (`dns_server.c:4233`) and `zone_rollover_load` free them. The
+production build crashed in 6 of 6 runs with 8 clients asking for DNSKEY and CDS,
+3 of them during the first ordinary ZSK rollover. A client can supply the queries;
+the reload needs a key change or a rollover. Fix 2.
