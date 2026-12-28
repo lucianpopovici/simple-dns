@@ -1661,7 +1661,70 @@ or set DASHBOARD_POLICY_TOOL.</p></div>
   <p>No hits, or dnsd's metrics cannot be read.</p>
   {% endif %}
 </div>
+<div class="card">
+  <p>ASN sources, best first: <code>{{ bgp.priority }}</code>. In use:
+    {% for d, s in bgp.in_use %}{{ d }} <code>{{ s }}</code>{{ ', ' if not loop.last }}
+    {% else %}no daemon reports{% endfor %}.</p>
+  <table>
+    <tr><th>Source</th><th>State</th><th>Data age</th><th>Last error</th><th>BGP session</th></tr>
+    {% for s in bgp.sources %}
+    <tr><td>{{ s.name }}</td><td>{{ s.state }}</td><td>{{ s.age }}</td><td>{{ s.error }}</td>
+      <td>{{ s.session }}</td></tr>
+    {% endfor %}
+  </table>
+  {% for name, list in bgp.own %}
+  <p>Policy <code>{{ name }}</code> has its own asn-source: <code>{{ list }}</code></p>
+  {% endfor %}
+</div>
 """
+
+BGP_MAX_AGE = {"live": "6h", "online": "48h", "offline": "0"}
+
+
+def bgp_seconds(text, default):
+    m = re.fullmatch(r"(\d{1,9})([smhd]?)", text or default)
+    if not m:
+        m = re.fullmatch(r"(\d+)([smhd]?)", default)
+    return int(m[1]) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m[2]]
+
+
+def bgp_sources(bundle):
+    """What the policy page says of the ASN sources (CLAUDE-policy.md Add 8).
+    The daemons choose; asnfeedd reports each file it looks after."""
+    priority = vk_get("config:policy_asn_priority") or "db"
+    in_use = []
+    for daemon in ("dnsd", "resolverd"):
+        state = dict(f.split("=", 1) for f in vk_get("stats:policy:" + daemon).split(";")
+                     if "=" in f)
+        if "source" in state:
+            in_use.append((daemon, state["source"]))
+    used = {s for _, s in in_use}
+    sources = []
+    for name in priority.split(","):
+        if name not in BGP_MAX_AGE:
+            sources.append({"name": name, "state": "in use" if name in used else "",
+                            "age": "", "error": "", "session": ""})
+            continue
+        field = {f: vk_get(f"stats:asnfeed:{name}:{f}")
+                 for f in ("build_epoch", "error", "session")}
+        age, state = "", "no file reported"
+        if field["build_epoch"].isdigit():
+            seconds = max(0, int(time.time()) - int(field["build_epoch"]))
+            age = f"{seconds // 3600} h {seconds % 3600 // 60} min"
+            limit = bgp_seconds(vk_get(f"config:policy_bgp_{name}_max_age"), BGP_MAX_AGE[name])
+            state = "expired" if limit and seconds > limit else "usable"
+        if name in used:
+            state = "in use"
+        sources.append({"name": name, "state": state, "age": age, "error": field["error"],
+                        "session": field["session"]})
+    own, policy = [], ""
+    for line in bundle.splitlines():
+        words = line.split("#", 1)[0].split()
+        if len(words) >= 2 and words[0] == "policy":
+            policy = words[1]
+        elif len(words) == 2 and words[0] == "asn-source":
+            own.append((policy, words[1]))
+    return {"priority": priority, "in_use": in_use, "sources": sources, "own": own}
 
 
 # config key -> allowed values; "" removes an override
@@ -1717,12 +1780,15 @@ def policy_hits():
 def policy_render(bundle="", output=""):
     tool_ok = os.access(POLICY_TOOL, os.X_OK)
     versions = []
+    active = ""
     if tool_ok:
         rc, out = policy_tool("versions")
         versions = [ln.split()[0] for ln in out.splitlines() if rc == 0 and ln[:1].isdigit()]
+        rc, out = policy_tool("show", "active")
+        active = out if rc == 0 else ""
     return render(POLICY_TMPL, active="policy", page_title="Response Policy",
                   active_version=vk_get("policy:active"), tool_ok=tool_ok, versions=versions, bundle=bundle, output=output,
-                  hits=policy_hits(),
+                  hits=policy_hits(), bgp=bgp_sources(active),
                   enabled=vk_get("config:policy_enabled"),
                   default=vk_get("config:policy_default"),
                   settings={k: vk_get("config:" + k) for k in POLICY_SETTINGS})

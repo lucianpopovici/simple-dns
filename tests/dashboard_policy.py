@@ -77,7 +77,20 @@ def main():
         page = c.get("/policy").get_data(as_text=True)
         check("<td>staff</td><td>2</td><td>refuse</td><td>7</td>" in page
               and "<td>&lt;b&gt;</td>" in page, "hit counts are shown, escaped")
+        dash.vk.set("config:policy_asn_priority", "live,offline,db")
+        dash.vk.set("stats:policy:dnsd", "version=1;source=offline")
+        dash.vk.set("stats:asnfeed:live:build_epoch", "1000")
+        dash.vk.set("stats:asnfeed:live:error", "<the session is down>")
+        dash.vk.set("stats:asnfeed:live:session", "down")
+        page = c.get("/policy").get_data(as_text=True)
+        check("<code>live,offline,db</code>" in page and "dnsd <code>offline</code>" in page
+              and "<td>expired</td>" in page and "&lt;the session is down&gt;" in page
+              and "<td>offline</td><td>in use</td>" in page, "the ASN sources are shown")
     finally:
+        for k in ("config:policy_asn_priority", "stats:policy:dnsd",
+                  "stats:asnfeed:live:build_epoch", "stats:asnfeed:live:error",
+                  "stats:asnfeed:live:session"):
+            dash.vk.delete(k)
         for k in list(dash.vk.keys("policy:*")):
             dash.vk.delete(k)
         for k in names:
