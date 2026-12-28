@@ -4,6 +4,8 @@
  *
  * A thread of its own re-reads config:policy_* and policy:active twice a
  * second, so a switch is seen within a second and after any Valkey restart.
+ * It also reports what is really in force, as stats:policy:<daemon>, a key
+ * that expires when the daemon stops.
  * A query uses one version from start to finish: pol_live_eval takes a
  * reference that pol_live_release gives back. */
 #ifndef POLICY_LIVE_H

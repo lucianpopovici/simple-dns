@@ -1001,9 +1001,10 @@ check-policy-store: tools/policy-test apid_debug tests/test_policy_store.py | os
 	 if [ $$rc = 77 ]; then echo "  SKIP  dashboard policy page: set DASH_PY"; exit 0; fi; \
 	 exit $$rc
 
-# tools/sync-policy.sh between two Valkey servers the test starts itself.
-check-sync-policy: tools/policy-test tools/sync-policy.sh tests/test_sync_policy.py
-	@python3 tests/test_sync_policy.py ./tools/policy-test ./tools/sync-policy.sh
+# tools/sync-policy.sh between two Valkey servers the test starts itself, and
+# what it says when the peer does not enforce what it was sent.
+check-sync-policy: tools/policy-test resolverd_debug tools/sync-policy.sh tests/test_sync_policy.py tests/mmdb_make.py
+	@python3 tests/test_sync_policy.py ./tools/policy-test ./tools/sync-policy.sh ./resolverd_debug $(GEO)
 
 # Response policy enforced by a running dnsd (CLAUDE-policy.md Add 3).
 check-policy-dnsd: $(BIN_DEBUG) tools/policy-test tests/test_policy_dnsd.py

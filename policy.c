@@ -110,7 +110,7 @@ struct policy {
     int table_size;
     int ncred;
     int nprefixes;
-    int uses_geo;
+    int uses_geo; /* POL_GEO_* */
     int uses_bindings;
 };
 
@@ -513,11 +513,11 @@ static int parse_identify(parser_t *ps, char *rest) {
                 return -1;
         } else if (!strcmp(w, "asn")) {
             id->asn_cond = 1;
-            p->uses_geo = 1;
+            p->uses_geo |= POL_GEO_ASN;
             if (each_item(ps, "asn", val, item_asn, id) != 0)
                 return -1;
         } else if (!strcmp(w, "country") || !strcmp(w, "continent")) {
-            p->uses_geo = 1;
+            p->uses_geo |= POL_GEO_COUNTRY;
             if (each_item(ps, w, val, item_code, w[3] == 'n' ? &id->country : &id->continent) != 0)
                 return -1;
         } else if (!strcmp(w, "user") || !strcmp(w, "device") || !strcmp(w, "role")) {

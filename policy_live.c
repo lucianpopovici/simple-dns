@@ -18,6 +18,8 @@
 #include "policy_store.h"
 
 #define UNLOADED_LOG_SECS 60
+#define STATE_EVERY_MS 5000 /* how often an unchanged report is renewed */
+#define STATE_TTL "15"
 #define HIT_LOG_BIT 8 /* added to the action of a mode=log rule */
 #define ANSWER_CNAME_MAX 16
 #define BIND_SLOTS 1024
@@ -53,6 +55,8 @@ static struct {
     uint8_t token_key[PROXY_ID_KEY_MAX]; /* under lock */
     int token_keylen;
     int key_complained;
+    char state[160]; /* as last reported */
+    long long state_ms;
 } g = {.reload_mtx = PTHREAD_MUTEX_INITIALIZER,
        .lock = PTHREAD_RWLOCK_INITIALIZER,
        .conn = {.fd = -1},
@@ -196,7 +200,7 @@ static void reload_version(void) {
         g.refused_version = 0;
         g.cfg.log(LOG_NOTICE, "[policy] version %ld is in use (%d policies)\n", ver,
                   policy_count(p));
-        if (policy_uses_geo(p) && !g.cfg.lookup_only && pol_geo_missing())
+        if (!g.cfg.lookup_only && (policy_uses_geo(p) & ~pol_geo_open()))
             g.cfg.log(LOG_ERR, "[policy] a location database is not open: its conditions match "
                                "nothing\n");
     } else {
@@ -413,6 +417,37 @@ static int lookup_binding(const client_addr_t *a, pol_binding_t *out) {
     return 1;
 }
 
+/* What this daemon enforces, for tools/policy-test status and the scripts that
+ * use it: the settings alone do not say whether a version was refused or a
+ * database could not be opened. It expires when the daemon stops. */
+static void report_state(void) {
+    struct pol_snapshot *s = snapshot_get();
+    int lacks = s ? policy_uses_geo(s->p) & ~pol_geo_open() : 0;
+    char now[sizeof(g.state)];
+    snprintf(now, sizeof(now), "version=%ld;refused=%ld;enabled=%d;default=%s;missing=%s",
+             s ? s->version : 0, g.refused_version, atomic_load(&g.enabled),
+             atomic_load(&g.deny) ? "deny" : "allow",
+             lacks == (POL_GEO_COUNTRY | POL_GEO_ASN) ? "country,asn"
+             : lacks == POL_GEO_COUNTRY               ? "country"
+             : lacks                                  ? "asn"
+                                                      : "none");
+    snapshot_put(s);
+    long long t = now_ms();
+    if (!strcmp(now, g.state) && t - g.state_ms < STATE_EVERY_MS)
+        return;
+    char key[64];
+    snprintf(key, sizeof(key), "stats:policy:%s", g.cfg.daemon);
+    vkc_reply_t *r = malloc(sizeof(*r));
+    if (r &&
+        vkc_call_to(&g.conn, g.cfg.host, g.cfg.port, g.cfg.pass, 1, r, 5, "SET", key, now, "EX",
+                    STATE_TTL) == 0 &&
+        r->type != 1) {
+        safe_strcpy(g.state, now, sizeof(g.state));
+        g.state_ms = t;
+    }
+    free(r);
+}
+
 void pol_live_reload(void) {
     pthread_mutex_lock(&g.reload_mtx);
     char val[32] = "";
@@ -436,6 +471,8 @@ void pol_live_reload(void) {
         if (got >= 0)
             atomic_store(&g.log_identity, got == 1 && !strcmp(val, "1"));
         g.started_once = 1;
+        if (!g.cfg.lookup_only)
+            report_state();
     }
     if (atomic_load(&g.enabled) && !atomic_load(&g.deny) && !g.cfg.lookup_only) {
         struct pol_snapshot *s = snapshot_get();

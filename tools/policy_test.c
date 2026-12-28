@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "dns_wire.h"
 #include "policy.h"
@@ -16,17 +17,21 @@
 #define WARN_MAX 16384
 
 static void usage(void) {
-    fprintf(stderr, "usage: policy-test check FILE|-\n"
-                    "       policy-test put FILE|-            store a version, not active\n"
-                    "       policy-test activate VERSION\n"
-                    "       policy-test versions\n"
-                    "       policy-test show VERSION|active\n"
-                    "       policy-test token                 a new token and its identify hash\n"
-                    "       policy-test eval [-f FILE|--version N] [--client IP] [--verified]\n"
-                    "                   [--token T] [--user U] [--device D] [--role R]\n"
-                    "                   [--asn N] [--country CC] [--continent CC] NAME TYPE\n"
-                    "       --zone APEX (repeatable) names served zones without Valkey\n"
-                    "                        [--country-db FILE] [--asn-db FILE]\n");
+    fprintf(stderr,
+            "usage: policy-test check FILE|-\n"
+            "       policy-test put FILE|-            store a version, not active\n"
+            "       policy-test activate VERSION\n"
+            "       policy-test versions\n"
+            "       policy-test show VERSION|active\n"
+            "       policy-test settings             whether policy is on, and the defaults\n"
+            "       policy-test status [--wait SECONDS]\n"
+            "                   do the running daemons enforce the active version?\n"
+            "       policy-test token                 a new token and its identify hash\n"
+            "       policy-test eval [-f FILE|--version N] [--client IP] [--verified]\n"
+            "                   [--token T] [--user U] [--device D] [--role R]\n"
+            "                   [--asn N] [--country CC] [--continent CC] NAME TYPE\n"
+            "       --zone APEX (repeatable) names served zones without Valkey\n"
+            "                        [--country-db FILE] [--asn-db FILE]\n");
     exit(2);
 }
 
@@ -77,6 +82,115 @@ static int new_token(void) {
     return 0;
 }
 
+/* 1 and out, 0 no such key, -1 error. */
+static int kv(const pol_store_t *st, const char *key, char *out, size_t n) {
+    static vkc_reply_t r;
+    out[0] = 0;
+    if (vkc_call_to(st->c, st->host, st->port, st->pass, 1, &r, 2, "GET", key) != 0 || r.type == 1)
+        return -1;
+    if (r.type == 4)
+        return 0;
+    safe_strcpy(out, r.str, n);
+    return 1;
+}
+
+static const char *const enforcers[] = {"dnsd", "resolverd"};
+#define ENFORCERS 2
+
+static int settings(const pol_store_t *st) {
+    char v[64];
+    if (kv(st, "config:policy_enabled", v, sizeof(v)) < 0)
+        return -1;
+    printf("enabled %d\n", !strcmp(v, "1"));
+    for (int i = 0; i < ENFORCERS; i++) {
+        char key[64];
+        snprintf(key, sizeof(key), "config:%s_policy_default", enforcers[i]);
+        if (kv(st, key, v, sizeof(v)) < 0 ||
+            (!v[0] && kv(st, "config:policy_default", v, sizeof(v)) < 0))
+            return -1;
+        printf("default %s %s\n", enforcers[i], v[0] ? v : "allow");
+    }
+    return 0;
+}
+
+/* The value of name in "a=1;b=2", "" if absent. */
+static const char *field(const char *state, const char *name, char out[32]) {
+    size_t n = strlen(name);
+    out[0] = 0;
+    for (const char *p = state; p && *p; p = strchr(p, ';') ? strchr(p, ';') + 1 : NULL) {
+        if (!strncmp(p, name, n) && p[n] == '=') {
+            size_t len = strcspn(p + n + 1, ";");
+            snprintf(out, 32, "%.*s", (int) (len < 31 ? len : 31), p + n + 1);
+            break;
+        }
+    }
+    return out;
+}
+
+/* What keeps the active version from being enforced, one line each in out.
+ * The number of problems, or -1 if Valkey cannot be asked. */
+static int problems(const pol_store_t *st, char *out, size_t cap) {
+    size_t n = 0;
+    int count = 0;
+    int seen = 0;
+    out[0] = 0;
+    long active = pol_store_active(st);
+    if (active < 0)
+        return -1;
+#define PROBLEM(...)                                                                               \
+    do {                                                                                           \
+        count++;                                                                                   \
+        n += (size_t) snprintf(out + n, cap - n, __VA_ARGS__);                                     \
+        if (n >= cap)                                                                              \
+            return count;                                                                          \
+    } while (0)
+    if (!active)
+        PROBLEM("no version is active\n");
+    for (int i = 0; i < ENFORCERS; i++) {
+        const char *d = enforcers[i];
+        char key[64], state[256], v[32], refused[32];
+        snprintf(key, sizeof(key), "stats:policy:%s", d);
+        int got = kv(st, key, state, sizeof(state));
+        if (got < 0)
+            return -1;
+        if (!got)
+            continue;
+        seen++;
+        if (strcmp(field(state, "enabled", v), "1") != 0) {
+            PROBLEM("%s does not enforce policy: config:policy_enabled is not 1\n", d);
+            continue;
+        }
+        if (strtol(field(state, "version", v), NULL, 10) != active) {
+            int no = strtol(field(state, "refused", refused), NULL, 10) == active;
+            PROBLEM("%s enforces version %s, not %ld%s\n", d, v, active,
+                    no ? ": it refused to load it, see its log" : "");
+            continue;
+        }
+        if (strcmp(field(state, "missing", v), "none") != 0)
+            PROBLEM("%s has no open location database (%s): those conditions match nothing\n", d,
+                    v);
+    }
+    if (!seen)
+        PROBLEM("neither dnsd nor resolverd reports there: not running, or an older build\n");
+#undef PROBLEM
+    return count;
+}
+
+static int status(const pol_store_t *st, long wait_secs) {
+    static char text[2048];
+    int n;
+    for (long left = wait_secs * 4;; left--) {
+        n = problems(st, text, sizeof(text));
+        if (n <= 0 || left <= 0)
+            break;
+        usleep(250000);
+    }
+    if (n < 0)
+        return -1;
+    fputs(n ? text : "OK: the running daemons enforce the active version\n", stdout);
+    return n;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2)
         usage();
@@ -95,6 +209,7 @@ int main(int argc, char **argv) {
     const char *pos[2] = {NULL, NULL};
     int npos = 0;
     long version = 0;
+    long wait_secs = 0;
     pol_binding_t bind = {0};
     pol_geo_t geo = {0};
     pol_client_t cl = {0};
@@ -113,6 +228,8 @@ int main(int argc, char **argv) {
                 file = v;
             } else if (!strcmp(a, "--zone") && nzones < POL_MAX_APEXES) {
                 zones[nzones++] = v;
+            } else if (!strcmp(a, "--wait")) {
+                wait_secs = strtol(v, NULL, 10);
             } else if (!strcmp(a, "--version")) {
                 version = strtol(v, NULL, 10);
             } else if (!strcmp(a, "--client")) {
@@ -211,6 +328,15 @@ int main(int argc, char **argv) {
             free(b);
         }
         err[0] = 0;
+    } else if (!strcmp(cmd, "settings") && npos == 0) {
+        rc = settings(&st);
+    } else if (!strcmp(cmd, "status") && npos == 0) {
+        int bad = status(&st, wait_secs);
+        if (bad > 0) {
+            vkc_drop(&conn);
+            return 1;
+        }
+        rc = bad;
     } else if (!strcmp(cmd, "show") && npos == 1) {
         version = strcmp(pos[0], "active") ? strtol(pos[0], NULL, 10) : pol_store_active(&st);
         char *b = pol_store_bundle(&st, version, err, sizeof(err));

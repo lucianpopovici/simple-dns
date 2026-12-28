@@ -2617,9 +2617,37 @@ int vkc_connect_to(vkc_conn_t *c, const char *host, int port, const char *pass) 
     return rc;
 }
 
-static int vkc_connect_once(vkc_conn_t *c, const char *host, int port, const char *pass) {
-    vkc_drop(c);
-    c->fd = socket(AF_INET, SOCK_STREAM, 0);
+/* The address of `host` in one family, or 0. An address written out needs no
+ * resolver, which a daemon in a chroot does not have. */
+static socklen_t vkc_addr(const char *host, int port, int family, struct sockaddr_storage *ss) {
+    memset(ss, 0, sizeof(*ss));
+    struct sockaddr_in *s4 = (struct sockaddr_in *) ss;
+    struct sockaddr_in6 *s6 = (struct sockaddr_in6 *) ss;
+    if (inet_pton(AF_INET, host, &s4->sin_addr) == 1) {
+        s4->sin_family = AF_INET;
+        s4->sin_port = htons((uint16_t) port);
+        return family == AF_INET ? sizeof(*s4) : 0;
+    }
+    if (inet_pton(AF_INET6, host, &s6->sin6_addr) == 1) {
+        s6->sin6_family = AF_INET6;
+        s6->sin6_port = htons((uint16_t) port);
+        return family == AF_INET6 ? sizeof(*s6) : 0;
+    }
+    struct addrinfo hints = {0}, *res = NULL;
+    char ps[8];
+    snprintf(ps, sizeof(ps), "%d", port);
+    hints.ai_family = family;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host, ps, &hints, &res) != 0)
+        return 0;
+    socklen_t len = res->ai_addrlen;
+    memcpy(ss, res->ai_addr, len);
+    freeaddrinfo(res);
+    return len;
+}
+
+static int vkc_connect_addr(vkc_conn_t *c, const struct sockaddr_storage *ss, socklen_t len) {
+    c->fd = socket(ss->ss_family, SOCK_STREAM, 0);
     if (c->fd < 0)
         return -1;
     /* On Linux SO_SNDTIMEO also bounds connect(); commands get 4 s after. */
@@ -2627,27 +2655,25 @@ static int vkc_connect_once(vkc_conn_t *c, const char *host, int port, const cha
     struct timeval tv = {.tv_sec = 4};
     setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(c->fd, SOL_SOCKET, SO_SNDTIMEO, &ctv, sizeof(ctv));
-    struct sockaddr_in sa = {.sin_family = AF_INET, .sin_port = htons((uint16_t) port)};
-    if (inet_pton(AF_INET, host, &sa.sin_addr) != 1) {
-        struct addrinfo hints = {0}, *res;
-        char ps[8];
-        snprintf(ps, sizeof(ps), "%d", port);
-        hints.ai_family = AF_INET;
-        hints.ai_socktype = SOCK_STREAM;
-        if (getaddrinfo(host, ps, &hints, &res) != 0) {
-            close(c->fd);
-            c->fd = -1;
-            return -1;
-        }
-        memcpy(&sa, res->ai_addr, res->ai_addrlen);
-        freeaddrinfo(res);
-    }
-    if (connect(c->fd, (struct sockaddr *) &sa, sizeof(sa)) != 0) {
+    if (connect(c->fd, (const struct sockaddr *) ss, len) != 0) {
         close(c->fd);
         c->fd = -1;
         return -1;
     }
     setsockopt(c->fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    return 0;
+}
+
+static int vkc_connect_once(vkc_conn_t *c, const char *host, int port, const char *pass) {
+    vkc_drop(c);
+    /* IPv4 first, as before IPv6 was tried at all */
+    struct sockaddr_storage ss;
+    socklen_t len = vkc_addr(host, port, AF_INET, &ss);
+    if (!len || vkc_connect_addr(c, &ss, len) != 0) {
+        len = vkc_addr(host, port, AF_INET6, &ss);
+        if (!len || vkc_connect_addr(c, &ss, len) != 0)
+            return -1;
+    }
     vkc_reply_t r;
     if (pass && pass[0]) {
         if (vkc_cmd(c, &r, 2, "AUTH", pass) < 0 || r.type == 1) {
