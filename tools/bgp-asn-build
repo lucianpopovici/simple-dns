@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""bgp-asn-build - an ASN database from routing tables (CLAUDE-policy.md Add 8).
+
+  bgp-asn-build --out FILE [options] TABLE.mrt...     build and publish
+  bgp-asn-build --out FILE --text [options] LINES...  from "prefix asn" lines
+  bgp-asn-build --out FILE --publish BUILT            publish a finished file
+  bgp-asn-build --out FILE --accept-next              let the next build change much
+
+Exit 0 published, 1 broken input, 3 refused (the old file stays).
+
+MRT is untrusted input: run this as an account of its own, never as root or as
+the DNS daemons' user. Needs mmdb_writer, and maxminddb for --publish.
+"""
+import argparse
+import ipaddress
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+MAX_ORIGINS = 8
+MAX_UPSTREAMS = 8
+LONGEST = {4: 24, 6: 48}
+CHANGE_LIMIT = 0.10
+
+RESERVED4 = ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+             "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.168.0.0/16",
+             "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/3"]
+RESERVED6 = ["2001:db8::/32", "3fff::/20"]
+GLOBAL6 = ipaddress.ip_network("2000::/3")
+
+
+class Broken(Exception):
+    """The input cannot be used."""
+
+
+class Refused(Exception):
+    """The result would not replace the file that is there."""
+
+
+def _ranges(nets):
+    out = []
+    for text in nets:
+        n = ipaddress.ip_network(text)
+        out.append((int(n.network_address), n.prefixlen, n.max_prefixlen))
+    return out
+
+
+RESERVED = {4: _ranges(RESERVED4), 6: _ranges(RESERVED6)}
+
+
+def reserved_prefix(version, value, plen):
+    """True for a default route and for addresses nobody announces."""
+    if plen == 0:
+        return True
+    if version == 6 and (plen < 3 or value >> 125 != int(GLOBAL6.network_address) >> 125):
+        return True
+    return any(plen >= length and value >> (bits - length) == net >> (bits - length)
+               for net, length, bits in RESERVED[version])
+
+
+def reserved_asn(asn):
+    """Reserved, documentation and private numbers (IANA special-purpose AS numbers)."""
+    return (asn == 0 or asn == 23456 or 64496 <= asn <= 131071 or asn >= 4200000000)
+
+
+def parse_prefix(text):
+    net = ipaddress.ip_network(text, strict=True)
+    return net.version, int(net.network_address), net.prefixlen
+
+
+# ── Input ────────────────────────────────────────────────────────────────────
+
+def read_routes(extractor, inputs, text, mark_asn):
+    """{(version, value, plen): [marked, {asn: [peers, [upstream, ...]]}]} and
+    the time of the oldest table."""
+    routes = {}
+    oldest = None
+    for path in inputs:
+        cmd = [extractor]
+        if text:
+            cmd.append("--text")
+        elif mark_asn:
+            cmd += ["--mark-asn", str(mark_asn)]
+        cmd += ["--", path]
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True) as proc:
+            for line in proc.stdout:
+                fields = line.split()
+                if line.startswith("# time "):
+                    when = int(fields[2])
+                    oldest = when if oldest is None else min(oldest, when)
+                    continue
+                if len(fields) < 3 or fields[0] != "P":
+                    raise Broken("unexpected output of the extractor")
+                add_route(routes, fields)
+        if proc.returncode != 0:
+            raise Broken(f"{path}: the table could not be read")
+    return routes, oldest
+
+
+def add_route(routes, fields):
+    net = ipaddress.ip_network(fields[1], strict=True)
+    key = (net.version, int(net.network_address), net.prefixlen)
+    entry = routes.get(key)
+    if entry is None:
+        entry = routes[key] = [False, {}]
+    if fields[2] == "1":
+        entry[0] = True
+    for item in fields[3:]:
+        asn, peers, ups = item.split(":")
+        origin = entry[1].setdefault(int(asn), [0, []])
+        origin[0] += int(peers)
+        for up in ups.split(",") if ups else []:
+            if int(up) not in origin[1]:
+                origin[1].append(int(up))
+
+
+# ── RPKI (RFC 6811) ──────────────────────────────────────────────────────────
+
+class Vrps:
+    """The validated ROA payloads of a Routinator or rpki-client JSON export."""
+
+    def __init__(self, path):
+        try:
+            with open(path, "rb") as f:
+                roas = json.load(f)["roas"]
+            self.by_len = {4: {}, 6: {}}
+            for roa in roas:
+                version, value, plen = parse_prefix(roa["prefix"])
+                asn = roa["asn"]
+                if isinstance(asn, str):
+                    asn = int(asn[2:] if asn.startswith("AS") else asn)
+                maxlen = int(roa.get("maxLength", plen))
+                if not plen <= maxlen <= (32 if version == 4 else 128) or not 0 <= asn <= 0xFFFFFFFF:
+                    raise ValueError(roa["prefix"])
+                self.by_len[version].setdefault(plen, {}).setdefault(value, []).append((asn, maxlen))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            raise Broken(f"RPKI file {path}: {e}") from e
+        if not roas:
+            raise Broken(f"RPKI file {path} lists nothing")
+
+    def state(self, version, value, plen, asn):
+        bits = 32 if version == 4 else 128
+        covered = False
+        for length, prefixes in self.by_len[version].items():
+            if length > plen:
+                continue
+            for roa_asn, maxlen in prefixes.get(value >> (bits - length) << (bits - length), ()):
+                covered = True
+                if roa_asn == asn and asn != 0 and plen <= maxlen:
+                    return "valid"
+        return "invalid" if covered else "not-found"
+
+
+# ── The table ────────────────────────────────────────────────────────────────
+
+def filter_routes(routes, min_peers, allow_long, vrps):
+    """[(version, value, plen, record)]. A marked prefix has an empty record: it
+    is listed, so no wider route answers for it, and nothing is known of it."""
+    out = []
+    for (version, value, plen), (marked, origins) in routes.items():
+        if reserved_prefix(version, value, plen):
+            continue
+        if marked:
+            out.append((version, value, plen, {}))
+            continue
+        if plen > LONGEST[version] and not allow_long:
+            continue
+        kept = [(peers, asn, ups) for asn, (peers, ups) in origins.items()
+                if not reserved_asn(asn) and (peers == 0 or peers >= min_peers)]
+        if not kept:
+            continue
+        kept.sort(key=lambda o: (-o[0], o[1]))
+        listed = []
+        upstreams = []
+        for peers, asn, ups in kept[:MAX_ORIGINS]:
+            origin = {"asn": asn, "peers": peers}
+            if vrps:
+                origin["rpki"] = vrps.state(version, value, plen, asn)
+            listed.append(origin)
+            for up in ups:
+                if not reserved_asn(up) and up not in upstreams and len(upstreams) < MAX_UPSTREAMS:
+                    upstreams.append(up)
+        record = {"autonomous_system_number": kept[0][1], "origins": listed}
+        if upstreams:
+            record["upstreams"] = upstreams
+        out.append((version, value, plen, record))
+    # a wider prefix goes in before the narrower ones inside it
+    out.sort(key=lambda r: (r[0], r[2], r[1]))
+    return out
+
+
+def write_mmdb(path, table, build_epoch):
+    try:
+        from mmdb_writer import MMDBWriter
+        from netaddr import IPAddress, IPNetwork, IPSet
+    except ImportError as e:
+        raise Broken(f"mmdb_writer is needed: {e}") from e
+
+    class Writer(MMDBWriter):
+        def _build_meta(self):
+            meta = super()._build_meta()
+            meta["build_epoch"] = build_epoch  # the age of the data, not of the file
+            return meta
+
+    writer = Writer(ip_version=6, ipv4_compatible=True, database_type="BGP-ASN",
+                    languages=["en"], description="ASN from BGP routing data", int_type="u32")
+    for version, value, plen, record in table:
+        net = IPNetwork(str(IPAddress(value, version)) + f"/{plen}")
+        writer.insert_network(IPSet([net]), record)
+    writer.to_db_file(path)
+
+
+def longest_match(table, prefix):
+    """The record of the longest listed prefix covering `prefix`, or None."""
+    version, value, plen = parse_prefix(prefix)
+    bits = 32 if version == 4 else 128
+    index = {(v, a, p): rec for v, a, p, rec in table}
+    for length in range(plen, 0, -1):
+        rec = index.get((version, value >> (bits - length) << (bits - length), length))
+        if rec is not None:
+            return rec
+    return None
+
+
+def parse_expect(items):
+    out = []
+    for item in items:
+        try:
+            prefix, asn = item.rsplit("=", 1)
+            parse_prefix(prefix)
+            out.append((prefix, int(asn)))
+        except ValueError as e:
+            raise Broken(f"--expect takes prefix=asn, not '{item}'") from e
+    return out
+
+
+def check_expect(expect, lookup):
+    for prefix, asn in expect:
+        rec = lookup(prefix) or {}
+        have = [o["asn"] for o in rec.get("origins", [])] or [rec.get("autonomous_system_number")]
+        if asn not in have:
+            raise Refused(f"{prefix} is expected from AS{asn}, the table says "
+                          f"{'nothing' if have == [None] else ', '.join(f'AS{a}' for a in have)}")
+
+
+# ── Publishing ───────────────────────────────────────────────────────────────
+
+def open_mmdb(path):
+    try:
+        import maxminddb
+    except ImportError as e:
+        raise Broken(f"maxminddb is needed: {e}") from e
+    try:
+        return maxminddb.open_database(path)
+    except (OSError, ValueError, maxminddb.InvalidDatabaseError) as e:
+        raise Broken(f"{path}: {e}") from e
+
+
+def counts_of(path):
+    """{"v4": n, "v6": n} of a published file, from the note beside it."""
+    try:
+        with open(path + ".json", "rb") as f:
+            note = json.load(f)
+        return {"v4": int(note["v4"]), "v6": int(note["v6"])}
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    counts = {"v4": 0, "v6": 0}
+    with open_mmdb(path) as db:
+        for network, _ in db:
+            counts["v4" if network.version == 4 else "v6"] += 1
+    return counts
+
+
+def check_change(dest, new, accepted):
+    if not new["v4"] and not new["v6"]:
+        raise Refused("the table is empty")
+    if accepted or not os.path.exists(dest):
+        return
+    old = counts_of(dest)
+    for family, name in (("v4", "IPv4"), ("v6", "IPv6")):
+        if old[family] and not new[family]:
+            raise Refused(f"the table has no {name} prefixes, the last one had {old[family]}")
+        if old[family] and abs(new[family] - old[family]) > CHANGE_LIMIT * old[family]:
+            raise Refused(f"{name} prefixes went from {old[family]} to {new[family]}, more than "
+                          f"{CHANGE_LIMIT:.0%} (bgp-asn-build --accept-next if that is meant)")
+
+
+def publish(temp, dest, note):
+    """Rename temp over dest, so a reader sees the old file or the new one."""
+    os.chmod(temp, 0o644)
+    with open(temp + ".json", "w") as f:
+        json.dump(note, f)
+        f.write("\n")
+    os.chmod(temp + ".json", 0o644)
+    os.replace(temp, dest)
+    os.replace(temp + ".json", dest + ".json")
+    if os.path.exists(dest + ".accept"):
+        os.unlink(dest + ".accept")
+
+
+def clean_up(temp):
+    for path in (temp, temp + ".json"):
+        if os.path.exists(path):
+            os.unlink(path)
+
+
+def build(args):
+    expect = parse_expect(args.expect)
+    extractor = args.extractor or os.path.join(os.path.dirname(os.path.realpath(__file__)),
+                                               "bgp-rib-extract")
+    vrps = Vrps(args.rpki) if args.rpki else None
+    routes, oldest = read_routes(extractor, args.inputs, args.text, args.mark_asn)
+    table = filter_routes(routes, args.min_peers, args.allow_long, vrps)
+    del routes
+    counts = {"v4": sum(1 for r in table if r[0] == 4), "v6": sum(1 for r in table if r[0] == 6)}
+    check_change(args.out, counts, os.path.exists(args.out + ".accept"))
+    check_expect(expect, lambda prefix: longest_match(table, prefix))
+    temp = f"{args.out}.tmp{os.getpid()}"
+    try:
+        write_mmdb(temp, table, oldest if oldest is not None else int(time.time()))
+        publish(temp, args.out, dict(counts, build_epoch=oldest, built=int(time.time())))
+    finally:
+        clean_up(temp)
+    print(f"bgp-asn-build: {args.out}: {counts['v4']} IPv4 and {counts['v6']} IPv6 prefixes")
+
+
+def publish_built(args):
+    expect = parse_expect(args.expect)
+    temp = f"{args.out}.tmp{os.getpid()}"
+    try:
+        shutil.copyfile(args.publish, temp)
+        with open_mmdb(temp) as db:
+            built = db.metadata().build_epoch
+            check_expect(expect, lambda p: db.get(str(ipaddress.ip_network(p).network_address)))
+        if os.path.exists(args.publish + ".json"):
+            counts = counts_of(args.publish)
+        else:
+            counts = counts_of(temp)
+        check_change(args.out, counts, os.path.exists(args.out + ".accept"))
+        publish(temp, args.out, dict(counts, build_epoch=built, built=int(time.time())))
+    finally:
+        clean_up(temp)
+    print(f"bgp-asn-build: {args.out}: {counts['v4']} IPv4 and {counts['v6']} IPv6 prefixes")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="bgp-asn-build",
+                                 description="Build an ASN database from routing tables.")
+    ap.add_argument("inputs", nargs="*", help="uncompressed MRT table dumps, or with --text lines")
+    ap.add_argument("--out", required=True, help="the database to publish")
+    ap.add_argument("--text", action="store_true", help='inputs are "prefix asn" lines')
+    ap.add_argument("--rpki", help="validated ROAs, JSON of Routinator or rpki-client")
+    ap.add_argument("--min-peers", type=int, default=1, help="ignore an origin seen by fewer")
+    ap.add_argument("--mark-asn", type=int, default=0,
+                    help="a prefix with the large community (N,1,0) is written as unknown")
+    ap.add_argument("--allow-long", action="store_true", help="keep longer than /24 and /48")
+    ap.add_argument("--expect", action="append", default=[], metavar="PREFIX=ASN")
+    ap.add_argument("--publish", metavar="BUILT", help="publish a finished database")
+    ap.add_argument("--accept-next", action="store_true",
+                    help="let the next build differ much from this one")
+    ap.add_argument("--extractor", help="bgp-rib-extract (beside this program)")
+    args = ap.parse_args(argv)
+    if args.accept_next + bool(args.publish) + bool(args.inputs) != 1:
+        ap.error("give input tables, or --publish, or --accept-next")
+    try:
+        if args.accept_next:
+            with open(args.out + ".accept", "w"):
+                pass
+        elif args.publish:
+            publish_built(args)
+        else:
+            build(args)
+    except Refused as e:
+        print(f"bgp-asn-build: not published: {e}", file=sys.stderr)
+        return 3
+    except (Broken, OSError, ValueError) as e:
+        print(f"bgp-asn-build: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
