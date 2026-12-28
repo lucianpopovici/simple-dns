@@ -370,6 +370,60 @@ static void test_speed(void) {
     policy_free(p);
 }
 
+/* A source callback that records which list it was asked with. */
+static pol_route_t g_route;
+static int g_asked, g_list_n;
+static void fake_route(void *ctx, const pol_srclist_t *list, pol_route_t *out) {
+    (void) ctx;
+    g_asked++;
+    g_list_n = list ? list->n : 0;
+    *out = g_route;
+}
+
+static void bgp_conditions(void) {
+    pol_srclist_t l;
+    check(policy_srclist_parse("live,online,offline,db", &l) == 0 && l.n == 4 &&
+              l.src[0] == POL_SRC_LIVE && l.src[3] == POL_SRC_DB,
+          "a source list");
+    check(policy_srclist_parse("", &l) != 0 && policy_srclist_parse("live,", &l) != 0 &&
+              policy_srclist_parse("live,live", &l) != 0 && policy_srclist_parse("lives", &l) != 0,
+          "bad source lists");
+
+    rejects("policy p\n identify rpki=maybe\n", "line 2", "rpki=");
+    rejects("policy p\n identify upstream=x\n", "line 2", "AS number");
+    rejects("policy p\n asn-source\n identify any\n", "line 2", "asn-source");
+    rejects("policy p\n asn-source db extra\n identify any\n", "line 2", "asn-source");
+    rejects("policy p\n identify any\n allow rpki=valid\n", "line 3", "identify");
+
+    policy_t *p = compile("policy p\n asn-source online,db\n identify net=192.0.2.0/24 asn=5 "
+                          "rpki=valid\n refuse\npolicy o\n identify any\n allow\n",
+                          NULL, 0);
+    if (!p)
+        return;
+    check(policy_uses_geo(p) == POL_GEO_ASN, "rpki= uses the ASN databases");
+    pol_client_t c;
+    memset(&c, 0, sizeof(c));
+    c.addr.family = AF_INET;
+    inet_pton(AF_INET, "198.51.100.1", &c.addr.u.v4);
+    c.route = fake_route;
+    pol_verdict_t v;
+    policy_eval(p, &c, "example.org", str2type("A"), &v);
+    check(g_asked == 0 && is(v, "o", POL_ALLOW), "no source is asked for another address");
+    inet_pton(AF_INET, "192.0.2.1", &c.addr.u.v4);
+    g_route.norigins = 2;
+    g_route.origin[0].asn = 5;
+    g_route.origin[0].rpki = POL_RPKI_INVALID;
+    g_route.origin[1].asn = 6;
+    g_route.origin[1].rpki = POL_RPKI_VALID;
+    policy_eval(p, &c, "example.org", str2type("A"), &v);
+    check(g_asked == 1 && g_list_n == 2 && is(v, "o", POL_ALLOW),
+          "one origin must satisfy asn= and rpki=");
+    g_route.origin[0].rpki = POL_RPKI_VALID;
+    policy_eval(p, &c, "example.org", str2type("A"), &v);
+    check(is(v, "p", POL_REFUSE), "and then it matches");
+    policy_free(p);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "speed")) {
         test_speed();
@@ -379,6 +433,7 @@ int main(int argc, char **argv) {
         test_root_and_endings();
         test_rejects();
         test_warnings();
+        bgp_conditions();
     }
     if (g_fail)
         printf("  FAILED\n");

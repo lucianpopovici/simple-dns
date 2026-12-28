@@ -1017,10 +1017,11 @@ check-policy-resolverd: resolverd_debug tools/policy-test tests/test_policy_reso
 	 python3 tests/test_policy_resolverd.py ./resolverd_debug ./tools/policy-test
 
 # Location rules (CLAUDE-policy.md Add 5) with database files the test writes.
-check-policy-geo: $(BIN_DEBUG) resolverd_debug tools/policy-test tests/test_policy_geo.py tests/mmdb_make.py
+check-policy-geo: $(BIN_DEBUG) resolverd_debug tools/policy-test tests/test_policy_geo.py tests/test_policy_bgp.py tests/mmdb_make.py
 	@test "$(GEO)" = 1 || { echo "  SKIP  no libmaxminddb"; exit $(if $(filter 1,$(CHECK_STRICT)),1,0); }; \
 	 python3 -c 'import dns.message' 2>/dev/null || { echo "  SKIP  python3 dnspython not installed"; exit 0; }; \
-	 python3 tests/test_policy_geo.py ./resolverd_debug ./tools/policy-test ./$(BIN_DEBUG)
+	 python3 tests/test_policy_geo.py ./resolverd_debug ./tools/policy-test ./$(BIN_DEBUG) && \
+	 python3 tests/test_policy_bgp.py ./resolverd_debug ./tools/policy-test
 
 # ASN from BGP routing data (CLAUDE-policy.md Add 8): the table reader and the
 # builder. The builder's Python modules are mmdb_writer and maxminddb.

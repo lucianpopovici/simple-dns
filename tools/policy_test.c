@@ -31,7 +31,11 @@ static void usage(void) {
             "                   [--token T] [--user U] [--device D] [--role R]\n"
             "                   [--asn N] [--country CC] [--continent CC] NAME TYPE\n"
             "       --zone APEX (repeatable) names served zones without Valkey\n"
-            "                        [--country-db FILE] [--asn-db FILE]\n");
+            "                        [--country-db FILE] [--asn-db FILE]\n"
+            "                        [--bgp-dir DIR] [--asn-priority LIST]\n"
+            "                        [--upstream N[,N]] [--rpki valid|invalid|not-found]\n"
+            "       With Valkey, eval reads the daemons' database settings; the\n"
+            "       options above replace them.\n");
     exit(2);
 }
 
@@ -53,6 +57,87 @@ static char *read_file(const char *path) {
     }
     buf[n] = 0;
     return buf;
+}
+
+/* What --asn, --rpki and --upstream say instead of the databases. */
+typedef struct {
+    pol_geo_client_t sources;
+    int have_asn, have_rpki, have_upstream;
+    uint32_t asn;
+    pol_rpki_t rpki;
+    int nupstreams;
+    uint32_t upstream[POL_MAX_UPSTREAMS];
+} given_t;
+
+static void given_route(void *ctx, const pol_srclist_t *list, pol_route_t *out) {
+    given_t *g = ctx;
+    pol_geo_route(&g->sources, list, out);
+    if (g->have_asn) {
+        out->norigins = g->asn != 0;
+        out->origin[0].asn = g->asn;
+        out->origin[0].rpki = POL_RPKI_UNKNOWN;
+    }
+    if (g->have_rpki) {
+        if (!out->norigins) {
+            out->norigins = 1;
+            out->origin[0].asn = 0;
+        }
+        for (int i = 0; i < out->norigins; i++)
+            out->origin[i].rpki = g->rpki;
+    }
+    if (g->have_upstream) {
+        out->nupstreams = g->nupstreams;
+        memcpy(out->upstream, g->upstream, sizeof(g->upstream));
+    }
+}
+
+/* "64500,64501" */
+static int parse_upstreams(const char *v, given_t *g) {
+    g->nupstreams = 0;
+    while (g->nupstreams < POL_MAX_UPSTREAMS) {
+        char *end = NULL;
+        unsigned long n = strtoul(v, &end, 10);
+        if (end == v || !n || n > 0xFFFFFFFFul)
+            return -1;
+        g->upstream[g->nupstreams++] = (uint32_t) n;
+        if (!*end)
+            return 0;
+        if (*end != ',')
+            return -1;
+        v = end + 1;
+    }
+    return -1;
+}
+
+static const char *const rpki_word[] = {"unknown", "valid", "invalid", "not-found"};
+
+static void print_prefix(const client_addr_t *a, int bits) {
+    uint8_t net[16];
+    int len = a->family == AF_INET ? 4 : 16;
+    memcpy(net, a->family == AF_INET ? (const void *) &a->u.v4 : (const void *) &a->u.v6,
+           (size_t) len);
+    for (int bit = bits; bit < len * 8; bit++)
+        net[bit / 8] &= (uint8_t) ~(0x80 >> (bit % 8));
+    char ip[INET6_ADDRSTRLEN];
+    if (inet_ntop(a->family, net, ip, sizeof(ip)))
+        printf(" prefix=%s/%d", ip, bits);
+}
+
+/* One line per source that was asked. */
+static void print_route(const client_addr_t *a, const pol_route_t *r) {
+    int expired = 0;
+    long age = pol_geo_source_age(r->source, &expired);
+    printf("route: source=%s age=%ldh%s", policy_source_name(r->source), age / 3600,
+           expired ? " expired" : "");
+    if (r->bits)
+        print_prefix(a, r->bits);
+    printf(" origins=%s", r->norigins ? "" : "unknown");
+    for (int i = 0; i < r->norigins; i++)
+        printf("%sAS%u(rpki %s)", i ? "," : "", r->origin[i].asn, rpki_word[r->origin[i].rpki]);
+    printf(" upstreams=%s", r->nupstreams ? "" : "none");
+    for (int i = 0; i < r->nupstreams; i++)
+        printf("%sAS%u", i ? "," : "", r->upstream[i]);
+    printf("\n");
 }
 
 static int hash_token(const char *token, uint8_t out[32]) {
@@ -206,6 +291,11 @@ int main(int argc, char **argv) {
     const char *country_db = NULL;
     const char *asn_db = NULL;
     const char *token = NULL;
+    const char *bgp_dir = NULL;
+    const char *asn_priority = NULL;
+    const char *country = NULL;
+    const char *continent = NULL;
+    static given_t given;
     const char *pos[2] = {NULL, NULL};
     int npos = 0;
     long version = 0;
@@ -254,15 +344,29 @@ int main(int argc, char **argv) {
                 country_db = v;
             } else if (!strcmp(a, "--asn-db")) {
                 asn_db = v;
+            } else if (!strcmp(a, "--bgp-dir")) {
+                bgp_dir = v;
+            } else if (!strcmp(a, "--asn-priority")) {
+                asn_priority = v;
             } else if (!strcmp(a, "--asn")) {
-                geo.asn = (uint32_t) strtoul(v, NULL, 10);
-                cl.geo = &geo;
+                given.asn = (uint32_t) strtoul(v, NULL, 10);
+                given.have_asn = 1;
+            } else if (!strcmp(a, "--upstream")) {
+                if (parse_upstreams(v, &given) != 0)
+                    usage();
+                given.have_upstream = 1;
+            } else if (!strcmp(a, "--rpki")) {
+                int k = 0;
+                while (k < 4 && strcmp(v, rpki_word[k]))
+                    k++;
+                if (k == 4)
+                    usage();
+                given.rpki = (pol_rpki_t) k;
+                given.have_rpki = 1;
             } else if (!strcmp(a, "--country")) {
-                safe_strcpy(geo.country, v, sizeof(geo.country));
-                cl.geo = &geo;
+                country = v;
             } else if (!strcmp(a, "--continent")) {
-                safe_strcpy(geo.continent, v, sizeof(geo.continent));
-                cl.geo = &geo;
+                continent = v;
             } else {
                 usage();
             }
@@ -291,8 +395,11 @@ int main(int argc, char **argv) {
                      .napexes = nzones ? nzones : (have_served ? served.n : 0),
                      .warnings = warnings,
                      .warnlen = sizeof(warnings)};
-    env.have_geo =
-        pol_geo_built() || country_db || asn_db || (conn.fd >= 0 && pol_store_geo_configured(&st));
+    env.have_geo = pol_geo_built() || country_db || asn_db || bgp_dir ||
+                   (conn.fd >= 0 && pol_store_geo_configured(&st));
+    /* check asks what activation would: eval asks what a daemon would do */
+    if (conn.fd >= 0 && !strcmp(cmd, "check"))
+        pol_store_fill_env(&st, &env);
     char err[512] = "";
     policy_t *p = NULL;
     int rc = 0;
@@ -362,21 +469,48 @@ int main(int argc, char **argv) {
         if (rc == 0) {
             if (token && hash_token(token, thash))
                 cl.token = thash;
-            if ((country_db || asn_db) && !pol_geo_built()) {
+            if ((country_db || asn_db || bgp_dir) && !pol_geo_built()) {
                 fprintf(stderr, "built without libmaxminddb\n");
                 return 1;
             }
-            if (country_db || asn_db) {
-                /* what the daemons would read for this --client */
-                pol_geo_configure(country_db ? country_db : "", asn_db ? asn_db : "", NULL);
-                if (pol_geo_missing()) {
-                    fprintf(stderr, "a location database did not open\n");
+            /* what the daemons would read for this --client */
+            static pol_geo_cfg_t cfg;
+            pol_geo_cfg_init(&cfg);
+            for (int k = 0; cl.addr.family && conn.fd >= 0 && k < POL_GEO_KEYS; k++) {
+                char val[POL_GEO_PATH_MAX];
+                if (kv(&st, pol_geo_keys[k], val, sizeof(val)) == 1 &&
+                    pol_geo_cfg_set(&cfg, k, val) != 0)
+                    fprintf(stderr, "%s is not usable and ignored\n", pol_geo_keys[k]);
+            }
+            const char *flags[] = {country_db, asn_db, bgp_dir, asn_priority};
+            for (int k = 0; k < 4; k++) {
+                if (flags[k] && pol_geo_cfg_set(&cfg, k, flags[k]) != 0) {
+                    fprintf(stderr, "bad value '%s'\n", flags[k]);
                     return 1;
                 }
-                pol_geo_lookup(&cl.addr, &geo);
-                cl.geo = &geo;
-                printf("location: asn=%u country=%s continent=%s\n", geo.asn,
-                       geo.country[0] ? geo.country : "unknown",
+            }
+            if (pol_geo_built())
+                pol_geo_configure_sources(&cfg, NULL);
+            if ((country_db || asn_db || bgp_dir) && pol_geo_missing()) {
+                fprintf(stderr, "a location database did not open\n");
+                return 1;
+            }
+            int looked = cl.addr.family && pol_geo_configured();
+            if (looked)
+                pol_geo_place(&cl.addr, &geo);
+            if (country)
+                safe_strcpy(geo.country, country, sizeof(geo.country));
+            if (continent)
+                safe_strcpy(geo.continent, continent, sizeof(geo.continent));
+            cl.geo = &geo;
+            pol_geo_client_init(&given.sources, &cl.addr);
+            cl.route = given_route;
+            cl.route_ctx = &given;
+            if (looked) {
+                pol_route_t r;
+                given_route(&given, NULL, &r);
+                printf("location: asn=%u country=%s continent=%s\n",
+                       r.norigins ? r.origin[0].asn : 0, geo.country[0] ? geo.country : "unknown",
                        geo.continent[0] ? geo.continent : "unknown");
             }
             pol_identity_t id;
@@ -396,6 +530,10 @@ int main(int argc, char **argv) {
                 printf("%s (line %u)\n", policy_action_name(v.action), v.line);
             if (v.ttl_max)
                 printf("ttl capped at %u\n", v.ttl_max);
+            /* the priority list, and any asn-source that was asked */
+            for (int k = 0; looked && k < POL_SRCS; k++)
+                if (given.sources.looked & (1u << k))
+                    print_route(&cl.addr, &given.sources.found[k]);
         }
     } else {
         usage();

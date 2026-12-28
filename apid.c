@@ -739,6 +739,7 @@ static void handle_policy(const api_req_t *rq, api_resp_t *rs) {
                          .warnings = warnings,
                          .warnlen = POLICY_WARN_MAX};
         code = 400;
+        pol_store_fill_env(&st, &env);
         policy_t *p = NULL;
         char *bundle = NULL;
         if (check) {

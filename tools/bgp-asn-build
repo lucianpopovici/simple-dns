@@ -157,14 +157,14 @@ class Vrps:
 # ── The table ────────────────────────────────────────────────────────────────
 
 def filter_routes(routes, min_peers, allow_long, vrps):
-    """[(version, value, plen, record)]. A marked prefix has an empty record: it
-    is listed, so no wider route answers for it, and nothing is known of it."""
+    """[(version, value, plen, record)]. A marked prefix's record names no AS:
+    it is listed, so no wider route answers for it, and nothing is known of it."""
     out = []
     for (version, value, plen), (marked, origins) in routes.items():
         if reserved_prefix(version, value, plen):
             continue
         if marked:
-            out.append((version, value, plen, {}))
+            out.append((version, value, plen, {"prefix_len": plen}))
             continue
         if plen > LONGEST[version] and not allow_long:
             continue
@@ -183,7 +183,8 @@ def filter_routes(routes, min_peers, allow_long, vrps):
             for up in ups:
                 if not reserved_asn(up) and up not in upstreams and len(upstreams) < MAX_UPSTREAMS:
                     upstreams.append(up)
-        record = {"autonomous_system_number": kept[0][1], "origins": listed}
+        # the tree splits wider prefixes, so the record carries the announced length
+        record = {"autonomous_system_number": kept[0][1], "origins": listed, "prefix_len": plen}
         if upstreams:
             record["upstreams"] = upstreams
         out.append((version, value, plen, record))

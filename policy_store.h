@@ -37,11 +37,20 @@ typedef struct {
     const char *const *apexes;
     int napexes;
     int have_geo;
+    /* filled by the writing functions from the configuration */
+    int check_sources;
+    pol_srclist_t priority;
+    unsigned sources;
     char *warnings;
     size_t warnlen;
 } pol_env_t;
 
 #define POL_MAX_APEXES 64
+
+/* For whoever writes or checks a version: the priority list and the sources
+ * with a database, so that asn-source, asn=, rpki= and upstream= are checked
+ * against them. Left unchecked if Valkey cannot be asked. */
+void pol_store_fill_env(const pol_store_t *s, pol_env_t *env);
 
 /* The zones dnsd serves (zone_table:* and config:zone_name) and whether its
  * default is deny, read before compiling. */

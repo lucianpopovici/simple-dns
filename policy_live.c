@@ -154,14 +154,40 @@ void pol_live_geo_preload(const char *country_path, const char *asn_path, pol_lo
     pol_geo_configure(country_path, asn_path, log);
 }
 
-/* config:policy_geo_*; a value that cannot be read leaves things as they are. */
+/* config:policy_geo_*, policy_bgp_* and policy_asn_priority. A value that
+ * cannot be read leaves things as they are; an unusable one is rejected and
+ * the current one stays. */
 static void reload_geo(void) {
-    char country[1024] = "";
-    char asn[1024] = "";
-    int c = get_setting("config:policy_geo_country_db", country, sizeof(country));
-    int a = get_setting("config:policy_geo_asn_db", asn, sizeof(asn));
-    if (c >= 0 && a >= 0)
-        pol_geo_configure(country, asn, g.cfg.log);
+    static pol_geo_cfg_t cur; /* under reload_mtx */
+    static unsigned rejected;
+    static int started;
+    if (!started) {
+        pol_geo_cfg_init(&cur);
+        started = 1;
+    }
+    pol_geo_cfg_t *next = malloc(sizeof(*next));
+    if (!next)
+        return;
+    *next = cur;
+    int readable = 1;
+    for (int k = 0; readable && k < POL_GEO_KEYS; k++) {
+        char val[POL_GEO_PATH_MAX] = "";
+        if (get_setting(pol_geo_keys[k], val, sizeof(val)) < 0) {
+            readable = 0;
+        } else if (pol_geo_cfg_set(next, k, val) != 0) {
+            if (!(rejected & (1u << k)))
+                g.cfg.log(LOG_ERR, "[policy] %s '%.60s' is not usable and ignored\n",
+                          pol_geo_keys[k], val);
+            rejected |= 1u << k;
+        } else {
+            rejected &= ~(1u << k);
+        }
+    }
+    if (readable) {
+        cur = *next;
+        pol_geo_configure_sources(&cur, g.cfg.log);
+    }
+    free(next);
 }
 
 static void reload_version(void) {
@@ -424,13 +450,15 @@ static void report_state(void) {
     struct pol_snapshot *s = snapshot_get();
     int lacks = s ? policy_uses_geo(s->p) & ~pol_geo_open() : 0;
     char now[sizeof(g.state)];
-    snprintf(now, sizeof(now), "version=%ld;refused=%ld;enabled=%d;default=%s;missing=%s",
+    int src = pol_geo_source();
+    snprintf(now, sizeof(now), "version=%ld;refused=%ld;enabled=%d;default=%s;missing=%s;source=%s",
              s ? s->version : 0, g.refused_version, atomic_load(&g.enabled),
              atomic_load(&g.deny) ? "deny" : "allow",
              lacks == (POL_GEO_COUNTRY | POL_GEO_ASN) ? "country,asn"
              : lacks == POL_GEO_COUNTRY               ? "country"
              : lacks                                  ? "asn"
-                                                      : "none");
+                                                      : "none",
+             src < 0 ? "none" : policy_source_name(src));
     snapshot_put(s);
     long long t = now_ms();
     if (!strcmp(now, g.state) && t - g.state_ms < STATE_EVERY_MS)
@@ -578,13 +606,23 @@ int pol_live_eval(const pol_client_t *c, const char *qname, uint16_t qtype, int 
         bound.binding = &binding;
     if (bound.binding)
         d->binding = *bound.binding;
-    pol_geo_t geo;
-    if (!bound.geo && policy_uses_geo(s->p)) {
-        pol_geo_lookup(&c->addr, &geo);
+    pol_geo_t geo = {0};
+    pol_geo_client_t routes;
+    routes.looked = 0;
+    routes.listed = 0;
+    if (!bound.geo && (policy_uses_geo(s->p) & POL_GEO_COUNTRY)) {
+        pol_geo_place(&c->addr, &geo);
         bound.geo = &geo;
+    }
+    if (!bound.route && (policy_uses_geo(s->p) & POL_GEO_ASN)) {
+        pol_geo_client_init(&routes, &c->addr);
+        bound.route = pol_geo_route;
+        bound.route_ctx = &routes;
     }
     c = &bound;
     policy_identify(s->p, c, &d->id);
+    if (bound.geo == &geo || routes.looked)
+        pol_geo_count(geo.country[0] || geo.continent[0] || routes.listed);
     policy_decide(s->p, &d->id, qname, qtype, &v);
     d->snap = s;
     d->action = with_default(v.action);

@@ -138,7 +138,7 @@ check("--allow-long", r.returncode == 0 and asn("l.mmdb", "77.1.0.1") == 8966, r
 r = build("m.mmdb", "--mark-asn", "3320",
           mrt("m.mrt", {"185.0.0.0/16": [[3320, 3257]],
                         "185.0.7.0/24": [([3320, 666], {"mark": 3320})]}))
-check("marked prefix is unknown", r.returncode == 0 and lookup("m.mmdb", "185.0.7.1") == {}
+check("marked prefix is unknown", r.returncode == 0 and lookup("m.mmdb", "185.0.7.1") == {"prefix_len": 24}
       and asn("m.mmdb", "185.0.8.1") == 3257, r.stderr)
 
 # the oldest table gives the time, peers add up

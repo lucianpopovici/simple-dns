@@ -47,7 +47,8 @@ def write(path, entries, database_type="Test", build_epoch=1700000000):
     """entries: [(cidr, value)]. Replaces path with a new file by renaming."""
     nodes = [[None, None]]  # a child: None, a node index, or ("data", offset)
     data = b""
-    for cidr, value in entries:
+    # wider prefixes first, so that a narrower one splits them
+    for cidr, value in sorted(entries, key=lambda e: ipaddress.ip_network(e[0]).prefixlen):
         net = ipaddress.ip_network(cidr)
         bits = int(net.network_address)
         length = net.prefixlen
@@ -62,7 +63,8 @@ def write(path, entries, database_type="Test", build_epoch=1700000000):
                 nodes[node][side] = ("data", offset)
             else:
                 if not isinstance(nodes[node][side], int):
-                    nodes.append([None, None])
+                    wider = nodes[node][side]  # its data covers both halves
+                    nodes.append([wider, wider])
                     nodes[node][side] = len(nodes) - 1
                 node = nodes[node][side]
     count = len(nodes)

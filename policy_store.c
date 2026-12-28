@@ -107,6 +107,10 @@ static int compile_parts(bundle_t *b, const pol_env_t *env, policy_t **out, char
         o.apexes = env->apexes;
         o.napexes = env->napexes;
         o.have_geo = env->have_geo;
+        if (env->check_sources) {
+            o.priority = &env->priority;
+            o.sources = env->sources;
+        }
         o.warnings = env->warnings;
         o.warnlen = env->warnlen;
     }
@@ -235,14 +239,46 @@ static int put_part(const pol_store_t *s, long ver, const part_t *p, char *manif
     return rc;
 }
 
+/* config:policy_asn_priority and the sources with a database set. An unusable
+ * list counts as unset: the daemons keep their current one. */
+/* -1 if Valkey cannot be asked. */
+static int store_sources(const pol_store_t *s, pol_srclist_t *priority, unsigned *sources) {
+    vkc_reply_t *r = malloc(sizeof(*r));
+    priority->n = 1;
+    priority->src[0] = POL_SRC_DB;
+    *sources = 0;
+    int got = r ? kv_get(s, "config:policy_asn_priority", r) : -1;
+    if (got < 0) {
+        free(r);
+        return -1;
+    }
+    pol_srclist_t list;
+    if (got == 1 && policy_srclist_parse(r->str, &list) == 0)
+        *priority = list;
+    if (kv_get(s, "config:policy_geo_asn_db", r) == 1 && r->str[0])
+        *sources |= 1u << POL_SRC_DB;
+    if (kv_get(s, "config:policy_bgp_dir", r) == 1 && r->str[0])
+        *sources |= POL_SRC_BGP;
+    free(r);
+    return 0;
+}
+
 int pol_store_geo_configured(const pol_store_t *s) {
-    static const char *const keys[] = {"config:policy_geo_country_db", "config:policy_geo_asn_db"};
+    static const char *const keys[] = {"config:policy_geo_country_db", "config:policy_geo_asn_db",
+                                       "config:policy_bgp_dir"};
     vkc_reply_t *r = malloc(sizeof(*r));
     int set = 0;
-    for (int i = 0; r && i < 2; i++)
+    for (int i = 0; r && i < 3; i++)
         set |= kv_get(s, keys[i], r) == 1 && r->str[0];
     free(r);
     return set;
+}
+
+void pol_store_fill_env(const pol_store_t *s, pol_env_t *env) {
+    if (!env->check_sources)
+        env->check_sources = store_sources(s, &env->priority, &env->sources) == 0;
+    if (!env->have_geo)
+        env->have_geo = pol_store_geo_configured(s);
 }
 
 /* A writer cannot know how a daemon was built: location rules are accepted
@@ -251,8 +287,7 @@ static pol_env_t writer_env(const pol_store_t *s, const pol_env_t *env) {
     pol_env_t out = {0};
     if (env)
         out = *env;
-    if (!out.have_geo)
-        out.have_geo = pol_store_geo_configured(s);
+    pol_store_fill_env(s, &out);
     return out;
 }
 
@@ -461,6 +496,12 @@ void pol_deny_warnings(const policy_t *p, const pol_env_t *env) {
         add_warning(env, "policy_default is deny and nothing allows anything: every client is ",
                     "refused");
         return;
+    }
+    for (int i = 0; env && env->check_sources && i < policy_count(p); i++) {
+        const char *name = policy_trusts_asn(p, i, &env->priority);
+        if (name)
+            add_warning(env, "asn= without rpki=valid lets whoever announces a prefix into policy ",
+                        name);
     }
     static const uint16_t apex_types[] = {DNS_TYPE_SOA, DNS_TYPE_NS, DNS_TYPE_DNSKEY};
     for (int a = 0; env && a < env->napexes; a++) {
