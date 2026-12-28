@@ -120,8 +120,9 @@ class Status:
 
 def build(args, extra):
     """Run bgp-asn-build. Raises Failed with its own words."""
-    p = subprocess.run([sys.executable, args.builder, *extra], capture_output=True, text=True,
-                       timeout=args.timeout)
+    root = ["--allow-root"] if args.allow_root else []
+    p = subprocess.run([sys.executable, args.builder, *root, *extra], capture_output=True,
+                       text=True, timeout=args.timeout)
     if p.returncode != 0:
         raise Failed((p.stderr.strip().splitlines() or ["the build failed"])[-1][:300])
     log(p.stdout.strip().replace("bgp-asn-build: ", ""))

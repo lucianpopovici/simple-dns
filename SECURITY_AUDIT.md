@@ -793,3 +793,26 @@ response parser)*) drives `response_opt_parse`, `response_matches_query`, and
 A+EDNS-cookie); first 60s run (≈7M execs) found no crash/leak. This closes the
 Definition-of-Done fuzz requirement for the CSA-NET-001 response-validation
 change. Remaining follow-ups above are still open.
+
+## Routing data inputs (2026-12-28, `CLAUDE-policy.md` Add 8)
+
+New untrusted inputs and what guards them:
+
+- **MRT files** (`tools/mrt.c`): every length and count is checked against the
+  record; a short or malformed record ends the run with an error, so a truncated
+  table is never published. Fuzzed (`make fuzz-mrt`).
+- **RouteViews / RIS downloads** (`tools/asnfeedd`): two fixed hosts, verified
+  TLS, no redirect to another host, collector names restricted to
+  `[a-z0-9.-]` without empty parts, limits on compressed size, unpacked size and
+  time (`make check-asnfeedd`: bad certificate, oversized, truncated, one or all
+  down).
+- **BGP session**: BIRD parses it. The template announces nothing, installs no
+  route, limits imports; `asnfeedd` publishes only while the session is up.
+- **A published file that is wrong**: the builder refuses an empty file, a lost
+  family, a change of more than 10 % and a failed `--expect`.
+
+Residual: an announcement is a claim (RFC 6811 §6); `asn=`, even with
+`rpki=valid`, is not authentication, and activation warns when it allows
+something denied by default without it. `asnfeedd` and the builder refuse or must
+not run as root (`asnfeedd` refuses; the builder relies on the operator). A
+collector or ISP that lies changes identification within the limits above.

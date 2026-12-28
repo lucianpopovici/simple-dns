@@ -36,7 +36,8 @@ def extract(data, *args):
 
 
 def build(out, *args):
-    return subprocess.run([sys.executable, BUILDER, "--extractor", EXTRACTOR, "--out", path(out),
+    cmd = [sys.executable, BUILDER, "--allow-root", "--extractor", EXTRACTOR]
+    return subprocess.run([*cmd, "--out", path(out),
                            *args], capture_output=True, text=True)
 
 

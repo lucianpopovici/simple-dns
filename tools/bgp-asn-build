@@ -362,8 +362,11 @@ def main(argv=None):
     ap.add_argument("--publish", metavar="BUILT", help="publish a finished database")
     ap.add_argument("--accept-next", action="store_true",
                     help="let the next build differ much from this one")
+    ap.add_argument("--allow-root", action="store_true", help="for tests")
     ap.add_argument("--extractor", help="bgp-rib-extract (beside this program)")
     args = ap.parse_args(argv)
+    if os.geteuid() == 0 and not args.allow_root:
+        ap.error("not as root: MRT files are untrusted binary data")
     if args.accept_next + bool(args.publish) + bool(args.inputs) != 1:
         ap.error("give input tables, or --publish, or --accept-next")
     try:

@@ -520,6 +520,81 @@ from MaxMind DB files you provide. Build with libmaxminddb
   an address resolves to.
 - `dnsd` sees the address of the resolver that asks, not of its users.
 
+### ASNs from BGP routing data
+
+`config:policy_geo_asn_db` says who holds an address. A database built from
+routing tables says who **announces** it, and adds two conditions:
+
+    policy partners
+      identify  asn=64500  rpki=valid     # announced by 64500, and authorised
+      allow     zone=partner.example.com
+
+`rpki=` is `valid`, `invalid`, `not-found` or `unknown`; `upstream=` is a direct
+upstream of the origin, as route collectors see it (use it to `filter`, not to
+allow or refuse). An announcement is a claim, and `rpki=valid` does not stop a
+forged path: protect sensitive names with `token=` or `cert=`.
+
+`config:policy_asn_priority` lists the sources in use, best first (default `db`):
+
+| Source | File in `config:policy_bgp_dir` | Kept up to date by |
+|---|---|---|
+| `live` | `live.mmdb` | `asnfeedd`, from a BGP session with the ISP's router |
+| `online` | `online.mmdb` | `asnfeedd`, from RouteViews and RIPE RIS tables |
+| `offline` | `offline.mmdb` | you |
+| `db` | `config:policy_geo_asn_db` | you (no `rpki=`, no `upstream=`) |
+
+The first source with a usable, unexpired file answers everything; sources are
+not mixed, except that `db` listed **last** also answers for addresses the one in
+use does not list. A file expires after `config:policy_bgp_live_max_age` (`6h`),
+`_online_max_age` (`48h`) or `_offline_max_age` (`0`, never). A policy can name
+its own list with `asn-source online` (each source also in the global list),
+with no fallback beyond it. The dashboard's Policy page shows the sources.
+
+**Building and publishing.** The builder and `asnfeedd` need
+`pip install -r tools/asnfeed/requirements.txt`; the reader is C
+(`make bgp-tools`). For a table you have yourself:
+
+    tools/bgp-asn-build --out /var/lib/dns-bgp/offline.mmdb \
+        [--rpki vrps.json] rib.20261228.0000      # unpacked first
+    tools/bgp-asn-build --out /var/lib/dns-bgp/offline.mmdb --text mine.txt   # "prefix asn" lines
+
+`--rpki` takes the JSON list of Routinator or rpki-client. A file that is empty,
+lost a family, changed by more than 10 % or fails an `--expect prefix=asn` is not
+published; after an intended change run `bgp-asn-build --out F --accept-next`.
+Without an RPKI file, the state is `unknown`.
+
+**`asnfeedd`** (`tools/asnfeedd`) reads the `config:policy_bgp_*` keys, keeps each
+listed source up to date and writes `stats:asnfeed:<source>:*`. Run it as its
+own user, never root or the daemons' user: it reads untrusted binary data. It
+needs write access to `config:policy_bgp_dir` (the daemons only read it) and its
+`--work-dir`, and `DNS_VALKEY_*` to reach Valkey. It may run on another host if
+you copy the finished files, by renaming them into place.
+
+| Key | Default | For |
+|---|---|---|
+| `config:policy_bgp_online_interval` | `2h` | `online` |
+| `config:policy_bgp_online_min_peers` | `3` | `online` |
+| `config:policy_bgp_collectors` | `routeviews:route-views2,ris:rrc00` | `online` |
+| `config:policy_bgp_live_interval` | `15m` | `live` |
+| `config:policy_bgp_live_min_peers` | `1` | `live` |
+| `config:policy_bgp_mrt_dir` | `/var/lib/asnfeedd/mrt` | `live` |
+| `config:policy_bgp_own_asn` | — | `live`: the AS whose mark means "distrust" |
+| `config:policy_bgp_rpki_file` | — | `live`, `online` |
+
+`online` downloads from `archive.routeviews.org` and `data.ris.ripe.net` only.
+Read the projects' terms first, RIS in particular for commercial use and
+attribution: <https://ris.ripe.net/> and <https://www.routeviews.org/>.
+
+**`live`** needs [BIRD 2](https://bird.network.cz/) holding the session; no code
+of ours speaks BGP. Copy `tools/asnfeed/bird.conf.example` and
+`import-policy.conf.example` (without the `.example`), set the addresses, AS
+numbers and password, and let `asnfeedd` run `birdc` (`--bird-socket`). BIRD
+announces nothing and installs no route. Ask the ISP for a **full table**: a
+default route alone is reported and ignored. `asnfeedd` builds only while the
+session is established and 10 minutes have passed for the table to load; when it
+drops, the last file stays until it expires. To distrust a route, mark it in the
+import policy instead of rejecting it, or the covering route's ASN applies.
+
 ### Identifying people and devices
 
 - **Address bindings** (`user=`, `device=`, `role=`): a DHCP or VPN hook records
