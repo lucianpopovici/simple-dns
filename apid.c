@@ -18,11 +18,14 @@
  *     read-only endpoint).
  *
  * Listeners, one protocol each (CLAUDE-apid-http2.md Add 3); 0 turns one off:
- *   config:http_port   (8053) HTTP/2 cleartext, prior knowledge — is_mgmt=0:
- *                      DoH, health, metrics, DDNS /update + /delete gated by
- *                      config:ddns_secret and config:ddns_allow_suffix
- *   config:http1_port  (0)    HTTP/1.0 cleartext, the same endpoints. Equal to
- *                      http_port, that port serves HTTP/1.0 only.
+ *   config:http_port   (8053) cleartext — is_mgmt=0: DoH, health, metrics,
+ *                      DDNS /update + /delete gated by config:ddns_secret and
+ *                      config:ddns_allow_suffix. HTTP/1.0 unless http1_port
+ *                      says otherwise.
+ *   config:http1_port  (= http_port)  HTTP/1.0 cleartext, the same endpoints.
+ *                      Equal to http_port, that port serves HTTP/1.0 only; 0
+ *                      or another number gives http_port HTTP/2 (prior
+ *                      knowledge).
  *   config:doh_tls_port (0)   HTTP/2 over TLS for the public: /dns-query and
  *                      /health only, no client certificate ever requested,
  *                      relayed to config:doh_backend (dnsd or resolverd)
@@ -105,7 +108,7 @@ static int g_valkey_port = 6379;
 static char g_valkey_pass[256] = "";
 static int g_http_port = 8053;
 static int g_https_port = 8443;
-static int g_http1_port = 0; /* HTTP/1.0 cleartext; off unless configured */
+static int g_http1_port = -1; /* HTTP/1.0 cleartext; unset means g_http_port */
 static relay_pool_t *g_relay_pool = NULL;
 /* The public DoH port (CLAUDE-apid-http2.md Add 4). */
 static int g_doh_tls_port = 0;
@@ -1575,8 +1578,8 @@ static int expect_h2_preface(int fd) {
             return 0;
         poll(NULL, 0, 10); /* the rest is on its way */
     }
-    static const char body[] = "this port speaks HTTP/2 (prior knowledge) only; for HTTP/1.0 set "
-                               "config:http1_port and restart apid\n";
+    static const char body[] = "this port speaks HTTP/2 (prior knowledge) only; for HTTP/1.0 "
+                               "unset config:http1_port and restart apid\n";
     char resp[320];
     int len = snprintf(resp, sizeof(resp),
                        "HTTP/1.0 505 HTTP Version Not Supported\r\nContent-Type: text/plain\r\n"
@@ -1871,8 +1874,11 @@ static int load_config(void) {
     if (load_port("config:http_port", &g_http_port) != 0 ||
         load_port("config:http1_port", &g_http1_port) != 0 ||
         load_port("config:https_port", &g_https_port) != 0 ||
-        load_port("config:doh_tls_port", &g_doh_tls_port) != 0 || check_ports() != 0 ||
-        load_doh_config() != 0)
+        load_port("config:doh_tls_port", &g_doh_tls_port) != 0)
+        return -1;
+    if (g_http1_port < 0)
+        g_http1_port = g_http_port;
+    if (check_ports() != 0 || load_doh_config() != 0)
         return -1;
     if (vk_get("config:dns_port", val, sizeof(val)) && val[0])
         g_dns_port = atoi(val);

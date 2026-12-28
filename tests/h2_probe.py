@@ -566,6 +566,19 @@ def main():
         apid.stop()
         apid = None
 
+        # unset, http1_port follows http_port; 0 makes that port HTTP/2
+        vk("del", "config:http1_port")
+        apid = Apid(binary)
+        check(apid.up(H2C) and h1(H2C, "GET", "/health")[0] == 200,
+              "http1_port unset: http_port serves HTTP/1.0")
+        apid.stop()
+        vk("set", "config:http1_port", "0")
+        apid = Apid(binary)
+        check(apid.up(H2C) and H2(H2C).request("GET", "/health")["status"] == 200
+              and h1(H2C, "GET", "/health")[0] == 505, "http1_port 0: http_port serves HTTP/2")
+        apid.stop()
+        apid = None
+
         # bad configuration refuses to start
         for key, val, names in (("config:doh_tls_port", str(TLS),
                                  ("config:doh_tls_port", "config:https_port")),

@@ -277,7 +277,7 @@ def main():
             vk("set", "config:policy_geo_country_db", "/nonexistent/country.mmdb")
         for k, v in {"policy_enabled": "1", "policy_token_key": KEY.hex(),
                      "policy_log_identity": "1", "policy_log": "all", "dns_port": str(DNSD),
-                     "dot_port": str(DOT), "dot_ask_client_cert": "1", "http_port": str(H2C),
+                     "dot_port": str(DOT), "dot_ask_client_cert": "1", "http_port": str(H2C), "http1_port": "0",
                      "https_port": str(TLS), "doh_tls_port": str(DOH),
                      "doh_resolver_port": str(RESOLVERD)}.items():
             vk("set", "config:" + k, v)

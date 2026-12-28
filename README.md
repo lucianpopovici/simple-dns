@@ -47,7 +47,7 @@ authoritative answer at the delegation cut.
 | **`dnsd`** (`dns_server.c`) | Authoritative core: query resolution, DNSSEC signing, UPDATE/TSIG, AXFR/IXFR/NOTIFY, EDNS/cookies, RFC 9471 delegation referrals | `5353/udp+tcp` (DNS), `8853` (DoT), `127.0.0.1:8054` (read-only `/health`+`/metrics`) | Valkey only |
 | **`certd`** (`certd.c`) | ACME (RFC 8555, dns-01/tls-alpn-01, RFC 8737/8738, RFC 9773 ARI, RFC 8739 STAR) + EST (RFC 7030) cert issuance/renewal | — (outbound to the CA; briefly inbound on `config:acme_tls_alpn_port` during a tls-alpn-01 validation) | Valkey + CA |
 | **`mdnsd`** (`mdnsd.c`) | mDNS (RFC 6762) + DNS-SD (RFC 6763) responder, link-local | `5353` multicast on explicitly-configured interfaces | Valkey (read) |
-| **`apid`** (`apid.c`) | HTTP/2 front (HTTP/1.0 optional): DoH + management API | `8053` (h2c), `8443` (HTTPS/mTLS) | Valkey + dnsd (DoH forward) |
+| **`apid`** (`apid.c`) | DoH + management API: HTTP/2 over TLS, HTTP/1.0 cleartext | `8053` (HTTP/1.0), `8443` (HTTPS/mTLS) | Valkey + dnsd (DoH forward) |
 | **`doqd`** (`doqd.c`) | DNS-over-QUIC (RFC 9250) sidecar | `8853/udp` (opt-in via `config:doq_enabled`) | Valkey (read) + dnsd (loopback forward) |
 | **`doh3d`** (`doh3d.c`) | DNS over HTTP/3 (RFC 8484, RFC 9114) in front of `resolverd` | `8444/udp` (opt-in via `config:doh3_enabled`) | Valkey (read) + resolverd (loopback) |
 | **`eppd`** (`eppd.c`) | EPP registry front-end (RFC 5730/5734/5731/5732/5733, all phases done) | `700/tcp` (opt-in via `config:eppd_enabled`; mTLS mandatory) | Valkey only |
@@ -110,25 +110,22 @@ OpenSSL ≥ 3.0 is required. The `Makefile` derives `OSSL_INC`/`OSSL_LIB` via
 
 ## apid ports
 
-**Breaking change:** `apid` speaks HTTP/2 by default, and HTTP/1.0 only where
-`config:http1_port` says so. Each port speaks one protocol.
+`apid` speaks HTTP/2 over TLS and HTTP/1.0 in cleartext. Each port speaks one
+protocol.
 
 | Key | Default | Protocol | Serves | Client certificate |
 |-----|---------|----------|--------|--------------------|
 | `config:https_port` | `8443` | HTTP/2 over TLS | everything; management with a verified certificate | required if a CA is set |
-| `config:http_port` | `8053` | HTTP/2 cleartext, prior knowledge | DoH, health, metrics, DDNS | none |
-| `config:http1_port` | `0` (off) | HTTP/1.0 cleartext | same as `http_port` | none |
+| `config:http_port` | `8053` | HTTP/1.0 cleartext (see `http1_port`) | DoH, health, metrics, DDNS | none |
+| `config:http1_port` | same as `http_port` | HTTP/1.0 cleartext | same as `http_port` | none |
 | `config:doh_tls_port` | `0` (off) | HTTP/2 over TLS | `/dns-query`, `/health` only | never requested |
 
-HTTP/1.0 clients of port 8053 (DDNS updates from routers and scripts, Prometheus
-scrapes of `/metrics`, health probes of `/health`) get `505` after an upgrade.
-To keep them working:
+For cleartext HTTP/2 (prior knowledge), for example behind a reverse proxy, set
+`config:http1_port` and restart `apid`: `0` turns port 8053 into HTTP/2, and
+another number serves HTTP/1.0 there while 8053 speaks HTTP/2.
 
-    valkey-cli SET config:http1_port 8053
-    # then restart apid
-
-That port then serves HTTP/1.0 only. Management over HTTP/1.0 is not possible:
-it needs HTTPS. TLS clients must offer ALPN `h2`.
+**Breaking change:** the TLS port speaks only HTTP/2, so clients must offer ALPN
+`h2`. Management is not possible over HTTP/1.0: it needs HTTPS.
 
 ### Public DoH
 
@@ -345,7 +342,7 @@ The full schema is in the `dns_server.c` header comment; the most-edited keys:
 | `config:<d>_privdrop_user` / `config:<d>_privdrop_group` / `config:<d>_chroot_dir` / `config:<d>_isolation_mode` / `config:<d>_seccomp_mode` for `<d>` = `apid`, `certd`, `mdnsd`, `doqd` | Each sidecar's own `libsandbox` settings (CSA-SBX-002; env `APID_*` / `CERTD_*` / `MDNSD_*` / `DOQD_*` with suffixes `USER` / `GROUP` / `CHROOT` / `ISOLATION` / `SECCOMP`). Applied after the listeners bind, before any thread starts. Started as root, each drops to the privdrop user (default `nobody`); `certd` keeps `CAP_NET_BIND_SERVICE` only, for the on-demand tls-alpn-01 listener on port 443. seccomp defaults to `audit` for these four: check the audit log, then set `enforce`. A chroot is opt-in; `certd`'s must carry `resolv.conf`, `nsswitch.conf` and the CA bundle. |
 | `config:stale_cache_size` / `config:stale_refresh_sample` | dnsd's RFC 8767 serve-stale copy (PERF-007): zone/ddns/srp reads are copied into an in-process table (default 4096 entries, 0 = off; read at boot) on ~1 in `stale_refresh_sample` reads (default 16), and served while Valkey is unreachable. A key Valkey reports missing, or that changes, is dropped from it. dnsd no longer writes `stale:*` keys to Valkey; old ones expire on their own (7-day TTL). |
 | `config:apid_max_conns` | Concurrent connections `apid` serves (default 128; CSA-DOS-003). Each connection gets its own thread; past the cap a new connection is closed at once. HTTP/2 connections stay open (until 30 s idle), so raise this for many DoH clients. |
-| `config:http_port` / `config:https_port` / `config:http1_port` | `apid`'s ports, see "apid ports". `0` turns one off; anything else than `0` or a port number stops startup, as does giving two of them the same number (except `http1_port` = `http_port`). A change needs a restart of `apid`. |
+| `config:http_port` / `config:https_port` / `config:http1_port` | `apid`'s ports, see "apid ports". `0` turns one off; anything else than `0` or a port number stops startup, as does giving two of them the same number (except `http1_port` = `http_port`, the default when unset). A change needs a restart of `apid`. |
 | `config:eppd_registrar_pw:<clID>` / `config:eppd_registrar_cert:<clID>` | EPP registrar credentials (CSA-CRYPTO-001). Store the password as the PBKDF2-SHA256 string printed by `echo 'password' \| eppd --hash-password`; a plaintext value still works but logs a warning on every login. The optional `registrar_cert` value is the SHA-256 fingerprint of that registrar's client certificate (`openssl x509 -noout -fingerprint -sha256`); when set, the clID can only log in over that certificate. Five failed logins lock the clID out for 1 s, doubling up to 300 s. |
 | `resolverd --allow <list>` (env `RESOLVERD_ALLOW`) | Client ACL for `resolverd` (CSA-AUTH-007): comma-separated IPv4/IPv6 prefixes; anyone else gets REFUSED over UDP, TCP and DoT. Default `127.0.0.0/8, ::1, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, fc00::/7`. `--no-dnssec` now really turns validation off and `--no-mdns` skips the mDNS attempt for `.local`. A relay on loopback may name its client in a PROXY v2 header (UDP and TCP, not DoT); the ACL then judges that client, and a header naming no address is refused. Any loopback process can send one, so do not put a proxy in front of `resolverd` that passes client bytes through from loopback: its clients could claim any address. |
 | `config:mdns_enabled` / `config:mdns_interfaces` | Enable `mdnsd` and its interface allowlist (`"all"` or a comma-separated list; it refuses to start unset). |

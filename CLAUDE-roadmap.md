@@ -550,9 +550,8 @@ earlier; nothing before step 10 waits for it.
 **Release notes these steps require** (breaking for operators):
 
 - `doqd` needs OpenSSL 4.0 (step 1).
-- HTTP/1.0 is off by default in `apid`: DDNS clients, Prometheus and health
-  probes on port 8053 stop working until `config:http1_port` is set, for example
-  to 8053 (step 4). HTTPS is HTTP/2 only.
+- `apid`'s HTTPS port is HTTP/2 only (step 4). Port 8053 still speaks HTTP/1.0;
+  `config:http1_port 0` makes it cleartext HTTP/2.
 - All name servers of a zone need the same policy, and a daemon from before step 7
   ignores policy and answers everyone (step 7).
 

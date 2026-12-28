@@ -388,7 +388,8 @@ authoritative zone.
 
 - **Done (migration Step 4):** `apid.c`. Instead of nginx/envoy the project
   uses a small in-house front (decision recorded in `specs/CLAUDE-migration.md`).
-  `apid` terminates HTTP/2 (and, on `config:http1_port` only, HTTP/1.0;
+  `apid` terminates HTTP/2 over TLS and HTTP/1.0 in cleartext (cleartext
+  HTTP/2 when `config:http1_port` moves HTTP/1.0 away;
   `CLAUDE-apid-http2.md`): `apid.c` holds the endpoints and their
   authorisation once, `apid_req.c` the version-independent request rules
   (fuzzed, `make fuzz-apid-h2`), `apid_h2.c` the nghttp2 loop, `relay_pool.c`
