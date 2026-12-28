@@ -861,3 +861,12 @@ Query threads use `EVP_PKEY` pointers without a reference while
 production build crashed in 6 of 6 runs with 8 clients asking for DNSKEY and CDS,
 3 of them during the first ordinary ZSK rollover. A client can supply the queries;
 the reload needs a key change or a rollover. Fix 2.
+
+#### CSA-CONC-004 — resolverd reads a cache entry after giving it to the cache  [High] [Fixed 2026-12-28]
+
+`cache_insert` owns the entry from the moment it takes it, but every caller then
+passed the same pointer to `cache_store_persist`. Another worker that missed the
+cache for the same name replaced and freed it in between. The mDNS path also freed
+an inserted entry when the reply held no `IN` answer. A client only has to ask for
+one name from several sockets. Fixed by persisting before inserting and not freeing
+after. `make check-resolverd-cache-race` crashed the old code in 3 of 3 runs.

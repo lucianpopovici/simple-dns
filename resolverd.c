@@ -3161,7 +3161,9 @@ static void cache_check_invariant_locked(const char *where) {
 
 /*
  * cache_insert — add or replace an entry.
- * Caller provides pre-built cache_entry_t (we take ownership).
+ * Caller provides pre-built cache_entry_t (we take ownership). Another thread
+ * may free it as soon as the lock is dropped, so the caller must not touch it
+ * again: persist it first.
  */
 static void cache_insert(cache_entry_t *e) {
     uint32_t bkt = cache_hash(e->qname, e->qtype);
@@ -3708,8 +3710,8 @@ static void cache_servfail(const char *qname, uint16_t qtype) {
     e->negative = 1;
     e->neg_ttl = g_cfg.servfail_cache_ttl;
     e->inserted_at = time(NULL);
-    cache_insert(e);
     cache_store_persist(e);
+    cache_insert(e);
 }
 
 /* =========================================================================
@@ -3741,8 +3743,8 @@ static void prefetch_do(const prefetch_job_t *j) {
     if (rlen >= 12 && (ntohs(((dns_hdr_t *) resp)->flags) & DNS_RCODE_MASK) != 2) {
         cache_entry_t *e = parse_response_to_entry(resp, rlen, j->qname, j->qtype);
         if (e) {
-            cache_insert(e);
             cache_store_persist(e);
+            cache_insert(e);
         }
     }
 }
@@ -3884,8 +3886,9 @@ static int dns_resolve_core(const char *qname_in, uint16_t qtype, resolve_result
             cache_entry_t *mce = parse_response_to_entry(mresp, mrlen, qname, qtype);
             if (mce && mce->nrr > 0) {
                 mce->dnssec_status = (int) DNSSEC_INSECURE; /* mDNS is not DNSSEC-signed */
-                cache_insert(mce);
                 cache_store_persist(mce);
+                cache_insert(mce);
+                mce = NULL; /* the cache's now: another thread may free it */
                 STAT_INC(g_stat_hits);
                 result->from_cache = 0;
                 result->rtt_us = MDNS_COLLECT_MS * 1000;
@@ -4013,8 +4016,8 @@ static int dns_resolve_core(const char *qname_in, uint16_t qtype, resolve_result
             cache_entry_free(ce);
             return -2; /* caller gets SERVFAIL */
         }
-        cache_insert(ce);
         cache_store_persist(ce);
+        cache_insert(ce);
     }
     /* 5. Populate result from raw response */
     int ancount = ntohs(((dns_hdr_t *) resp)->ancount);

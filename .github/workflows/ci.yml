@@ -566,6 +566,13 @@ jobs:
           make check-dashboard-csrf DASH_PY=/tmp/dashvenv/bin/python3
           make check-dashboard-throttle DASH_PY=/tmp/dashvenv/bin/python3
 
+      - name: resolverd same-name cache misses — ASan (use-after-free regression)
+        if: ${{ !cancelled() }}
+        env:
+          DNS_VALKEY_HOST: 127.0.0.1
+          DNS_VALKEY_PORT: 6379
+        run: make check-resolverd-cache-race CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
       - name: resolverd cache under concurrent load — ASan (CSA-CONC-001)
         if: ${{ !cancelled() }}
         env:
