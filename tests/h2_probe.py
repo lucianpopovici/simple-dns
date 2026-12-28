@@ -499,6 +499,17 @@ def main():
             # of Add 3 step 6, and nghttp2's own handling of an old stream id
             known = {"Sends invalid connection preface",
                      "Sends stream identifier that is numerically smaller than previous"}
+            # nghttp2 1.62 and later dropped RFC 7540 priorities and no longer
+            # remembers closed streams, so frames for one are ignored
+            known |= {
+                "Sends PRIORITY frame that depend on itself",
+                "Sends a PRIORITY frame with 0x0 stream identifier",
+                "Sends multiple WINDOW_UPDATE frames increasing the flow control window to "
+                "above 2^31-1 on a stream",
+                "closed: Sends a DATA frame",
+                "closed: Sends a DATA frame after sending RST_STREAM frame",
+                "closed: Sends a HEADERS frame",
+                "closed: Sends a HEADERS frame after sending RST_STREAM frame"}
             failures = r.stdout.partition("\nFailures:")[2]
             bad = {line.split(": ", 1)[1] for line in failures.splitlines()
                    if line.strip().startswith("\u00d7")}

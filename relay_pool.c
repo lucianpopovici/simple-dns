@@ -94,7 +94,7 @@ void relay_cq_close(relay_cq_t *cq) {
     cq_unref_locked(cq);
 }
 
-relay_result_t *relay_cq_pop(relay_cq_t *cq) {
+static relay_result_t *cq_take(relay_cq_t *cq) {
     pthread_mutex_lock(&cq->mutex);
     relay_result_t *r = cq->head;
     if (r) {
@@ -102,13 +102,21 @@ relay_result_t *relay_cq_pop(relay_cq_t *cq) {
         if (!cq->head)
             cq->tail = NULL;
         r->next = NULL;
-    } else {
-        uint64_t n;
-        ssize_t ignored = read(cq->efd, &n, sizeof(n));
-        (void) ignored; /* EAGAIN when nothing was signalled */
     }
     pthread_mutex_unlock(&cq->mutex);
     return r;
+}
+
+relay_result_t *relay_cq_pop(relay_cq_t *cq) {
+    relay_result_t *r = cq_take(cq);
+    if (r)
+        return r;
+    /* Drain the signal outside the lock, then look again: a result pushed
+     * before the read is picked up here, one pushed after it signals anew. */
+    uint64_t n;
+    ssize_t ignored = read(cq->efd, &n, sizeof(n));
+    (void) ignored; /* EAGAIN when nothing was signalled */
+    return cq_take(cq);
 }
 
 /* Hand a job's outcome to its queue and drop the job's reference. */

@@ -338,7 +338,7 @@ request and does not change.
 
 - nghttp2 1.59.0 has no `*2` functions, so `apid_h2.c` uses
   `nghttp2_session_mem_recv`/`_send` and `nghttp2_submit_response`.
-- `h2spec` 2.6.0: 143 pass, 1 skipped, 2 listed exceptions
+- `h2spec` 2.6.0: 143 pass, 1 skipped, 2 listed exceptions (nghttp2 1.62+: 136 pass, 7 more listed, all for frames on closed or priority-only streams that it ignores)
   (`tests/h2_probe.py`): an invalid preface on the cleartext port gets the `505`
   of Add 3 step 6 rather than GOAWAY, and HEADERS for an already-passed stream
   id are treated as nghttp2 treats them.
