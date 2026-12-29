@@ -87,6 +87,94 @@ int sec_vk_get(const sec_vk_t *v, const char *vk_key, char *out, size_t outsz, i
     return rc > 0 ? SEC_READ_OK : SEC_READ_BAD;
 }
 
+/* The major of schema:version; 1 if there is none yet, -1 if Valkey does not say. */
+static int schema_major(const sec_vk_t *v) {
+    vkc_reply_t *r = malloc(sizeof(*r));
+    if (!r)
+        return -1;
+    if (v->mu)
+        pthread_mutex_lock(v->mu);
+    int rc = vkc_call_to(v->c, v->host, v->port, v->pass, 1, r, 2, "GET", "schema:version");
+    if (rc < 0)
+        vkc_drop(v->c);
+    if (v->mu)
+        pthread_mutex_unlock(v->mu);
+    int major = -1;
+    if (rc == 0 && r->type == 4)
+        major = 1;
+    else if (rc == 0 && r->type == 2 && schema_version_check(r->str) >= 0)
+        major = atoi(r->str);
+    free(r);
+    return major;
+}
+
+int sec_vk_prepare(const sec_vk_t *v, const char *vk_key, const char *plain, int was_sealed,
+                   char *out, size_t outsz) {
+    if (outsz)
+        out[0] = 0;
+    if (!plain[0] && outsz)
+        return SEC_READ_OK;
+    int major = schema_major(v);
+    if (major < 0) {
+        v->log(LOG_ERR, "[secret] %s not stored: cannot read schema:version from Valkey\n", vk_key);
+        return SEC_READ_UNKNOWN;
+    }
+    if ((major >= SCHEMA_MAJOR_SEALED || was_sealed) && sec_can_seal(vk_key)) {
+        int rc = sec_seal(vk_key, plain, out, outsz);
+        if (rc == SEC_OK)
+            return SEC_READ_OK;
+        v->log(LOG_ERR, "[secret] %s not stored: cannot seal it: %s\n", vk_key, sec_strerror(rc));
+        return SEC_READ_BAD;
+    }
+    const char *why = NULL;
+    if (sec_class_of(vk_key) == SEC_NONE)
+        why = "not the name of a secret";
+    else if (was_sealed)
+        why = "it was sealed, and there is no key to seal it with";
+    else if (sec_required(vk_key))
+        why = "the key file requires it sealed, but schema:version is still 1.x";
+    else if (strncmp(plain, "enc:", 4) == 0)
+        why = "a secret cannot start with \"enc:\"";
+    else if (strlen(plain) >= outsz)
+        why = sec_strerror(SEC_E_SPACE);
+    if (why) {
+        v->log(LOG_ERR, "[secret] %s not stored: %s\n", vk_key, why);
+        return SEC_READ_BAD;
+    }
+    if (major >= SCHEMA_MAJOR_SEALED)
+        v->log(LOG_WARNING,
+               "[secret] %s is stored in plaintext: DNS_SECRETS_FILE has no key for class %s\n",
+               vk_key, sec_class_name(sec_class_of(vk_key)));
+    memcpy(out, plain, strlen(plain) + 1);
+    return SEC_READ_OK;
+}
+
+int sec_vk_set(const sec_vk_t *v, const char *vk_key, const char *plain) {
+    char *val = malloc(SEC_SEALED_MAX + 1);
+    vkc_reply_t *r = malloc(sizeof(*r));
+    int rc = SEC_READ_UNKNOWN;
+    if (val && r)
+        rc = sec_vk_prepare(v, vk_key, plain, 0, val, SEC_SEALED_MAX + 1);
+    if (rc == SEC_READ_OK) {
+        if (v->mu)
+            pthread_mutex_lock(v->mu);
+        if (vkc_call_to(v->c, v->host, v->port, v->pass, 1, r, 3, "SET", vk_key, val) != 0) {
+            vkc_drop(v->c);
+            rc = SEC_READ_UNKNOWN;
+        } else if (r->type != 0)
+            rc = SEC_READ_UNKNOWN;
+        if (v->mu)
+            pthread_mutex_unlock(v->mu);
+        if (rc != SEC_READ_OK)
+            v->log(LOG_ERR, "[secret] %s not stored: Valkey is unreachable or refuses it\n",
+                   vk_key);
+        OPENSSL_cleanse(val, strlen(val));
+    }
+    free(val);
+    free(r);
+    return rc;
+}
+
 int sec_startup(sec_log_t log) {
     char err[256] = "";
     int n = sec_load_env(err, sizeof(err));
