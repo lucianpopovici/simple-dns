@@ -23,7 +23,7 @@ devices need Adds 4 and 6, and `doh_backend=resolverd` or `doh3d`.
 
 ---
 
-## What exists today
+## What existed before this spec (@ `0460878`)
 
 The client address decides whether a client is served, never which records it
 gets: ACLs (`acl_allows`), RRL (`dns_server.c:5767`), cookies, and
@@ -67,8 +67,8 @@ The configuration is an ordered list of self-contained policies. Each has:
 - **rules**: what those clients get. The first matching rule wins.
 - **`default`**: `allow` or `deny` when no rule matches. If omitted,
   `config:policy_default` applies.
-- **`asn-source`** (Add 8, not implemented yet): which ASN data this policy uses.
-- **`only-on`** (Add 9, not implemented yet): the instances it applies to.
+- **`asn-source`** (Add 8): which ASN data this policy uses.
+- **`only-on`** (Add 9): the instances it applies to.
 
 A client gets **the first policy that identifies it**, and only that one. A client
 that no policy identifies gets `config:policy_default`.
