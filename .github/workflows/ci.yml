@@ -687,6 +687,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: make check-notify-changes CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
+      - name: Valkey settings that keep the data (ADR-007 Add 1)
+        if: ${{ !cancelled() }}
+        run: make check-store-durable CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
       - name: dns-secret — encrypt, rotate, go back
         if: ${{ !cancelled() }}
         run: make check-dns-secret CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB

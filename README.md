@@ -318,6 +318,46 @@ writes nothing (`dns_store_lost 1` in `/metrics`). Restore the data, `store:id` 
 it goes on by itself. Do not restart it before: it still has the keys in memory, for as
 long as it runs.
 
+**Valkey settings.** Valkey holds everything: zones, keys, the registry. With its
+defaults, a crash or a reboot loses the changes since the last snapshot, so put this into
+its configuration file:
+
+```
+# every change goes to a log that is replayed at the start
+appendonly yes
+# at most about a second is lost in a power failure
+appendfsync everysec
+# snapshots as well, for backups and if the log is damaged
+save 3600 1 300 100
+# if memory is full, refuse writes; do not delete records
+maxmemory-policy noeviction
+```
+
+- **On a server that already has data, do not just edit the file and restart: it would
+  start empty.** Switch it on while the server runs:
+
+  ```bash
+  valkey-cli CONFIG SET appendonly yes
+  valkey-cli INFO persistence | grep aof_   # until aof_rewrite_in_progress:0
+                                            # and aof_last_bgrewrite_status:ok
+  valkey-cli CONFIG SET appendfsync everysec
+  valkey-cli CONFIG SET save "3600 1 300 100"
+  valkey-cli CONFIG SET maxmemory-policy noeviction
+  valkey-cli CONFIG REWRITE                 # writes the settings into the file
+  ```
+- Never run a server that has replicas without persistence: if it restarts quickly it
+  comes back empty, and its replicas copy that.
+- Take `FLUSHALL` and `FLUSHDB` away from everybody, with
+  `ACL SETUSER default -flushall -flushdb`, and the same for each other user; then
+  `CONFIG REWRITE` (or `ACL SAVE` if there is an `aclfile`).
+- Snapshots and log rewrites fork: set `vm.overcommit_memory=1` and leave memory free.
+- The connections are not encrypted. Between hosts, use a VPN. Sealing (below) protects
+  the keys that pass, not the records.
+
+`dnsd` checks this every 10 seconds. It logs a warning if the log is off, the last write
+of the log or snapshot failed, or records can be evicted. `/metrics` has
+`dns_store_durable` (absent if an ACL refuses `INFO`), and the dashboard shows the reason.
+
 The full schema is in the `dns_server.c` header comment; the most-edited keys:
 
 | Key | Purpose |

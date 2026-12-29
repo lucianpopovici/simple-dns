@@ -2654,6 +2654,72 @@ static int store_ok(void) {
     return rc != 0 && !atomic_load(&g_store_lost);
 }
 
+/* Would Valkey still have the data after a restart (ADR-007 Add 1)? 1 = yes, 0 = it can
+ * lose some or all of it, -1 = it does not say (an ACL without INFO). */
+static atomic_int g_store_durable = -1;
+
+/* One field of an INFO reply; 0 = not there. */
+static int info_field(const char *info, const char *name, char *out, size_t cap) {
+    size_t nl = strlen(name);
+    for (const char *p = info; p; p = (p = strchr(p, '\n')) ? p + 1 : NULL)
+        if (strncmp(p, name, nl) == 0 && p[nl] == ':') {
+            snprintf(out, cap, "%.*s", (int) strcspn(p + nl + 1, "\r\n"), p + nl + 1);
+            return 1;
+        }
+    return 0;
+}
+
+/* Runs in store_watch_thread only. Logs what has changed since the last time. */
+static void store_durable_check(void) {
+    static vkc_reply_t r;
+    static char said[512] = "";
+    static const char *const sections[] = {"persistence", "memory"};
+    char aof[8] = "", wr[8] = "ok", rdb[8] = "ok", max[24] = "0", pol[32] = "", why[512] = "";
+    int known = 1;
+    for (int i = 0; i < 2 && known; i++) {
+        pthread_mutex_lock(&g_vk_mutex);
+        int rc = vkc_call_to(&vk, g_valkey_host, g_valkey_port, g_valkey_pass, 1, &r, 2, "INFO",
+                             sections[i]);
+        pthread_mutex_unlock(&g_vk_mutex);
+        if (rc < 0)
+            return; /* unreachable: nothing new */
+        if (r.type != 2) {
+            known = 0;
+        } else if (i == 0) {
+            known = info_field(r.str, "aof_enabled", aof, sizeof(aof));
+            info_field(r.str, "aof_last_write_status", wr, sizeof(wr));
+            info_field(r.str, "rdb_last_bgsave_status", rdb, sizeof(rdb));
+        } else {
+            known = info_field(r.str, "maxmemory_policy", pol, sizeof(pol));
+            info_field(r.str, "maxmemory", max, sizeof(max));
+        }
+    }
+    if (known)
+        snprintf(why, sizeof(why), "%s%s%s%s",
+                 strcmp(aof, "1") != 0 ? " AOF is off (appendonly no): a restart loses the last "
+                                         "changes, or everything;"
+                                       : "",
+                 strcmp(wr, "ok") != 0 ? " its last AOF write failed;" : "",
+                 strcmp(rdb, "ok") != 0 ? " its last RDB save failed;" : "",
+                 strcmp(max, "0") != 0 && strcmp(pol, "noeviction") != 0
+                     ? " it deletes records when memory is full (maxmemory-policy);"
+                     : "");
+    else
+        safe_strcpy(why, "?", sizeof(why));
+    atomic_store(&g_store_durable, known ? !why[0] : -1);
+    if (strcmp(why, said) == 0)
+        return;
+    if (!known)
+        dns_log(LOG_NOTICE, "[Store] cannot tell whether Valkey keeps the data over a restart: "
+                            "INFO is refused\n");
+    else if (why[0])
+        dns_log(LOG_WARNING, "[Store] Valkey can lose data:%s see README, \"Valkey settings\"\n",
+                why);
+    else
+        dns_log(LOG_NOTICE, "[Store] Valkey keeps the data over a restart again\n");
+    safe_strcpy(said, why, sizeof(said));
+}
+
 /* At startup, before anything is read or written: 0, or -1 = do not start. */
 static int store_open(void) {
     const char *want = getenv("DNS_STORE_ID");
@@ -4022,7 +4088,9 @@ static void keyspace_fd_set(int fd) {
  * back, everything is read again, as after a lost connection. */
 static void *store_watch_thread(void *arg) {
     (void) arg;
-    for (;;) {
+    for (unsigned n = 0;; n++) {
+        if (n % 10 == 0)
+            store_durable_check();
         sleep(1);
         int lost = atomic_load(&g_store_lost);
         if (store_check() == 1 && lost) {
@@ -13703,6 +13771,18 @@ static void handle_metrics(int fd) {
                       atomic_load(&g_store_lost));
     if (ln > 0 && (size_t) ln < sizeof(body) - used)
         used += (size_t) ln;
+    int durable = atomic_load(&g_store_durable);
+    ln = snprintf(body + used, sizeof(body) - used,
+                  "# HELP dns_store_durable 0 if a restart of Valkey can lose data; absent if "
+                  "Valkey does not say\n"
+                  "# TYPE dns_store_durable gauge\n");
+    if (ln > 0 && (size_t) ln < sizeof(body) - used)
+        used += (size_t) ln;
+    if (durable >= 0) {
+        ln = snprintf(body + used, sizeof(body) - used, "dns_store_durable %d\n", durable);
+        if (ln > 0 && (size_t) ln < sizeof(body) - used)
+            used += (size_t) ln;
+    }
     ln = snprintf(body + used, sizeof(body) - used,
                   "# HELP dns_xfr_skipped_records Records of the primary that could not be stored\n"
                   "# TYPE dns_xfr_skipped_records gauge\n");
@@ -14458,7 +14538,7 @@ int main(int argc, char **argv) {
             dns_log(LOG_ERR, "[Reload] Failed to start keyspace watcher\n");
     }
     pthread_t stid;
-    if (g_store_id[0] && pthread_create(&stid, NULL, store_watch_thread, NULL) == 0)
+    if (pthread_create(&stid, NULL, store_watch_thread, NULL) == 0)
         pthread_detach(stid);
     if (g_rcache) {
         pthread_t rcid;

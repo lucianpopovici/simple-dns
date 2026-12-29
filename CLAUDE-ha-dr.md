@@ -9,7 +9,7 @@ Fixes 1–3 do not depend on them.**
 | Fix 1 | A write that failed is reported as failed (CSA-DATA-001) | dnsd, apid, eppd, certd | **Done** 2026-12-29 (`make check-write-failure`) |
 | Fix 2 | An emptied Valkey is not an empty zone, nor a reason for new keys (CSA-KEY-002) | dnsd, libdnswire, certd, eppd, apid | **Done** 2026-12-29 (`make check-store-lost`) |
 | Fix 3 | A secondary gets every record, whole (CSA-PROTO-007) | dnsd, certd | **Done** 2026-12-29 (`make check-xfr-types`) |
-| Add 1 | Valkey configuration for durability, and a check of it | docs, dashboard, dnsd | Specced |
+| Add 1 | Valkey configuration for durability, and a check of it | docs, dashboard, dnsd | **Done** 2026-12-30 (`make check-store-durable`) |
 | Add 2 | `tools/dns-backup`: take, check, restore | tools | Specced |
 | Add 3 | A zone serial never goes back | dnsd | Specced |
 | Add 4 | DNSSEC keys reach the secondaries | tools | Specced |
@@ -290,9 +290,12 @@ Into `README.md`, with the reasons:
 ```
 appendonly yes
 appendfsync everysec
-save 3600 1 300 100            # RDB as well: AOF problems, faster restart
-maxmemory-policy noeviction    # an evicted key is a lost record
-rename-command FLUSHALL ""     # or deny it to every user by ACL
+# RDB as well: AOF problems, faster restart
+save 3600 1 300 100
+# an evicted key is a lost record
+maxmemory-policy noeviction
+# or deny it to every user by ACL
+rename-command FLUSHALL ""
 rename-command FLUSHDB ""
 ```
 
@@ -309,6 +312,12 @@ rename-command FLUSHDB ""
 hour. It warns if AOF is off, the last AOF write or RDB save failed, or keys can be
 evicted. `/metrics`: `dns_store_durable 0|1`. The dashboard shows the same, with the age
 of the last backup. A refusal by ACL is reported as "unknown", not as a fault.
+
+**As implemented:** `INFO memory` has the policy, so `CONFIG` is not needed. `dnsd` asks
+every 10 seconds, not hourly: a failed write should not wait. Eviction counts only if
+`maxmemory` is set. The README takes `FLUSHALL` away by ACL, which can be done on a
+running server. The age of the last backup comes with Add 2, which writes it. Not
+detectable: AOF switched on without `CONFIG REWRITE` (the next start is empty).
 
 ---
 
