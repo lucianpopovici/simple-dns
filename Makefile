@@ -2661,6 +2661,7 @@ check-xfr-client: $(BIN_DEBUG)
 	 $$VC set zone_table:$$Z "ns1.$$Z|hostmaster.$$Z|1|3600|900|604800|300|127.0.0.1|" >/dev/null; \
 	 for k in $$($$VC --scan --pattern "zone:$$Z:*"); do $$VC del "$$k" >/dev/null; done; \
 	 $$VC set config:zone_role secondary >/dev/null;                                   \
+	 $$VC set zone:example.local:A:kept.example.local "300|192.168.1.99" >/dev/null;   \
 	 $$VC set config:primary_host 127.0.0.1 >/dev/null;                                \
 	 $$VC set config:primary_port $$P >/dev/null;                                      \
 	 $$VC set config:primary_tls 0 >/dev/null;                                         \
@@ -2670,20 +2671,20 @@ check-xfr-client: $(BIN_DEBUG)
 	 TX=$$(dig +short +nocookie @127.0.0.1 -p $(TPORT) info.$$Z TXT +time=2 +tries=1);     \
 	 CN=$$(dig +short +nocookie @127.0.0.1 -p $(TPORT) alias.$$Z CNAME +time=2 +tries=1);  \
 	 SOA=$$(dig +short +nocookie @127.0.0.1 -p $(TPORT) $$Z SOA +time=2 +tries=1 | awk '{print $$3}'); \
-	 KEEP=$$(dig +short +nocookie @127.0.0.1 -p $(TPORT) www.example.local A +time=2 +tries=1); \
+	 KEEP=$$(dig +short +nocookie @127.0.0.1 -p $(TPORT) kept.example.local A +time=2 +tries=1); \
 	 kill $$DNS $$M 2>/dev/null || true;                                               \
-	 $$VC del zone_table:$$Z config:primary_host config:primary_port config:primary_tls config:zone:$$Z:serial >/dev/null; \
+	 $$VC del zone_table:$$Z config:primary_host config:primary_port config:primary_tls config:zone:$$Z:serial zone:example.local:A:kept.example.local >/dev/null; \
 	 for k in $$($$VC --scan --pattern "zone:$$Z:*") $$($$VC --scan --pattern "dnssec:$$Z:*"); do $$VC del "$$k" >/dev/null; done; \
 	 if [ -n "$$SAVE_ROLE" ]; then $$VC set config:zone_role "$$SAVE_ROLE" >/dev/null; else $$VC del config:zone_role >/dev/null; fi; \
 	 if [ -n "$$SAVE_PH" ]; then $$VC set config:primary_host "$$SAVE_PH" >/dev/null; fi; \
 	 if [ -n "$$SAVE_PP" ]; then $$VC set config:primary_port "$$SAVE_PP" >/dev/null; fi; \
 	 if [ -n "$$SAVE_PT" ]; then $$VC set config:primary_tls "$$SAVE_PT" >/dev/null; fi; \
-	 echo "  pulled: wwwA=[$$A] TXT=[$$TX] CNAME=[$$CN] serial=$$SOA | untouched: www.example.local=[$$KEEP]"; \
+	 echo "  pulled: wwwA=[$$A] TXT=[$$TX] CNAME=[$$CN] serial=$$SOA | untouched: kept.example.local=[$$KEEP]"; \
 	 (echo "$$A" | grep -q "10.10.0.1") && (echo "$$A" | grep -q "10.10.0.2") || { echo "  FAIL  multi-IP A not transferred"; exit 1; }; \
 	 test "$$TX" = '"hello-xfr"' || { echo "  FAIL  TXT not transferred"; exit 1; }; \
 	 test "$$CN" = "www.$$Z." || { echo "  FAIL  CNAME not transferred"; exit 1; }; \
 	 test "$$SOA" = "424242" || { echo "  FAIL  master serial not adopted (got $$SOA)"; exit 1; }; \
-	 test "$$KEEP" = "192.168.1.10" || { echo "  FAIL  a failed pull clobbered example.local ($$KEEP)"; exit 1; }; \
+	 test "$$KEEP" = "192.168.1.99" || { echo "  FAIL  a failed pull clobbered example.local ($$KEEP)"; exit 1; }; \
 	 echo "  OK  secondary pulled the zone (records + serial); other zones left intact"
 
 # Secondary-role guards (hidden-master plan Gap 2/7/8). With

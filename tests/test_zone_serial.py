@@ -10,8 +10,10 @@ import os
 import shutil
 import sys
 
+import dns.exception
 import dns.message
 import dns.query
+import dns.rcode
 
 import dnssec_keys as K
 from dnssec_keys import A, B, PORT, check, until
@@ -68,6 +70,97 @@ def primary(exe, v, log):
     check(soa(A) == 701, "  and a reload does not take it back", soa(A))
     check(soa(B) == 5 and "%s: serial 5 is behind the 2026122901" % B in d.text(),
           "a counter behind its zone_table entry is left alone and reported")
+    d.stop()
+
+
+def journal(exe, v, log):
+    """A diff must not jump over a change that another daemon made."""
+    print("  -- changes by several daemons")
+    v.setup(update_unsigned_allow="127.0.0.1")
+    d = K.Dnsd(exe, log)
+    for i in range(20):
+        v("CLIENT", "KILL", "TYPE", "pubsub")  # dnsd has not heard of the next change yet
+        v("SET", "zone:%s:A:api%d.%s" % (A, i, A), "300|192.0.2.1")
+        v("INCR", "config:zone_serial")
+        update(A, "ddns%d.%s. 300 IN A 192.0.2.7" % (i, A))
+    keys = v("KEYS", "*ixfr*")
+    steps = [x.split("|")[:2] for k in keys for x in v("LRANGE", k, 0, -1)]
+    check(len(steps) == 20 and all(int(t) == int(f) + 1 for f, t in steps),
+          "each diff covers its own change only", steps[:3])
+    d.stop()
+
+
+def rcode(name, port=PORT, rdtype="A"):
+    try:
+        r = dns.query.udp(dns.message.make_query(name, rdtype, use_edns=0), "127.0.0.1", port=port,
+                          timeout=3)
+    except (OSError, dns.exception.DNSException):  # not up yet
+        return "no answer", []
+    return dns.rcode.to_text(r.rcode()), [o.code for o in r.options if o.otype == 15]
+
+
+def unloaded(exe, v, v2, log):
+    """A secondary without a copy of a zone has no answers, not negative ones."""
+    print("  -- secondary that has not loaded a zone")
+    not_ready, new = ("SERVFAIL", [14]), "new.test"
+    v.setup(zone_role="secondary", primary_host="127.0.0.1", primary_port=PORT2, primary_tls=0,
+            soa_refresh=1, soa_retry=1, zonemd=1)
+    for k in v("KEYS", "zone:*"):
+        v("DEL", k)
+    v("SET", "zone:%s:TLSA:_853._tcp.%s" % (A, A), "300|3|1|1|" + 32 * "ab")  # dnsd's own, not a copy
+    d = K.Dnsd(exe, log, wait=False)
+    check(until(lambda: "no copy of this zone yet" in d.text(), 10), "the log says so")
+    got = [rcode(A, rdtype="SOA"), rcode("h1." + A), rcode("nope." + A)]
+    check(got == [not_ready] * 3, "SERVFAIL (not ready) for every name", got)
+    try:
+        n = len(list(dns.query.xfr("127.0.0.1", A, port=PORT, lifetime=5, relativize=False)))
+    except Exception as e:  # refused, in whatever way dnspython reports it
+        n = "%s: %s" % (type(e).__name__, e)
+    check(not isinstance(n, int), "it does not hand on an empty zone", n)
+
+    v2.setup(update_unsigned_allow="127.0.0.1")
+    v2("SET", "config:metrics_port", PORT2 + 1)
+    v2("SET", "config:dot_port", PORT2 + 2)
+    v2("SET", "zone_table:" + new, TABLE % (new, new, 7))
+    v2("SET", "zone:%s:A:h1.%s" % (new, new), "300|192.0.2.1")
+    for i in range(400):
+        v2("SET", "zone:%s:A:h%d.%s" % (A, i, A), "300|192.0.2.1")
+    p = K.Dnsd(exe, log + "2", PORT2, PORT2 + 1, DNS_VALKEY_PORT=str(VPORT2))
+    check(until(lambda: addr("h1." + A), 10), "it answers once the primary can be reached")
+    check(rcode("nope." + A)[0] == "NXDOMAIN", "  and then says what does not exist")
+
+    seen = set()
+    v("SET", "zone_table:" + new, TABLE % (new, new, 7))
+    check(until(lambda: seen.add(rcode("h1." + new)[0]) or addr("h1." + new), 10, 0.01),
+          "a zone added at run time is loaded at once")
+    check("NXDOMAIN" not in seen, "  and never seems empty", seen)
+
+    # a full transfer over a zone in use
+    v("SET", "xfr:%s:serial" % A, "partial")
+    n = d.text().count("AXFR from")
+    seen = set()
+    update(A, "again.%s. 300 IN A 192.0.2.9" % A, PORT2)
+    until(lambda: seen.add(rcode("h1." + A)[0]) or d.text().count("AXFR from") > n, 10, 0)
+    check(seen == {"NOERROR"} and until(lambda: addr("again." + A), 5),
+          "a full transfer leaves no gap in the answers", seen)
+    v2("DEL", "zone:%s:A:h1.%s" % (A, A))
+    v2("INCR", "config:zone_serial")
+    check(until(lambda: rcode("h1." + A)[0] == "NXDOMAIN", 10), "  and drops what is gone")
+
+    p.stop()
+    d.stop()
+    d = K.Dnsd(exe, log)
+    check(addr("again." + A) == ["192.0.2.9"], "a restart without the primary answers from the copy")
+    d.stop()
+    v("DEL", "xfr:%s:serial" % A)
+    d = K.Dnsd(exe, log)
+    check(addr("again." + A) == ["192.0.2.9"], "  also from one that an older dnsd left")
+    d.stop()
+    v("SET", "xfr:%s:serial" % A, "loading")
+    d = K.Dnsd(exe, log, wait=False)
+    check(until(lambda: rcode("again." + A) == not_ready, 10), "  but not from an unfinished first one")
+    v("SET", "config:zone_role", "primary")
+    check(until(lambda: rcode("again." + A)[0] == "NOERROR", 10), "made the primary, it answers")
     d.stop()
 
 
@@ -131,6 +224,8 @@ def main():
         primary(exe, v, log)
         v2 = K.Valkey(VPORT2)
         secondary(exe, v, v2, log)
+        journal(exe, v, log)
+        unloaded(exe, v, v2, log)
     finally:
         for p in K.running:
             if p.poll() is None:

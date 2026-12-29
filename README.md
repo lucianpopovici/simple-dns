@@ -365,7 +365,8 @@ owning zone in the key:
 * Serial: `zone_table`'s is the initial value; `dnsd` creates the counter from it, and
   the counter is the live one from then on
 * On a secondary, `xfr:<zone>:serial` (written by `dnsd`): the serial of the last complete
-  transfer. Delete it to have the zone transferred in full at the next refresh
+  transfer. Delete it to have the zone transferred in full at the next refresh. Until a
+  first transfer has completed, the zone is answered with SERVFAIL
 * Per-zone DNSSEC keys: `dnssec:<zone>:{zsk,zsk_ed25519,ksk,ksk_ed25519}`
 * Per-zone ZSK-rollover state (written by `dnsd`): `dnssec:<zone>:zsk_created`
   (epoch the active ZSK set was created), `:zsk_rollover` (`publish|<epoch>` or

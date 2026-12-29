@@ -422,7 +422,7 @@
  * KSK signs the DNSKEY RRset.  Loaded from dnssec:<zone>:* at startup. */
 
 /* Forward declarations for helpers used before their definitions */
-static void ixfr_journal_append(const char *, uint32_t, uint32_t, char, const char *, const char *);
+static void ixfr_journal_append(const char *, uint32_t, char, const char *, const char *);
 static void notify_send(void);
 /* Wire + Valkey helpers used by early code (multi-zone, NSEC) */
 static int vk_set(const char *, const char *, uint32_t);
@@ -514,6 +514,9 @@ typedef struct {
      * timer); xfr_next_check = epoch the refresh thread should next pull. */
     time_t xfr_last_ok;
     time_t xfr_next_check;
+    /* 1 = the store holds a whole copy of the zone, possibly an old one. Until
+     * then a secondary has no answers for it, and must not say so with NXDOMAIN. */
+    atomic_int xfr_loaded;
     char axfr_allow[1024];
     char notify_targets[1024];
     /* Per-zone DNSSEC denial parameters (config:zone:<name>:*) */
@@ -549,6 +552,11 @@ typedef struct {
 static zone_entry_t g_zones[MAX_ZONES];
 static int g_zone_count = 0;
 static pthread_mutex_t g_zones_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* Guards every zone's soa_serial and timers, and g_soa_*. Taken alone or inside
+ * g_zones_mutex, never the other way round. */
+static pthread_mutex_t g_soa_mutex = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t zone_serial_now(const zone_entry_t *z);
+static void xfr_zone_added(void);
 
 /* Forward declaration: defined near the rest of the NOTIFY subsystem, but
  * needed by the KSK rollover phase transitions above it in the file. */
@@ -711,13 +719,14 @@ static int zone_upsert(const char *name, const char *mname, const char *rname, u
                        uint32_t refresh, uint32_t retry, uint32_t expire, uint32_t minimum,
                        uint32_t soa_ttl, const char *axfr_allow, const char *notify_targets) {
     pthread_mutex_lock(&g_zones_mutex);
-    int idx = -1;
+    int idx = -1, added = 0;
     for (int i = 0; i < g_zone_count; i++)
         if (strcasecmp(g_zones[i].name, name) == 0) {
             idx = i;
             break;
         }
     if (idx < 0) {
+        added = 1;
         if (g_zone_count >= MAX_ZONES) {
             pthread_mutex_unlock(&g_zones_mutex);
             return -1;
@@ -743,18 +752,22 @@ static int zone_upsert(const char *name, const char *mname, const char *rname, u
     ZU_STR(name, name);
     ZU_STR(soa_mname, mname && mname[0] ? mname : "");
     ZU_STR(soa_rname, rname && rname[0] ? rname : "");
+    pthread_mutex_lock(&g_soa_mutex);
     ZU_NUM(soa_serial, serial);
     ZU_NUM(soa_refresh, refresh);
     ZU_NUM(soa_retry, retry);
     ZU_NUM(soa_expire, expire);
     ZU_NUM(soa_minimum, minimum);
     ZU_NUM(soa_ttl, soa_ttl);
+    pthread_mutex_unlock(&g_soa_mutex);
     ZU_STR(axfr_allow, axfr_allow ? axfr_allow : "127.0.0.1");
     ZU_STR(notify_targets, notify_targets ? notify_targets : "");
     ZU_NUM(active, 1); /* (re)affirm the slot; catalog_origin is preserved across upserts */
 #undef ZU_STR
 #undef ZU_NUM
     pthread_mutex_unlock(&g_zones_mutex);
+    if (added)
+        xfr_zone_added();
     return idx;
 }
 
@@ -1561,7 +1574,6 @@ static SSL_CTX *g_dot_ctx = NULL;
 static pthread_mutex_t g_vk_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_zsk_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_tls_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t g_soa_mutex = PTHREAD_MUTEX_INITIALIZER;
 /* Query statistics (Prometheus) */
 static uint64_t g_stat_queries = 0;  /* total queries received */
 static uint64_t g_stat_noerror = 0;  /* NOERROR responses */
@@ -2552,7 +2564,7 @@ static void zones_load_from_valkey(void) {
     }
     free(zkeys);
     if (g_zone_name[0] && !primary_listed)
-        xfr_note_serial(g_zone_name, zone_serial_load(g_zone_name, g_soa_serial));
+        xfr_note_serial(g_zone_name, zone_serial_load(g_zone_name, zone_serial_now(NULL)));
 }
 /* Atomically increment and return new integer value */
 static long vk_incr(const char *key) {
@@ -2773,7 +2785,15 @@ static void config_load_from_valkey(void) {
     GU("soa_expire", g_soa_expire);
     GU("soa_minimum", g_soa_minimum);
     GU("soa_ttl", g_soa_ttl);
-    GU("zone_serial", g_soa_serial);
+    {
+        uint32_t was = zone_serial_now(NULL), now = was;
+        GU("zone_serial", now);
+        if (now != was) {
+            pthread_mutex_lock(&g_soa_mutex);
+            g_soa_serial = now;
+            pthread_mutex_unlock(&g_soa_mutex);
+        }
+    }
     G("tsig_key_name", g_tsig_key_name);
     G("nsid", g_nsid);
     GSD("error_report_agent", g_error_report_agent, "");
@@ -3019,8 +3039,16 @@ static void config_load_from_valkey(void) {
 #undef GI
 #undef GU
     dns_log(LOG_INFO, "[Config] dns:%d dot:%d http:%d https:%d zone:%s serial:%u\n", g_dns_port,
-            g_dot_port, g_http_port, g_https_port, g_zone_name, g_soa_serial);
+            g_dot_port, g_http_port, g_https_port, g_zone_name, zone_serial_now(NULL));
 }
+/* The serial `z` (NULL: the single-zone globals) is served with. */
+static uint32_t zone_serial_now(const zone_entry_t *z) {
+    pthread_mutex_lock(&g_soa_mutex);
+    uint32_t s = z ? z->soa_serial : g_soa_serial;
+    pthread_mutex_unlock(&g_soa_mutex);
+    return s;
+}
+
 /* RFC 8976 ZONEMD recompute hook — defined later (needs the record encoders +
  * SOA/DNSKEY builders). Called at the end of serial_bump so the apex ZONEMD
  * digest always reflects the just-committed zone content (§3 — recompute on
@@ -5310,8 +5338,9 @@ static void seed_primary_zone(void) {
     snprintf(mname, sizeof(mname), "ns1.%s", g_zone_name);
     snprintf(rname, sizeof(rname), "hostmaster.%s", g_zone_name);
     zone_upsert(g_zone_name, g_soa_mname[0] ? g_soa_mname : mname,
-                g_soa_rname[0] ? g_soa_rname : rname, g_soa_serial, g_soa_refresh, g_soa_retry,
-                g_soa_expire, g_soa_minimum, g_soa_ttl, g_axfr_allow, g_notify_targets);
+                g_soa_rname[0] ? g_soa_rname : rname, zone_serial_now(NULL), g_soa_refresh,
+                g_soa_retry, g_soa_expire, g_soa_minimum, g_soa_ttl, g_axfr_allow,
+                g_notify_targets);
 }
 static void zones_post_load(void) {
     pthread_mutex_lock(&g_zones_mutex);
@@ -6296,10 +6325,7 @@ static int build_soa_rdata_serial(uint8_t *rd, int rdlen, uint32_t serial) {
 static int build_soa_rdata(uint8_t *rd, int rdlen) {
     /* Emit SOA for the current request's zone (t_zone), falling back to the
      * legacy single-zone globals when no zone has been selected. */
-    pthread_mutex_lock(&g_soa_mutex);
-    uint32_t serial = t_zone ? t_zone->soa_serial : g_soa_serial;
-    pthread_mutex_unlock(&g_soa_mutex);
-    return build_soa_rdata_serial(rd, rdlen, serial);
+    return build_soa_rdata_serial(rd, rdlen, zone_serial_now(t_zone));
 }
 
 /* SOA MINIMUM field for the current zone (the RDATA value; also the legacy
@@ -6368,9 +6394,7 @@ static int dnsd_edns_opt(uint8_t *buf, int off, int blen, int is_tcp, int do_bit
     int zv_labels = t_zone ? zone_label_count(t_zone->name) : -1;
     uint32_t zv_serial = 0;
     if (t_zone) {
-        pthread_mutex_lock(&g_soa_mutex); /* writers hold it (serial_bump, serial_key_apply) */
-        zv_serial = t_zone->soa_serial;
-        pthread_mutex_unlock(&g_soa_mutex);
+        zv_serial = zone_serial_now(t_zone);
     }
     const char *report_agent = g_error_report_agent[0] ? g_error_report_agent : NULL;
     if (report_agent && t_zone && report_agent_is_subdomain_of(report_agent, t_zone->name))
@@ -7609,6 +7633,19 @@ static int pol_positive(const pol_decision_t *d) {
     return !d->not_ready && (d->action == POL_ALLOW || d->action == POL_FILTER);
 }
 
+/* Can this secondary answer for `z`? Always, for anything but a secondary that
+ * transfers its zones. */
+enum { XFR_ZONE_OK, XFR_ZONE_UNLOADED, XFR_ZONE_EXPIRED };
+static atomic_int g_xfr_running = 0; /* the zone-maintenance thread is there */
+static int xfr_zone_state(const zone_entry_t *z) {
+    if (!g_zone_secondary || !atomic_load(&g_xfr_running))
+        return XFR_ZONE_OK;
+    if (!atomic_load(&z->xfr_loaded))
+        return XFR_ZONE_UNLOADED;
+    time_t last = __atomic_load_n(&z->xfr_last_ok, __ATOMIC_RELAXED);
+    return last && time(NULL) - last > (time_t) z->soa_expire ? XFR_ZONE_EXPIRED : XFR_ZONE_OK;
+}
+
 /* Evaluate policy for one query. A secondary checks a zone's serial before it
  * transfers it, and policy does not affect transfers. */
 static void dnsd_policy_eval(const char *qname, uint16_t qtype, const client_addr_t *cip,
@@ -7808,20 +7845,18 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
             return off;
         }
     }
-    /* Secondary: a zone past its SOA expire stops answering authoritatively
-     * (RFC 1035 §4.3.5 / RFC 1996) until the next successful transfer — Gap 6. */
-    if (t_zone && g_zone_secondary && t_zone->xfr_last_ok &&
-        time(NULL) - t_zone->xfr_last_ok > (time_t) t_zone->soa_expire) {
-        dns_log(LOG_WARNING, "[XFR] %s past SOA expire (%us) — SERVFAIL\n", t_zone->name,
-                t_zone->soa_expire);
+    /* Secondary: a zone that was never loaded has no answers yet, and one past its
+     * SOA expire has none any more (RFC 1035 §4.3.5), until a transfer succeeds. */
+    int xs = t_zone ? xfr_zone_state(t_zone) : XFR_ZONE_OK;
+    if (xs != XFR_ZONE_OK) {
+        dns_log(LOG_DEBUG, "[XFR] %s %s — SERVFAIL\n", t_zone->name,
+                xs == XFR_ZONE_EXPIRED ? "is past its SOA expire" : "is not loaded yet");
         rh->flags = htons(DNS_QR | DNS_RCODE_SERVFAIL);
-        rh->qdcount = htons(1);
-        int qsec3 = after - 12 + 4;
-        if (after > 0 && 12 + qsec3 <= resp_len) {
-            memcpy(resp + 12, query + 12, (size_t) qsec3);
-            return 12 + qsec3;
-        }
-        return 12;
+        return xs == XFR_ZONE_EXPIRED
+                   ? dnsd_edns_opt(resp, off, resp_len, is_tcp, dnssec_ok, 0, &ei, cip,
+                                   EDE_INVALID_DATA, "zone expired")
+                   : dnsd_edns_opt(resp, off, resp_len, is_tcp, dnssec_ok, 0, &ei, cip,
+                                   EDE_NOT_READY, "zone not loaded yet");
     }
     /* The zone's keys cannot be read (CSA-KEY-001). Unsigned answers would look like
      * an attack to a validator; SERVFAIL sends the resolver to another server. */
@@ -8819,7 +8854,6 @@ static void auto_ptr_apply(const char *fqdn, const char *ipstr, uint32_t ttl, in
         return;
     }
     /* ADR-004: the PTR write and its serial bump commit as one atomic unit. */
-    uint32_t prev = rz->soa_serial;
     pthread_mutex_lock(&g_vk_mutex);
     if (valkey_ensure(&vk) < 0) {
         pthread_mutex_unlock(&g_vk_mutex);
@@ -8850,7 +8884,7 @@ static void auto_ptr_apply(const char *fqdn, const char *ipstr, uint32_t ttl, in
     }
     uint32_t next = serial_bump_txn_apply(rz, &out[1]);
     if (next)
-        ixfr_journal_append(rz->name, prev, next, del ? 'D' : 'A', rev, fqdn);
+        ixfr_journal_append(rz->name, next, del ? 'D' : 'A', rev, fqdn);
 }
 
 /* ==========================================================================
@@ -9439,19 +9473,17 @@ static int srp_handle_update(const uint8_t *pkt, int plen, uint8_t *resp, const 
         char k[768];
         skey(k, sizeof(k), "A", host->name);
         if (vk_get(k, ownerval, sizeof(ownerval))) {
-            uint32_t prev = t_zone->soa_serial;
             const char *dk = k;
             uint32_t next = txn_del_and_bump(t_zone, &dk, 1, host->name);
             if (next)
-                ixfr_journal_append(t_zone->name, prev, next, 'D', host->name, ownerval);
+                ixfr_journal_append(t_zone->name, next, 'D', host->name, ownerval);
         }
         skey(k, sizeof(k), "AAAA", host->name);
         if (vk_get(k, ownerval, sizeof(ownerval))) {
-            uint32_t prev = t_zone->soa_serial;
             const char *dk = k;
             uint32_t next = txn_del_and_bump(t_zone, &dk, 1, host->name);
             if (next)
-                ixfr_journal_append(t_zone->name, prev, next, 'D', host->name, ownerval);
+                ixfr_journal_append(t_zone->name, next, 'D', host->name, ownerval);
         }
         char a_ips[512], aaaa_ips[512];
         int a_len = 0, aaaa_len = 0;
@@ -9481,17 +9513,15 @@ static int srp_handle_update(const uint8_t *pkt, int plen, uint8_t *resp, const 
         }
         if (a_len > 0) {
             skey(k, sizeof(k), "A", host->name);
-            uint32_t prev = t_zone->soa_serial;
             uint32_t next = txn_set_and_bump(t_zone, k, a_ips, lease, host->name);
             if (next)
-                ixfr_journal_append(t_zone->name, prev, next, 'A', host->name, a_ips);
+                ixfr_journal_append(t_zone->name, next, 'A', host->name, a_ips);
         }
         if (aaaa_len > 0) {
             skey(k, sizeof(k), "AAAA", host->name);
-            uint32_t prev = t_zone->soa_serial;
             uint32_t next = txn_set_and_bump(t_zone, k, aaaa_ips, lease, host->name);
             if (next)
-                ixfr_journal_append(t_zone->name, prev, next, 'A', host->name, aaaa_ips);
+                ixfr_journal_append(t_zone->name, next, 'A', host->name, aaaa_ips);
         }
         skey(k, sizeof(k), "OWNER", host->name);
         vk_set(k, ownerbuf, key_lease);
@@ -9506,11 +9536,10 @@ static int srp_handle_update(const uint8_t *pkt, int plen, uint8_t *resp, const 
         char k[768];
         skey(k, sizeof(k), "SRV", svc->name);
         if (vk_get(k, ownerval, sizeof(ownerval))) {
-            uint32_t prev = t_zone->soa_serial;
             const char *dk = k;
             uint32_t next = txn_del_and_bump(t_zone, &dk, 1, svc->name);
             if (next)
-                ixfr_journal_append(t_zone->name, prev, next, 'D', svc->name, ownerval);
+                ixfr_journal_append(t_zone->name, next, 'D', svc->name, ownerval);
         }
         skey(k, sizeof(k), "TXT", svc->name);
         vk_del(k); /* TXT is a companion of SRV; not independently journaled */
@@ -9531,10 +9560,9 @@ static int srp_handle_update(const uint8_t *pkt, int plen, uint8_t *resp, const 
             snprintf(srvval, sizeof(srvval), "%u|%u|%u|%u|%s", lease, prio, weight, port, target);
             skey(k, sizeof(k), "SRV", svc->name);
             {
-                uint32_t prev = t_zone->soa_serial;
                 uint32_t next = txn_set_and_bump(t_zone, k, srvval, lease, svc->name);
                 if (next)
-                    ixfr_journal_append(t_zone->name, prev, next, 'A', svc->name, srvval);
+                    ixfr_journal_append(t_zone->name, next, 'A', svc->name, srvval);
             }
 
             const srp_rr_t *txt = srp_bucket_find(svc, DNS_TYPE_TXT, DNS_CLASS_IN);
@@ -9569,16 +9597,14 @@ static int srp_handle_update(const uint8_t *pkt, int plen, uint8_t *resp, const 
             snprintf(k, sizeof(k), "srp:%s:PTR:%s:%s", t_zone->name, disc->name, target);
             if (rr->class == DNS_CLASS_IN) {
                 /* value unused — target lives in the key */
-                uint32_t prev = t_zone->soa_serial;
                 uint32_t next = txn_set_and_bump(t_zone, k, "1", lease, disc->name);
                 if (next)
-                    ixfr_journal_append(t_zone->name, prev, next, 'A', disc->name, target);
+                    ixfr_journal_append(t_zone->name, next, 'A', disc->name, target);
             } else if (rr->class == DNS_CLASS_NONE) {
-                uint32_t prev = t_zone->soa_serial;
                 const char *dk = k;
                 uint32_t next = txn_del_and_bump(t_zone, &dk, 1, disc->name);
                 if (next)
-                    ixfr_journal_append(t_zone->name, prev, next, 'D', disc->name, target);
+                    ixfr_journal_append(t_zone->name, next, 'D', disc->name, target);
             }
         }
     }
@@ -9800,11 +9826,9 @@ static int handle_update(const uint8_t *pkt, int plen, uint8_t *resp, const clie
                     /* ADR-004: the record write and its serial bump commit as
                      * one atomic transaction — no reader can ever see one
                      * without the other. */
-                    uint32_t prev = t_zone ? t_zone->soa_serial : g_soa_serial;
                     uint32_t next = txn_set_and_bump(t_zone, k, ip, uttl ? uttl : DEFAULT_TTL, un);
                     if (next)
-                        ixfr_journal_append(t_zone ? t_zone->name : g_zone_name, prev, next, 'A',
-                                            un, ip);
+                        ixfr_journal_append(t_zone ? t_zone->name : g_zone_name, next, 'A', un, ip);
                     /* auto-PTR: retract the previous address's PTR (if the IP moved),
                      * then publish the new one. Both bump the reverse zone. */
                     if (old[0] && strcmp(old, ip) != 0)
@@ -9823,11 +9847,10 @@ static int handle_update(const uint8_t *pkt, int plen, uint8_t *resp, const clie
                 char old[INET6_ADDRSTRLEN] = "";
                 int changed = !(vk_get(k, old, sizeof(old)) && strcmp(old, ip6) == 0);
                 if (changed) {
-                    uint32_t prev = t_zone ? t_zone->soa_serial : g_soa_serial;
                     uint32_t next = txn_set_and_bump(t_zone, k, ip6, uttl ? uttl : DEFAULT_TTL, un);
                     if (next)
-                        ixfr_journal_append(t_zone ? t_zone->name : g_zone_name, prev, next, 'A',
-                                            un, ip6);
+                        ixfr_journal_append(t_zone ? t_zone->name : g_zone_name, next, 'A', un,
+                                            ip6);
                     if (old[0] && strcmp(old, ip6) != 0)
                         auto_ptr_apply(un, old, 0, 1, 1);
                     auto_ptr_apply(un, ip6, uttl, 0, 1);
@@ -9898,11 +9921,10 @@ static int handle_update(const uint8_t *pkt, int plen, uint8_t *resp, const clie
                 char old[64] = "";
                 int had = vk_get(k, old, sizeof(old)) && old[0];
                 if (had) {
-                    uint32_t prev = t_zone ? t_zone->soa_serial : g_soa_serial;
                     const char *dk = k;
                     uint32_t next = txn_del_and_bump(t_zone, &dk, 1, un);
                     if (next) {
-                        ixfr_journal_append(zn, prev, next, 'D', un, old);
+                        ixfr_journal_append(zn, next, 'D', un, old);
                         auto_ptr_apply(un, old, 0, 1, 1); /* retract the reverse PTR too */
                     }
                 } else {
@@ -9914,11 +9936,10 @@ static int handle_update(const uint8_t *pkt, int plen, uint8_t *resp, const clie
                 char old[INET6_ADDRSTRLEN] = "";
                 int had = vk_get(k, old, sizeof(old)) && old[0];
                 if (had) {
-                    uint32_t prev = t_zone ? t_zone->soa_serial : g_soa_serial;
                     const char *dk = k;
                     uint32_t next = txn_del_and_bump(t_zone, &dk, 1, un);
                     if (next) {
-                        ixfr_journal_append(zn, prev, next, 'D', un, old);
+                        ixfr_journal_append(zn, next, 'D', un, old);
                         auto_ptr_apply(un, old, 0, 1, 1);
                     }
                 } else {
@@ -9984,13 +10005,17 @@ static void ixfr_journal_key(char *out, size_t cap, const char *zone) {
     snprintf(out, cap, "ixfr:%.200s:journal", (zone && zone[0]) ? zone : g_zone_name);
 }
 
-/* Append one A/AAAA change to `zone`'s IXFR journal. */
-static void ixfr_journal_append(const char *zone, uint32_t from_serial, uint32_t to_serial, char op,
-                                const char *name, const char *value) {
+/* Append one A/AAAA change to `zone`'s IXFR journal: the change that made the
+ * serial `to_serial`. Every change by any daemon is one INCR, so it leads there
+ * from the serial just below, whatever dnsd last saw. Journaling the serial dnsd
+ * last saw instead hid the changes of other daemons in between: a secondary was
+ * sent past them. */
+static void ixfr_journal_append(const char *zone, uint32_t to_serial, char op, const char *name,
+                                const char *value) {
     char key[256];
     ixfr_journal_key(key, sizeof(key), zone);
     char entry[1024];
-    snprintf(entry, sizeof(entry), "%u|%u|%c|%s|%s", from_serial, to_serial, op, name, value);
+    snprintf(entry, sizeof(entry), "%u|%u|%c|%s|%s", to_serial - 1, to_serial, op, name, value);
     pthread_mutex_lock(&g_vk_mutex);
     if (valkey_ensure(&vk) >= 0) {
         vkc_reply_t r;
@@ -10551,7 +10576,7 @@ static void zonemd_seed_if_stale(zone_entry_t *z) {
     const char *zname = z ? z->name : g_zone_name;
     if (roll_cfg(zname, "zonemd", 0) == 0)
         return; /* not enabled for this zone */
-    uint32_t cur = z ? z->soa_serial : g_soa_serial;
+    uint32_t cur = zone_serial_now(z);
     char key[768], val[700];
     snprintf(key, sizeof(key), "zone:%s:ZONEMD:%s", zname, zname);
     if (vk_get(key, val, sizeof(val)) && val[0]) {
@@ -10863,21 +10888,24 @@ static int xfr_rdata_to_store(const uint8_t *pkt, int plen, uint16_t type, int r
 
 /* Take `serial` as the one `zone` is served with. */
 static void xfr_note_serial(const char *zone, uint32_t serial) {
-    if (strcasecmp(zone, g_zone_name) == 0) {
-        pthread_mutex_lock(&g_soa_mutex);
-        g_soa_serial = serial;
-        pthread_mutex_unlock(&g_soa_mutex);
-    }
+    zone_entry_t *z = NULL;
     pthread_mutex_lock(&g_zones_mutex);
     for (int i = 0; i < g_zone_count; i++)
         if (strcasecmp(g_zones[i].name, zone) == 0)
-            g_zones[i].soa_serial = serial;
-    pthread_mutex_unlock(&g_zones_mutex);
+            z = &g_zones[i];
+    pthread_mutex_unlock(&g_zones_mutex); /* a slot is never freed */
+    pthread_mutex_lock(&g_soa_mutex);
+    if (z)
+        z->soa_serial = serial;
+    if (strcasecmp(zone, g_zone_name) == 0)
+        g_soa_serial = serial;
+    pthread_mutex_unlock(&g_soa_mutex);
 }
 
 /* xfr:<zone>:serial records which serial the last transfer left complete in the
- * store ("partial" while one is being written). The SOA serial cannot tell: a
- * zone that was never loaded has one too, from its configuration. */
+ * store. While one is being written it is "loading" if the store had no whole copy
+ * before, else "partial". The SOA serial cannot tell: a zone that was never loaded
+ * has one too, from its configuration. */
 static int xfr_mark(const char *zone, const char *val) {
     char key[300];
     snprintf(key, sizeof(key), "xfr:%.255s:serial", zone);
@@ -10892,6 +10920,53 @@ static int xfr_holds(const char *zone, uint32_t serial) {
     return vk_get3(key, v, sizeof(v)) == 1 && strcmp(v, want) == 0;
 }
 
+/* Does the store hold a whole copy of `zone`? 1/0, -1 if Valkey cannot tell. A
+ * dnsd from before the marker left none, or "partial": then any record that a
+ * transfer can have put there counts. dnsd adds others (TLSA, ZONEMD) itself. */
+static int xfr_store_loaded(const char *zone) {
+    char key[300], v[32] = "";
+    snprintf(key, sizeof(key), "xfr:%.255s:serial", zone);
+    int rc = vk_get3(key, v, sizeof(v));
+    if (rc < 0)
+        return -1;
+    if (rc == 1 && isdigit((unsigned char) v[0]))
+        return 1;
+    if (rc == 1 && strcmp(v, "loading") == 0)
+        return 0;
+    static const char *const types[] = {"A", "AAAA", "NS", "CNAME", "DNAME", "MX", "TXT", "SRV"};
+    char pat[300], **keys = NULL;
+    int found = 0;
+    int pl = snprintf(pat, sizeof(pat), "zone:%.255s:*", zone) - 1;
+    int n = vk_list_keys_strict(pat, &keys);
+    for (int i = 0; i < n; i++) {
+        const char *type = keys[i] + pl;
+        size_t tl = strcspn(type, ":");
+        for (size_t t = 0; !found && t < sizeof(types) / sizeof(types[0]); t++)
+            found = strlen(types[t]) == tl && strncmp(type, types[t], tl) == 0;
+        free(keys[i]);
+    }
+    free(keys);
+    return n < 0 ? -1 : found;
+}
+
+static void xfr_set_loaded(const char *zone) {
+    pthread_mutex_lock(&g_zones_mutex);
+    for (int i = 0; i < g_zone_count; i++)
+        if (strcasecmp(g_zones[i].name, zone) == 0)
+            atomic_store(&g_zones[i].xfr_loaded, 1);
+    pthread_mutex_unlock(&g_zones_mutex);
+}
+
+static int xfr_is_loaded(const char *zone) {
+    int l = 0;
+    pthread_mutex_lock(&g_zones_mutex);
+    for (int i = 0; i < g_zone_count; i++)
+        if (strcasecmp(g_zones[i].name, zone) == 0)
+            l = atomic_load(&g_zones[i].xfr_loaded);
+    pthread_mutex_unlock(&g_zones_mutex);
+    return l;
+}
+
 /* The transfer is stored: adopt the master's serial (never one of our own). */
 static int xfr_commit(const char *zone, uint32_t serial) {
     char key[600], buf[16];
@@ -10900,33 +10975,30 @@ static int xfr_commit(const char *zone, uint32_t serial) {
     if (!vk_set(key, buf, 0) || !xfr_mark(zone, buf))
         return 0;
     xfr_note_serial(zone, serial);
+    xfr_set_loaded(zone);
     return 1;
 }
 
-/* Replace zone:<zone>:* with the transferred RRset (delete-then-write, grouping
- * A/AAAA by owner), then adopt the master's serial. Called only on a complete
- * transfer. Returns 0 if Valkey failed: the next pull is then a full one. */
+static int xfr_key_cmp(const void *a, const void *b) {
+    return strcmp(*(char *const *) a, *(char *const *) b);
+}
+
+/* Replace zone:<zone>:* with the transferred RRset (grouping A/AAAA by owner),
+ * then adopt the master's serial. Called only on a complete transfer. The new
+ * records are written before the ones that are gone are deleted: queries are
+ * answered meanwhile, and a name in both copies must not seem absent. Returns 0
+ * if Valkey failed: the next pull is then a full one. */
 static int xfr_apply(const char *zone, xfr_rec_t *recs, int n, uint32_t serial) {
     char pat[768];
     snprintf(pat, sizeof(pat), "zone:%.255s:*", zone);
     char **old = NULL;
     int no = vk_list_keys_strict(pat, &old);
-    if (no < 0 || !xfr_mark(zone, "partial")) {
-        for (int i = 0; i < no; i++)
-            free(old[i]);
-        free(old);
-        return 0;
-    }
-    for (int i = 0; i < no; i++)
-        vk_del(old[i]);
-    for (int i = 0; i < no; i++)
-        free(old[i]);
-    free(old);
     char *written = calloc((size_t) (n > 0 ? n : 1), 1);
-    if (!written)
-        return 0;
-    int ok = 1;
-    for (int i = 0; i < n; i++) {
+    char **new = calloc((size_t) (n > 0 ? n : 1), sizeof(*new));
+    int nn = 0;
+    int ok =
+        no >= 0 && written && new && xfr_mark(zone, xfr_is_loaded(zone) ? "partial" : "loading");
+    for (int i = 0; ok && i < n; i++) {
         if (written[i])
             continue;
         char key[900], val[1024];
@@ -10947,8 +11019,23 @@ static int xfr_apply(const char *zone, xfr_rec_t *recs, int n, uint32_t serial) 
             snprintf(val, sizeof(val), "%u|%s", recs[i].ttl, recs[i].val);
             written[i] = 1;
         }
-        ok &= vk_set(key, val, 0);
+        new[nn] = strdup(key);
+        ok = new[nn] && vk_set(key, val, 0);
+        if (new[nn])
+            nn++;
     }
+    if (ok) {
+        qsort(new, (size_t) nn, sizeof(*new), xfr_key_cmp);
+        for (int i = 0; i < no; i++)
+            if (!bsearch(&old[i], new, (size_t) nn, sizeof(*new), xfr_key_cmp))
+                vk_del(old[i]);
+    }
+    for (int i = 0; i < no; i++)
+        free(old[i]);
+    free(old);
+    for (int i = 0; i < nn; i++)
+        free(new[i]);
+    free(new);
     free(written);
     return ok && xfr_commit(zone, serial);
 }
@@ -10959,7 +11046,7 @@ static uint32_t xfr_get_serial(const char *zone) {
     pthread_mutex_lock(&g_zones_mutex);
     for (int i = 0; i < g_zone_count; i++)
         if (strcasecmp(g_zones[i].name, zone) == 0) {
-            s = g_zones[i].soa_serial;
+            s = zone_serial_now(&g_zones[i]);
             break;
         }
     pthread_mutex_unlock(&g_zones_mutex);
@@ -11530,18 +11617,49 @@ static int addr_is_primary(const client_addr_t *c) {
     return hit;
 }
 
+/* A zone was added (zone_table:* or a catalog): have the thread look at it now. */
+static void xfr_zone_added(void) {
+    pthread_mutex_lock(&g_xfr_mutex);
+    g_xfr_wake = 1;
+    pthread_cond_signal(&g_xfr_cond);
+    pthread_mutex_unlock(&g_xfr_mutex);
+}
+
+/* Find out which zones not known to be loaded are, from an earlier run. Starts
+ * their expire clock too: a secondary that can never reach its master still
+ * expires them after soa_expire. Returns how many Valkey could not tell about. */
+static int xfr_check_loaded(void) {
+    int unknown = 0;
+    for (int i = 0;; i++) {
+        char name[256];
+        int todo;
+        pthread_mutex_lock(&g_zones_mutex);
+        if (i >= g_zone_count) {
+            pthread_mutex_unlock(&g_zones_mutex);
+            return unknown;
+        }
+        zone_entry_t *z = &g_zones[i];
+        safe_strcpy(name, z->name, sizeof(name));
+        todo = !atomic_load(&z->xfr_loaded);
+        if (z->xfr_last_ok == 0)
+            __atomic_store_n(&z->xfr_last_ok, time(NULL), __ATOMIC_RELAXED);
+        pthread_mutex_unlock(&g_zones_mutex);
+        if (!todo)
+            continue;
+        int rc = xfr_store_loaded(name);
+        if (rc > 0)
+            atomic_store(&z->xfr_loaded, 1);
+        else if (rc < 0)
+            unknown++;
+    }
+}
+
+/* How long a zone without any copy waits before it asks the master again: until
+ * then it has no answers, so not the whole soa_retry. */
+#define XFR_FIRST_RETRY 60
+
 static void *xfr_refresh_thread(void *arg) {
     (void) arg;
-    /* Seed the expire clock at boot: a secondary that can never reach its master
-     * still expires the zone after soa_expire (rather than serving forever). */
-    {
-        time_t boot = time(NULL);
-        pthread_mutex_lock(&g_zones_mutex);
-        for (int i = 0; i < g_zone_count; i++)
-            if (g_zones[i].xfr_last_ok == 0)
-                g_zones[i].xfr_last_ok = boot;
-        pthread_mutex_unlock(&g_zones_mutex);
-    }
     time_t last_pass = 0;
     for (;;) {
         /* CSA-DOS-006: at most one pass per second. A NOTIFY flood only keeps
@@ -11550,6 +11668,7 @@ static void *xfr_refresh_thread(void *arg) {
         if (time(NULL) - last_pass < 1)
             sleep(1);
         last_pass = time(NULL);
+        int unknown = xfr_check_loaded();
         /* Snapshot zone names + timers; do the (slow) network pulls unlocked. */
         char names[MAX_ZONES][256];
         uint32_t refresh[MAX_ZONES], retry[MAX_ZONES];
@@ -11569,24 +11688,32 @@ static void *xfr_refresh_thread(void *arg) {
             if (due[i] != 0 && now < due[i])
                 continue; /* not yet due (0 = never checked → pull now) */
             int ok = (xfr_pull(names[i]) == 0);
+            if (!ok && !xfr_is_loaded(names[i])) {
+                if (retry[i] > XFR_FIRST_RETRY)
+                    retry[i] = XFR_FIRST_RETRY;
+                dns_log(LOG_WARNING,
+                        "[XFR] %s: no copy of this zone yet — answering SERVFAIL, next attempt in "
+                        "%us\n",
+                        names[i], retry[i]);
+            }
             time_t next = time(NULL) + (ok ? (time_t) refresh[i] : (time_t) retry[i]);
             pthread_mutex_lock(&g_zones_mutex);
             for (int j = 0; j < g_zone_count; j++)
                 if (strcasecmp(g_zones[j].name, names[i]) == 0) {
                     g_zones[j].xfr_next_check = next;
                     if (ok)
-                        g_zones[j].xfr_last_ok = time(NULL);
+                        __atomic_store_n(&g_zones[j].xfr_last_ok, time(NULL), __ATOMIC_RELAXED);
                     break;
                 }
             pthread_mutex_unlock(&g_zones_mutex);
         }
         /* Sleep until the soonest next_check (capped), or until a NOTIFY kick. */
         now = time(NULL);
-        long sleep_s = 3600;
+        long sleep_s = unknown ? 5 : 3600;
         pthread_mutex_lock(&g_zones_mutex);
         for (int i = 0; i < g_zone_count; i++) {
             long d = (long) (g_zones[i].xfr_next_check - now);
-            if (g_zones[i].xfr_next_check != 0 && d < sleep_s)
+            if (d < sleep_s) /* 0 = added, or kicked, during this pass */
                 sleep_s = d;
         }
         pthread_mutex_unlock(&g_zones_mutex);
@@ -11614,8 +11741,10 @@ static void *axfr_thread(void *arg) {
      * to t_zone.  Refuse if we are not authoritative for it. */
     zone_select(zone_for_qname(c.zone));
     const char *allow = (t_zone && t_zone->axfr_allow[0]) ? t_zone->axfr_allow : g_axfr_allow;
-    /* a zone without its keys would go out unsigned: the secondary keeps its copy */
-    if (!t_zone || t_keys->bad || g_tsig_secret_invalid || !axfr_ip_allowed(&c.addr, allow)) {
+    /* a zone without its keys would go out unsigned, and one that is not loaded
+     * would go out empty: the secondary keeps its copy */
+    if (!t_zone || t_keys->bad || g_tsig_secret_invalid || xfr_zone_state(t_zone) != XFR_ZONE_OK ||
+        !axfr_ip_allowed(&c.addr, allow)) {
         dns_log(LOG_ERR, "[AXFR] REFUSED %s for %s\n", cip, c.zone);
         /* Send REFUSED response */
         uint8_t ref[12] = {0};
@@ -11628,13 +11757,13 @@ static void *axfr_thread(void *arg) {
     const char *zname = t_zone->name;
 
     uint8_t soa_rd[512];
-    int soa_len = build_soa_rdata(soa_rd, sizeof(soa_rd));
     /* ADR-004: the serial this transfer's envelope claims — compared after
      * axfr_send_runtime() completes so a concurrent UPDATE landing mid-
      * transfer is at least visible in the log, even though each record
      * TYPE's own fetch is already a consistent snapshot (see
      * axfr_send_runtime's per-type MULTI/EXEC). */
-    uint32_t axfr_envelope_serial = t_zone->soa_serial;
+    uint32_t axfr_envelope_serial = zone_serial_now(t_zone);
+    int soa_len = build_soa_rdata_serial(soa_rd, sizeof(soa_rd), axfr_envelope_serial);
 
     /* ── IXFR path (RFC 1995) ──
      * Response framing: SOA(current), then one difference sequence per journaled
@@ -11645,10 +11774,10 @@ static void *axfr_thread(void *arg) {
     /* RFC 1982 serial arithmetic: a raw `<` mis-decides across the 2^32 wrap
      * (e.g. our serial wrapped to a small value while the client still holds a
      * large older one), needlessly forcing AXFR. serial_lt orders correctly. */
-    if (c.ixfr && c.ixfr_serial > 0 && serial_lt(c.ixfr_serial, t_zone->soa_serial)) {
+    if (c.ixfr && c.ixfr_serial > 0 && serial_lt(c.ixfr_serial, axfr_envelope_serial)) {
         char *entries[IXFR_JOURNAL_MAX];
-        int ne =
-            ixfr_journal_fetch(zname, c.ixfr_serial, t_zone->soa_serial, entries, IXFR_JOURNAL_MAX);
+        int ne = ixfr_journal_fetch(zname, c.ixfr_serial, axfr_envelope_serial, entries,
+                                    IXFR_JOURNAL_MAX);
         if (ne > 0) {
             uint8_t mb[BUF_SIZE];
             int mo;
@@ -11737,13 +11866,13 @@ static void *axfr_thread(void *arg) {
             mo = tsig_xfr_sign(mb, mo, sizeof(mb), c.query_id, ixfr_mac, &ixfr_mac_len);
             tcp_send_msg(c.fd, c.ssl, mb, mo);
             dns_log(LOG_NOTICE, "[IXFR] Sent %d changes serial %u->%u to %s\n", ne, c.ixfr_serial,
-                    t_zone->soa_serial, cip);
+                    axfr_envelope_serial, cip);
             STAT_INC(g_stat_axfr);
             goto done;
         }
         dns_log(LOG_NOTICE, "[IXFR] Serial %u not in journal, falling back to AXFR\n",
                 c.ixfr_serial);
-    } else if (c.ixfr && c.ixfr_serial == t_zone->soa_serial) {
+    } else if (c.ixfr && c.ixfr_serial == axfr_envelope_serial) {
         /* Already up to date — send just the current SOA */
         uint8_t mb[BUF_SIZE];
         compress_reset();
@@ -11765,7 +11894,7 @@ static void *axfr_thread(void *arg) {
                            t_zone->soa_minimum, soa_rd, (uint16_t) soa_len);
         mo = tsig_append(mb, mo, sizeof(mb), c.query_id, 0);
         tcp_send_msg(c.fd, c.ssl, mb, mo);
-        dns_log(LOG_NOTICE, "[IXFR] Already current serial %u for %s\n", t_zone->soa_serial, cip);
+        dns_log(LOG_NOTICE, "[IXFR] Already current serial %u for %s\n", axfr_envelope_serial, cip);
         goto done;
     }
 
@@ -11866,11 +11995,12 @@ static void *axfr_thread(void *arg) {
      * provisioning / DDNS / discovery data that the static_zone[] loop above
      * does not cover (CLAUDE-discovery.md Gap 1). */
     axfr_send_runtime(c.fd, c.ssl, c.query_id, zname, axfr_mac, &axfr_mac_len);
-    if (t_zone->soa_serial != axfr_envelope_serial)
+    uint32_t now_serial = zone_serial_now(t_zone);
+    if (now_serial != axfr_envelope_serial)
         dns_log(LOG_WARNING,
                 "[AXFR] %s: serial changed during transfer (%u -> %u) — a secondary will "
                 "reconverge via its next refresh/IXFR\n",
-                zname, axfr_envelope_serial, t_zone->soa_serial);
+                zname, axfr_envelope_serial, now_serial);
 
     /* Send DNSKEY records */
     {
@@ -12314,12 +12444,11 @@ static void ddns_replay_expiry(const ddns_lease_t *l, char *zname_out, size_t zc
     pthread_mutex_unlock(&g_zones_mutex);
     if (!z)
         return; /* zone gone (deprovisioned) — nothing to replicate */
-    uint32_t prev = z->soa_serial;
     uint32_t next = serial_bump(z);
-    ixfr_journal_append(z->name, prev, next, 'D', name, l->val ? l->val : "");
+    ixfr_journal_append(z->name, next, 'D', name, l->val ? l->val : "");
     safe_strcpy(zname_out, z->name, zcap);
-    dns_log(LOG_NOTICE, "[DDNS] lease expired: %s %s %s — serial %u->%u\n", zone, type, name, prev,
-            next);
+    dns_log(LOG_NOTICE, "[DDNS] lease expired: %s %s %s — serial %u->%u\n", zone, type, name,
+            next - 1, next);
 }
 
 /* ==========================================================================
@@ -12626,12 +12755,11 @@ static void srp_replay_expiry(const srp_lease_t *l, char *zname_out, size_t zcap
     pthread_mutex_unlock(&g_zones_mutex);
     if (!z)
         return;
-    uint32_t prev = z->soa_serial;
     uint32_t next = serial_bump(z);
-    ixfr_journal_append(z->name, prev, next, 'D', name, l->val ? l->val : "");
+    ixfr_journal_append(z->name, next, 'D', name, l->val ? l->val : "");
     safe_strcpy(zname_out, z->name, zcap);
-    dns_log(LOG_NOTICE, "[SRP] lease expired: %s %s %s — serial %u->%u\n", zone, type, name, prev,
-            next);
+    dns_log(LOG_NOTICE, "[SRP] lease expired: %s %s %s — serial %u->%u\n", zone, type, name,
+            next - 1, next);
 }
 
 static void *srp_sweeper_thread(void *arg) {
@@ -13265,9 +13393,9 @@ static void handle_metrics(int fd) {
              (unsigned long long) sr, (unsigned long long) ss, (unsigned long long) rd,
              (unsigned long long) rt, (unsigned long long) ax, (unsigned long long) dd,
              (unsigned long long) si, (unsigned long long) fw, (unsigned long long) ff,
-             g_soa_serial, g_rrl_enabled, (g_forward_enabled && g_forward_allow[0]) ? 1 : 0,
-             (unsigned long long) lbd, g_lb_health_enabled ? 1 : 0, (unsigned long long) tcr,
-             atomic_load(&g_tcp_conns));
+             zone_serial_now(NULL), g_rrl_enabled,
+             (g_forward_enabled && g_forward_allow[0]) ? 1 : 0, (unsigned long long) lbd,
+             g_lb_health_enabled ? 1 : 0, (unsigned long long) tcr, atomic_load(&g_tcp_conns));
     size_t used = strlen(body);
     int head = snprintf(body + used, sizeof(body) - used,
                         "# HELP dnssec_key_error Zones answering SERVFAIL: keys unreadable\n"
@@ -14101,10 +14229,13 @@ int main(int argc, char **argv) {
      * an unreachable master never blocks the server. */
     if (g_zone_secondary && g_primary_host[0]) {
         pthread_t xtid;
-        if (pthread_create(&xtid, NULL, xfr_refresh_thread, NULL) == 0)
+        xfr_check_loaded(); /* before the first query: a loaded zone must not SERVFAIL */
+        if (pthread_create(&xtid, NULL, xfr_refresh_thread, NULL) == 0) {
             pthread_detach(xtid);
-        else
+            atomic_store(&g_xfr_running, 1);
+        } else {
             dns_log(LOG_ERR, "[XFR] Failed to start transfer-client thread\n");
+        }
     }
 
     /* Spawn IPv4 UDP worker threads (workers>1) on the pre-bound REUSEPORT
