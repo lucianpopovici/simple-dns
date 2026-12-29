@@ -6,7 +6,7 @@ Fixes 1–3 do not depend on them.**
 
 | Item | Feature | Component | Status |
 |-----:|---------|-----------|--------|
-| Fix 1 | A write that failed is reported as failed (CSA-DATA-001) | dnsd, apid, eppd, certd | Specced |
+| Fix 1 | A write that failed is reported as failed (CSA-DATA-001) | dnsd, apid, eppd, certd | **Done** 2026-12-29 (`make check-write-failure`) |
 | Fix 2 | An emptied Valkey is not an empty zone, nor a reason for new keys (CSA-KEY-002) | dnsd, libdnswire, certd, eppd | Specced |
 | Fix 3 | A secondary gets every record, whole (CSA-PROTO-007) | dnsd | Specced |
 | Add 1 | Valkey configuration for durability, and a check of it | docs, dashboard, dnsd | Specced |
@@ -141,11 +141,9 @@ receipt for a domain that does not exist.
 
 **Change.**
 
-1. `handle_update`: collect all changes of a message and commit them, with one serial
-   step, in **one** `MULTI`; if it fails, answer SERVFAIL. RFC 2136 wants a change stored
+1. `handle_update`: collect all changes of a message and commit them in **one** `MULTI`; if it fails, answer SERVFAIL. RFC 2136 wants a change stored
    before the reply (§3.5) and a message applied whole (§3.7): a half-applied "delete,
-   then add" is an outage. The IXFR journal then holds several changes for one serial
-   step, which `ixfr_journal_fetch` does not expect yet.
+   then add" is an outage.
 2. SRP: the same; the lease option is sent only on success.
 3. `eppd`: store the object, the published `zone:*` keys and the serial in one
    transaction; on failure answer 2400. Log only after it.
@@ -164,6 +162,21 @@ dead address), one refusing by ACL, and a stopped one; for UPDATE (add, delete, 
 SRP, `/update`, `/zone`, `/enum/provision`, EPP create, update and transfer. None reports
 success, and afterwards the store is as before. A message with one bad change of three
 changes nothing.
+
+### Notes from the implementation
+
+- **`vkc_batch_t`** (`dns_wire.h`) is shared by `dnsd`, `eppd` and `certd`: collect, look up
+  what is pending, commit in one round trip. In `eppd` the handlers did not change:
+  `vk_set` and `vk_del` collect, and the dispatcher commits before it answers.
+- **Each replicated change keeps its own `INCR`**, all in the one transaction. An IXFR
+  journal entry so still holds one change, and older secondaries understand it.
+- **A read that failed counts too.** "No such object", "no such zone", "not bound to a
+  certificate" and a prerequisite are not decided on it: 2400, 503, SERVFAIL. Failed
+  logins during an outage no longer lock a registrar out.
+- If the connection breaks after `EXEC` was sent, the change may have been stored; it is
+  answered as failed. Repeating it is harmless.
+- **Found on the way:** the DNS-01 challenge was stored where `dnsd` does not look
+  (CSA-PROTO-008).
 
 ---
 

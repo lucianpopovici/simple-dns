@@ -2587,6 +2587,130 @@ int vkc_txn_commit(vkc_txn_t *t, vkc_reply_t *out) {
     return t->n;
 }
 
+static void batch_add(vkc_batch_t *b, char op, const char *key, const char *val, uint32_t ttl) {
+    if (b->err)
+        return;
+    if (b->n == b->cap) {
+        int cap = b->cap ? b->cap * 2 : 16;
+        vkc_op_t *ops = realloc(b->ops, (size_t) cap * sizeof(*ops));
+        if (!ops) {
+            b->err = 1;
+            return;
+        }
+        b->ops = ops;
+        b->cap = cap;
+    }
+    vkc_op_t *o = &b->ops[b->n];
+    o->op = op;
+    o->ttl = ttl;
+    o->result = 0;
+    o->key = strdup(key);
+    o->val = val ? strdup(val) : NULL;
+    b->n++; /* counted even if a strdup failed: vkc_batch_free frees the other */
+    if (!o->key || (val && !o->val))
+        b->err = 1;
+}
+void vkc_batch_set(vkc_batch_t *b, const char *key, const char *val, uint32_t ttl) {
+    batch_add(b, 'S', key, val, ttl);
+}
+void vkc_batch_del(vkc_batch_t *b, const char *key) {
+    batch_add(b, 'D', key, NULL, 0);
+}
+void vkc_batch_incr(vkc_batch_t *b, const char *key) {
+    batch_add(b, 'I', key, NULL, 0);
+}
+
+int vkc_batch_get(const vkc_batch_t *b, const char *key, char *out, size_t olen) {
+    for (int i = b->err ? -1 : b->n - 1; i >= 0; i--) {
+        const vkc_op_t *o = &b->ops[i];
+        if (o->op == 'I' || strcmp(o->key, key) != 0)
+            continue;
+        if (o->op == 'D')
+            return 0;
+        safe_strcpy(out, o->val, olen);
+        return 1;
+    }
+    return -1;
+}
+
+/* One command into buf (always checked against cap, never past it). */
+static size_t batch_cmd(char *buf, size_t pos, size_t cap, int argc, const char *const *argv) {
+    int n = snprintf(buf + pos, cap - pos, "*%d\r\n", argc);
+    for (int i = 0; n > 0 && i < argc; i++) {
+        pos += (size_t) n;
+        n = pos < cap ? snprintf(buf + pos, cap - pos, "$%zu\r\n%s\r\n", strlen(argv[i]), argv[i])
+                      : -1;
+    }
+    return n > 0 && pos + (size_t) n < cap ? pos + (size_t) n : 0;
+}
+
+/* In one buffer: many small segments would wait for each other's ACK. */
+static int batch_send(const vkc_batch_t *b, vkc_conn_t *c) {
+    size_t cap = 128;
+    for (int i = 0; i < b->n; i++)
+        cap += strlen(b->ops[i].key) + (b->ops[i].val ? strlen(b->ops[i].val) : 0) + 128;
+    char *buf = cap < INT_MAX ? malloc(cap) : NULL;
+    if (!buf)
+        return -1;
+    size_t pos = batch_cmd(buf, 0, cap, 1, (const char *const[]) {"MULTI"});
+    for (int i = 0; pos && i < b->n; i++) {
+        const vkc_op_t *o = &b->ops[i];
+        char ts[16];
+        snprintf(ts, sizeof(ts), "%u", o->ttl);
+        const char *argv[] = {o->op == 'S'   ? "SET"
+                              : o->op == 'D' ? "DEL"
+                                             : "INCR",
+                              o->key, o->val ? o->val : "", "EX", ts};
+        pos = batch_cmd(buf, pos, cap, o->op != 'S' ? 2 : o->ttl ? 5 : 3, argv);
+    }
+    if (pos)
+        pos = batch_cmd(buf, pos, cap, 1, (const char *const[]) {"EXEC"});
+    int rc = pos ? vkc_send(c, buf, (int) pos) : -1;
+    free(buf);
+    return rc;
+}
+
+int vkc_batch_commit(vkc_batch_t *b, vkc_conn_t *c, const char *host, int port, const char *pass) {
+    if (b->err)
+        return 0;
+    if (b->n == 0)
+        return 1;
+    if (vkc_ensure_to(c, host, port, pass) < 0)
+        return 0;
+    vkc_reply_t *r = malloc(sizeof(*r)); /* 64 KB */
+    if (!r)
+        return 0;
+    /* A command that is refused (read-only, no permission, no memory) is refused
+     * when it is queued, and EXEC then runs none of them. */
+    int ok = batch_send(b, c) == 0, all = 1;
+    for (int i = 0; ok && i < b->n + 1; i++) /* +OK, then +QUEUED for each */
+        ok = vkc_parse(c, r) == 0;
+    ok = ok && vkc_parse(c, r) == 0;
+    if (ok && (r->type != 5 || r->count != b->n)) {
+        all = 0; /* EXECABORT: the connection is fine */
+    } else {
+        for (int i = 0; ok && i < b->n; i++) {
+            ok = vkc_parse(c, r) == 0;
+            if (r->type == 1)
+                all = 0;
+            b->ops[i].result = r->type == 3 ? r->integer : 0;
+        }
+    }
+    free(r);
+    if (!ok)
+        vkc_drop(c);
+    return ok && all;
+}
+
+void vkc_batch_free(vkc_batch_t *b) {
+    for (int i = 0; i < b->n; i++) {
+        free(b->ops[i].key);
+        free(b->ops[i].val);
+    }
+    free(b->ops);
+    memset(b, 0, sizeof(*b));
+}
+
 /* Bounded copy identical in effect to safe_strcpy, written out longhand here
  * (rather than calling safe_strcpy) because a same-translation-unit call with
  * a small fixed dst against vkc_reply_t's large str[VKC_BUF] triggers a GCC

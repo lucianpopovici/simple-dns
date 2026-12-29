@@ -946,11 +946,19 @@ retries the first transfer at least every 60 s. Related: a zone added at run tim
 up to an hour for its first transfer, and a full transfer deleted all records before
 writing the new ones, so names were denied meanwhile. `make check-zone-serial`.
 
-#### CSA-DATA-001 — A write that failed is reported as success  [High] [Open]
+#### CSA-DATA-001 — A write that failed is reported as success  [High] [Fixed 2026-12-29]
 
-With Valkey down or read-only, `dnsd` answers an UPDATE with NOERROR and stores nothing
-(reproduced). `eppd` answers 1000 and `apid` 200 or 201 in the same case (by reading).
-`CLAUDE-ha-dr.md` Fix 1.
+With Valkey down or read-only, `dnsd` answered an UPDATE with NOERROR and stored nothing;
+`eppd` answered 1000 and `apid` 200 or 201. An UPDATE that turned out to be malformed or
+partly forbidden had already applied its first changes. In `eppd`, a certificate binding
+that could not be read counted as "not bound". All writes of a request are now one
+transaction, and success is answered only after it. `make check-write-failure`.
+
+#### CSA-PROTO-008 — `dnsd` never served the DNS-01 challenge of `certd`  [Medium] [Fixed 2026-12-29]
+
+`certd` wrote it to `zone:TXT:<name>`; `dnsd` reads `zone:<zone>:TXT:<name>`. No CA that
+checks could validate it; the stub CA of the tests does not. It is now stored in the
+zone, with a step of its serial, so that secondaries get it. `make check-write-failure`.
 
 #### CSA-KEY-002 — An emptied Valkey becomes a signed denial, and a new KSK  [High] [Open]
 

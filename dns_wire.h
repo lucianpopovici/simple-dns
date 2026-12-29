@@ -745,6 +745,33 @@ void vkc_txn_queue(vkc_txn_t *t, int argc, ...);
  * the caller must not trust out[] and must assume nothing was applied. */
 int vkc_txn_commit(vkc_txn_t *t, vkc_reply_t *out);
 
+/* All writes of one request (CSA-DATA-001): collected first, sent together as one
+ * MULTI/EXEC, so a request is stored whole or not at all, and is answered with
+ * success only once it is stored. Zero-initialise; not thread-safe. */
+typedef struct {
+    char op; /* 'S' SET, 'D' DEL, 'I' INCR */
+    char *key, *val;
+    uint32_t ttl;
+    long result; /* the integer reply, after a commit */
+} vkc_op_t;
+typedef struct {
+    vkc_op_t *ops;
+    int n, cap;
+    int err; /* out of memory: the commit fails */
+} vkc_batch_t;
+
+void vkc_batch_set(vkc_batch_t *b, const char *key, const char *val, uint32_t ttl);
+void vkc_batch_del(vkc_batch_t *b, const char *key);
+void vkc_batch_incr(vkc_batch_t *b, const char *key);
+/* What reading `key` gives with the batch applied: 1 found (out set), 0 deleted,
+ * -1 the batch does not say. */
+int vkc_batch_get(const vkc_batch_t *b, const char *key, char *out, size_t olen);
+/* 1 = every write is stored; 0 = none of them, or the connection broke before the
+ * answer came and it is not known. The batch keeps its content either way. */
+__attribute__((warn_unused_result)) int
+vkc_batch_commit(vkc_batch_t *b, vkc_conn_t *c, const char *host, int port, const char *pass);
+void vkc_batch_free(vkc_batch_t *b);
+
 /* Collect all Valkey keys matching `pattern` into out[] (each entry <256
  * bytes, NUL-terminated), via a SCAN cursor loop (ADR-004) rather than a
  * single blocking KEYS — SCAN never stalls the server even over a very large

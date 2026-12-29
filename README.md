@@ -462,7 +462,7 @@ reading `zone:<zone>:CAA:<name>` straight off Valkey and climbing to the zone
 apex if the exact name has no CAA RRset — and refuses to contact the CA at
 all if a found record doesn't authorize it (no CAA anywhere defaults to
 allow, per the RFC). Then it performs ACME dns-01 (it writes the challenge to
-`zone:TXT:_acme-challenge.<domain>` and deletes it after validation),
+`zone:<zone>:TXT:_acme-challenge.<domain>` and deletes it after validation),
 tls-alpn-01 (`config:acme_challenge_type=tls-alpn-01` — no zone write at all;
 a short-lived in-process TLS listener on `config:acme_tls_alpn_port`, default
 443, presents an ephemeral challenge cert and closes), or EST enrollment,

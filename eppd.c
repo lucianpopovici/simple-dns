@@ -116,20 +116,24 @@ static const char *cfgenv(const char *k, const char *def) {
 static vkc_conn_t g_vk = {.fd = -1};
 static pthread_mutex_t g_vk_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+/* The writes of the command being handled (CSA-DATA-001). Handlers only collect them:
+ * vk_set, vk_del, publish and retract. epp_store() writes them as one transaction before
+ * the registrar gets an answer, so an object, its delegation and the zone's serial are
+ * stored together, or the answer is 2400. */
+static __thread vkc_batch_t t_writes;
+static __thread int t_vk_err; /* a read of this command failed: nothing can be concluded */
+
 static int vk_get(const char *key, char *out, int olen) {
-    pthread_mutex_lock(&g_vk_mutex);
-    if (vkc_ensure_to(&g_vk, g_valkey_host, g_valkey_port, g_valkey_pass) < 0) {
-        pthread_mutex_unlock(&g_vk_mutex);
-        return 0;
-    }
+    int pending = vkc_batch_get(&t_writes, key, out, (size_t) olen);
+    if (pending >= 0)
+        return pending;
     vkc_reply_t r;
-    if (vkc_call_to(&g_vk, g_valkey_host, g_valkey_port, g_valkey_pass, 1, &r, 2, "GET", key) < 0) {
-        vkc_drop(&g_vk);
-        pthread_mutex_unlock(&g_vk_mutex);
-        return 0;
-    }
+    pthread_mutex_lock(&g_vk_mutex);
+    int rc = vkc_call_to(&g_vk, g_valkey_host, g_valkey_port, g_valkey_pass, 1, &r, 2, "GET", key);
     pthread_mutex_unlock(&g_vk_mutex);
-    if (r.type != 2)
+    if (rc < 0 || r.type == 1)
+        t_vk_err = 1;
+    if (rc < 0 || r.type != 2)
         return 0;
     safe_strcpy(out, r.str, olen);
     return 1;
@@ -141,17 +145,25 @@ static int vk_get_secret(const char *key, char *out, size_t olen) {
     return sec_vk_get(&v, key, out, olen, NULL);
 }
 
-static int vk_set(const char *key, const char *val) {
-    pthread_mutex_lock(&g_vk_mutex);
-    if (vkc_ensure_to(&g_vk, g_valkey_host, g_valkey_port, g_valkey_pass) < 0) {
+static void vk_set(const char *key, const char *val) {
+    vkc_batch_set(&t_writes, key, val, 0);
+}
+
+static void epp_store_begin(void) {
+    vkc_batch_free(&t_writes);
+    t_vk_err = 0;
+}
+/* 1 = every write of this command is stored, 0 = none (logged). */
+static int epp_store(void) {
+    int ok = !t_vk_err;
+    if (ok) {
+        pthread_mutex_lock(&g_vk_mutex);
+        ok = vkc_batch_commit(&t_writes, &g_vk, g_valkey_host, g_valkey_port, g_valkey_pass);
         pthread_mutex_unlock(&g_vk_mutex);
-        return 0;
     }
-    vkc_reply_t r;
-    int ok = vkc_call_to(&g_vk, g_valkey_host, g_valkey_port, g_valkey_pass, 1, &r, 3, "SET", key,
-                         val) == 0 &&
-             r.type == 0;
-    pthread_mutex_unlock(&g_vk_mutex);
+    if (!ok)
+        dns_log(LOG_ERR, "[eppd] Valkey failed: nothing of the above is stored\n");
+    vkc_batch_free(&t_writes);
     return ok;
 }
 
@@ -168,21 +180,9 @@ static int vk_incr(const char *key) {
     return ok ? 0 : -1;
 }
 
-/* Retract a previously published key — used by delete/update to remove a
- * zone:* delegation record or purge an epp:* object outright. A missing key
- * is not an error (DEL is idempotent in Valkey); only a connection failure
- * is reported. */
-static int vk_del(const char *key) {
-    pthread_mutex_lock(&g_vk_mutex);
-    if (vkc_ensure_to(&g_vk, g_valkey_host, g_valkey_port, g_valkey_pass) < 0) {
-        pthread_mutex_unlock(&g_vk_mutex);
-        return 0;
-    }
-    vkc_reply_t r;
-    int ok =
-        vkc_call_to(&g_vk, g_valkey_host, g_valkey_port, g_valkey_pass, 1, &r, 2, "DEL", key) == 0;
-    pthread_mutex_unlock(&g_vk_mutex);
-    return ok;
+/* A missing key is not an error. */
+static void vk_del(const char *key) {
+    vkc_batch_del(&t_writes, key);
 }
 
 /* SCAN cursor loop (ADR-004), not a blocking KEYS — epp:domain:* scans
@@ -195,11 +195,22 @@ static int vk_list_keys(const char *pattern, char out[][256], int maxkeys) {
     pthread_mutex_lock(&g_vk_mutex);
     if (vkc_ensure_to(&g_vk, g_valkey_host, g_valkey_port, g_valkey_pass) < 0) {
         pthread_mutex_unlock(&g_vk_mutex);
+        t_vk_err = 1;
         return -1;
     }
     int n = vkc_scan_keys(&g_vk, pattern, out, maxkeys);
     pthread_mutex_unlock(&g_vk_mutex);
-    return n;
+    if (n < 0)
+        t_vk_err = 1;
+    int kept = 0; /* without what this command deletes */
+    char val[4];
+    for (int i = 0; i < n; i++)
+        if (vkc_batch_get(&t_writes, out[i], val, sizeof(val)) != 0) {
+            if (kept != i)
+                memcpy(out[kept], out[i], sizeof(out[0]));
+            kept++;
+        }
+    return n < 0 ? n : kept;
 }
 
 /* ── TLS — cert:current / config:eppd_tls_*_pem hot-reload, mirroring doqd's
@@ -1108,7 +1119,10 @@ static int epp_handle_login(epp_session_t *sess, const char *xml, int len, int c
     char vkey[128];
     char bound[160] = "";
     snprintf(vkey, sizeof(vkey), "config:eppd_registrar_cert:%s", clid);
-    if (vk_get(vkey, bound, sizeof(bound)) && bound[0]) {
+    int is_bound = vk_get(vkey, bound, sizeof(bound)) && bound[0];
+    if (t_vk_err) /* not "unbound", nor a failed attempt */
+        return epp_build_result(resp, rcap, 2400, "Command failed", NULL, cltrid);
+    if (is_bound) {
         char want[65];
         if (epp_fp_normalise(bound, want) < 0 || !sess->cert_fp[0] ||
             CRYPTO_memcmp(want, sess->cert_fp, 64) != 0) {
@@ -1129,6 +1143,11 @@ static int epp_handle_login(epp_session_t *sess, const char *xml, int len, int c
     snprintf(vkey, sizeof(vkey), "config:eppd_registrar_pw:%s", clid);
     int legacy = 0;
     int have = vk_get(vkey, expected, sizeof(expected)) && expected[0];
+    if (t_vk_err) {
+        OPENSSL_cleanse(expected, sizeof(expected));
+        OPENSSL_cleanse(pw, sizeof(pw));
+        return epp_build_result(resp, rcap, 2400, "Command failed", NULL, cltrid);
+    }
     int ok = have && epp_pw_verify(expected, pw, &legacy);
     OPENSSL_cleanse(expected, sizeof(expected));
     if (!ok) {
@@ -1829,10 +1848,7 @@ static void epp_publish_domain(const char *name, const char ns[][256], int nns, 
         }
     }
 
-    /* Pre-checks: look up in-bailiwick glue BEFORE opening the transaction —
-     * a read inside a MULTI can't see anything (queued writes aren't applied
-     * until EXEC), and these decide WHAT to write, same as every other
-     * pre-check in the ADR-004 pass. */
+    /* In-bailiwick glue: from the host objects, with the changes of this command. */
     char aval[EPP_MAX_ARR][600], aaaaval[EPP_MAX_ARR][900];
     int have_a[EPP_MAX_ARR] = {0}, have_aaaa[EPP_MAX_ARR] = {0};
     for (int i = 0; i < nns; i++) {
@@ -1862,53 +1878,31 @@ static void epp_publish_domain(const char *name, const char ns[][256], int nns, 
         }
     }
 
-    /* ADR-004: NS + DS + every in-bailiwick glue record + the serial bump
-     * commit as one atomic transaction — a reader can never observe a
-     * partially-published delegation. */
+    /* NS, DS, glue and the serial are stored with the object itself, by epp_store. */
     char ikey[320];
     epp_serial_key(zone, ikey, sizeof(ikey));
-    pthread_mutex_lock(&g_vk_mutex);
-    if (vkc_ensure_to(&g_vk, g_valkey_host, g_valkey_port, g_valkey_pass) < 0) {
-        pthread_mutex_unlock(&g_vk_mutex);
-        dns_log(LOG_ERR, "[eppd] Valkey unreachable — %s not published\n", name);
-        return;
-    }
-    vkc_txn_t t;
-    vkc_txn_begin(&t, &g_vk);
     char nskey[900];
     snprintf(nskey, sizeof(nskey), "zone:%s:NS:%s", zone, name);
-    vkc_txn_queue(&t, 3, "SET", nskey, nsval);
+    vk_set(nskey, nsval);
     char dskey[900];
     snprintf(dskey, sizeof(dskey), "zone:%s:DS:%s", zone, name);
     if (have_ds)
-        vkc_txn_queue(&t, 3, "SET", dskey, dsval);
+        vk_set(dskey, dsval);
     else
-        vkc_txn_queue(&t, 2, "DEL", dskey); /* domain went (or stayed) insecure */
-    int nglue = 0;
+        vk_del(dskey); /* domain went (or stayed) insecure */
     for (int i = 0; i < nns; i++) {
+        char gk[900];
         if (have_a[i]) {
-            char gk[900];
             snprintf(gk, sizeof(gk), "zone:%s:A:%s", zone, ns[i]);
-            vkc_txn_queue(&t, 3, "SET", gk, aval[i]);
-            nglue++;
+            vk_set(gk, aval[i]);
         }
         if (have_aaaa[i]) {
-            char gk[900];
             snprintf(gk, sizeof(gk), "zone:%s:AAAA:%s", zone, ns[i]);
-            vkc_txn_queue(&t, 3, "SET", gk, aaaaval[i]);
-            nglue++;
+            vk_set(gk, aaaaval[i]);
         }
     }
-    vkc_txn_queue(&t, 2, "INCR", ikey);
-    int total_cmds = 2 + nglue + 1;
-    vkc_reply_t out[2 + 2 * EPP_MAX_ARR + 1];
-    int ok = vkc_txn_commit(&t, out) == total_cmds;
-    pthread_mutex_unlock(&g_vk_mutex);
-    if (!ok) {
-        dns_log(LOG_ERR, "[eppd] publish transaction failed for %s — not published\n", name);
-        return;
-    }
-    dns_log(LOG_NOTICE, "[eppd] published %s NS delegation into zone %s (%d ns, %d ds)\n", name,
+    vkc_batch_incr(&t_writes, ikey);
+    dns_log(LOG_NOTICE, "[eppd] publishing %s NS delegation into zone %s (%d ns, %d ds)\n", name,
             zone, nns, nds);
 }
 
@@ -1926,26 +1920,10 @@ static void epp_retract_domain(const char *name) {
     snprintf(nskey, sizeof(nskey), "zone:%s:NS:%s", zone, name);
     snprintf(dskey, sizeof(dskey), "zone:%s:DS:%s", zone, name);
     epp_serial_key(zone, ikey, sizeof(ikey));
-    /* ADR-004: both DELs + the serial bump commit as one atomic transaction. */
-    pthread_mutex_lock(&g_vk_mutex);
-    if (vkc_ensure_to(&g_vk, g_valkey_host, g_valkey_port, g_valkey_pass) < 0) {
-        pthread_mutex_unlock(&g_vk_mutex);
-        dns_log(LOG_ERR, "[eppd] Valkey unreachable — %s not retracted\n", name);
-        return;
-    }
-    vkc_txn_t t;
-    vkc_txn_begin(&t, &g_vk);
-    vkc_txn_queue(&t, 2, "DEL", nskey);
-    vkc_txn_queue(&t, 2, "DEL", dskey);
-    vkc_txn_queue(&t, 2, "INCR", ikey);
-    vkc_reply_t out[3];
-    int ok = vkc_txn_commit(&t, out) == 3;
-    pthread_mutex_unlock(&g_vk_mutex);
-    if (!ok) {
-        dns_log(LOG_ERR, "[eppd] retract transaction failed for %s\n", name);
-        return;
-    }
-    dns_log(LOG_NOTICE, "[eppd] retracted %s delegation from zone %s\n", name, zone);
+    vk_del(nskey);
+    vk_del(dskey);
+    vkc_batch_incr(&t_writes, ikey);
+    dns_log(LOG_NOTICE, "[eppd] retracting %s delegation from zone %s\n", name, zone);
 }
 
 /* Config knobs (seconds; day-scale defaults, see CLAUDE-eppd.md Phase 2) — a
@@ -2877,7 +2855,7 @@ static void epp_republish_host_glue(const char *hostname) {
     int nu = epp_host_in_use(hostname, used_by, 512);
     for (int i = 0; i < nu; i++) {
         char key[300], blob[VKC_BUF];
-        snprintf(key, sizeof(key), "epp:domain:%s", used_by[i]);
+        snprintf(key, sizeof(key), "epp:domain:%.255s", used_by[i]);
         if (!vk_get(key, blob, sizeof(blob)))
             continue;
         uint8_t tlv[4096];
@@ -3745,10 +3723,8 @@ static int epp_poll_decode(const uint8_t *buf, int len, epp_poll_msg_t *m) {
 }
 
 /* Enqueues one poll message for `clid`. `cp_*`/`resdata` may be NULL/empty
- * for a plain message with no RFC 8590/resData payload. Failure (Valkey
- * down) is logged, not propagated — a poll notification is best-effort;
- * the triggering command (transfer/RGP event) must not fail because the
- * notification side-channel couldn't be written. */
+ * for a plain message with no RFC 8590/resData payload. Stored with the change
+ * that it announces. Only the counter is written at once: a number may be skipped. */
 static void epp_poll_enqueue(const char *clid, const char *msgtext, const char *objtype,
                              const char *objid, const char *cp_state, const char *cp_operation,
                              const char *cp_who, const char *cp_reason, const char *resdata) {
@@ -4168,6 +4144,7 @@ static int epp_handle_command(epp_session_t *sess, const char *xml, int len, int
 static int epp_dispatch(epp_session_t *sess, char *xml, int xlen, char *resp, int rcap,
                         int *should_close) {
     *should_close = 0;
+    epp_store_begin();
     int es, ee, enp;
     if (xml_find_child(xml, 0, xlen, "epp", &es, &ee, &enp) != 1)
         return -1;
@@ -4197,7 +4174,18 @@ static int epp_dispatch(epp_session_t *sess, char *xml, int xlen, char *resp, in
                 xml_text_decode(xml, clts, clte, cltrid, sizeof(cltrid));
             return epp_handle_login(sess, xml, xlen, ls, le, cltrid, resp, rcap);
         }
-        return epp_handle_command(sess, xml, xlen, cs, ce, resp, rcap);
+        int rlen = epp_handle_command(sess, xml, xlen, cs, ce, resp, rcap);
+        /* A command that is refused stores nothing either. */
+        int done = rlen > 0 && strstr(resp, "<result code=\"1") != NULL;
+        if (!done && !t_vk_err)
+            return rlen;
+        if (epp_store())
+            return rlen;
+        char cltrid[300] = "";
+        int clts, clte, clnp;
+        if (xml_find_child(xml, cs, ce, "clTRID", &clts, &clte, &clnp) == 1)
+            xml_text_decode(xml, clts, clte, cltrid, sizeof(cltrid));
+        return epp_build_result(resp, rcap, 2400, "Command failed", NULL, cltrid);
     }
     return -1; /* neither <hello> nor <command> under <epp> — nothing safe to say */
 }
@@ -4297,8 +4285,11 @@ static void epp_rgp_tick_one(const char *domkey) {
 static void epp_rgp_tick_scan(void) {
     char keys[512][256];
     int n = vk_list_keys("epp:domain:*", keys, 512);
-    for (int i = 0; i < n; i++)
+    for (int i = 0; i < n; i++) {
+        epp_store_begin();
         epp_rgp_tick_one(keys[i]);
+        (void) epp_store(); /* logged; the next sweep tries again */
+    }
 }
 
 static void *epp_rgp_tick_loop(void *arg) {

@@ -3133,66 +3133,97 @@ static uint32_t serial_bump_txn_apply(zone_entry_t *z, vkc_reply_t *r) {
     return ns;
 }
 
-/* ADR-004: SET (or SET+EX) `key`=`val` and bump z's serial as one atomic
- * transaction — a reader can never observe the new serial without the new
- * value, or vice versa. Returns the new serial on success (always > 0 —
- * Valkey serials start counting from 1), or 0 if the transaction failed
- * (already logged at LOG_ERR under `log_ctx`; caller must treat the whole
- * write as not applied). */
-static uint32_t txn_set_and_bump(zone_entry_t *z, const char *key, const char *val, uint32_t ttl,
-                                 const char *log_ctx) {
-    pthread_mutex_lock(&g_vk_mutex);
-    if (valkey_ensure(&vk) < 0) {
-        pthread_mutex_unlock(&g_vk_mutex);
-        dns_log(LOG_ERR, "[UPDATE] %s: Valkey unreachable — not applied\n", log_ctx);
-        return 0;
+/* The changes of one UPDATE (RFC 2136 or SRP): collected while the message is read,
+ * stored together by upd_commit(). A message that turns out to be malformed, or that
+ * Valkey does not take, changes nothing (RFC 2136 §3.5, §3.7). Every change that is
+ * replicated has a serial of its own, so an IXFR journal entry still holds one. */
+typedef struct {
+    zone_entry_t *z;
+    int op;   /* index of the INCR in the batch */
+    char jop; /* 'A', 'D', or 0 = not journaled */
+    char *name, *val;
+} upd_bump_t;
+typedef struct {
+    vkc_batch_t b;
+    upd_bump_t *bumps;
+    int nbumps, cap;
+} upd_t;
+
+static void upd_free(upd_t *u) {
+    vkc_batch_free(&u->b);
+    for (int i = 0; i < u->nbumps; i++) {
+        free(u->bumps[i].name);
+        free(u->bumps[i].val);
     }
-    vkc_txn_t t;
-    vkc_txn_begin(&t, &vk);
-    if (ttl > 0) {
-        char ts[16];
-        snprintf(ts, sizeof(ts), "%u", ttl);
-        vkc_txn_queue(&t, 5, "SET", key, val, "EX", ts);
-    } else {
-        vkc_txn_queue(&t, 3, "SET", key, val);
-    }
-    serial_bump_txn_queue(&t, z);
-    vkc_reply_t out[2];
-    int ok = vkc_txn_commit(&t, out) == 2;
-    pthread_mutex_unlock(&g_vk_mutex);
-    rcache_invalidate(key); /* also when it failed: EXEC may have run */
-    if (!ok) {
-        dns_log(LOG_ERR, "[UPDATE] %s: transaction failed — not applied\n", log_ctx);
-        return 0;
-    }
-    return serial_bump_txn_apply(z, &out[1]);
+    free(u->bumps);
+    memset(u, 0, sizeof(*u));
 }
 
-/* ADR-004: DEL 1..n keys and bump z's serial as one atomic transaction.
- * Returns the new serial on success, 0 on failure (already logged). */
-static uint32_t txn_del_and_bump(zone_entry_t *z, const char *const *keys, int n,
-                                 const char *log_ctx) {
-    pthread_mutex_lock(&g_vk_mutex);
-    if (valkey_ensure(&vk) < 0) {
+/* `key` as it will be with the changes collected so far. */
+static int upd_get(const upd_t *u, const char *key, char *out, int olen) {
+    int rc = vkc_batch_get(&u->b, key, out, (size_t) olen);
+    return rc >= 0 ? rc : vk_get(key, out, olen);
+}
+
+/* The changes since the last call are one step of z's serial. */
+static void upd_bump(upd_t *u, zone_entry_t *z, char jop, const char *name, const char *val) {
+    if (u->nbumps == u->cap) {
+        int cap = u->cap ? u->cap * 2 : 16;
+        upd_bump_t *n = realloc(u->bumps, (size_t) cap * sizeof(*n));
+        if (!n) {
+            u->b.err = 1;
+            return;
+        }
+        u->bumps = n;
+        u->cap = cap;
+    }
+    char ikey[600];
+    zone_serial_key(z->name, ikey, sizeof(ikey));
+    upd_bump_t *e = &u->bumps[u->nbumps++];
+    *e = (upd_bump_t) {.z = z, .op = u->b.n, .jop = jop};
+    if (jop) {
+        e->name = strdup(name);
+        e->val = strdup(val);
+        if (!e->name || !e->val)
+            u->b.err = 1;
+    }
+    vkc_batch_incr(&u->b, ikey);
+}
+
+/* Store everything. 1 = stored, 0 = not: answer SERVFAIL. */
+static int upd_commit(upd_t *u, const char *who) {
+    /* What the changes were based on could not be read. */
+    int ok = !t_vk_failed;
+    if (ok) {
+        pthread_mutex_lock(&g_vk_mutex);
+        ok = vkc_batch_commit(&u->b, &vk, g_valkey_host, g_valkey_port, g_valkey_pass);
         pthread_mutex_unlock(&g_vk_mutex);
-        dns_log(LOG_ERR, "[UPDATE] %s: Valkey unreachable — not applied\n", log_ctx);
-        return 0;
+        for (int i = 0; i < u->b.n; i++) /* also when it failed: EXEC may have run */
+            if (u->b.ops[i].key)
+                rcache_invalidate(u->b.ops[i].key);
     }
-    vkc_txn_t t;
-    vkc_txn_begin(&t, &vk);
-    for (int i = 0; i < n; i++)
-        vkc_txn_queue(&t, 2, "DEL", keys[i]);
-    serial_bump_txn_queue(&t, z);
-    vkc_reply_t out[9]; /* worst case 4 DELs (TXT/CNAME/MX/SRV via ANY) + 1 INCR */
-    int ok = vkc_txn_commit(&t, out) == n + 1;
-    pthread_mutex_unlock(&g_vk_mutex);
-    for (int i = 0; i < n; i++)
-        rcache_invalidate(keys[i]);
     if (!ok) {
-        dns_log(LOG_ERR, "[UPDATE] %s: transaction failed — not applied\n", log_ctx);
+        dns_log(LOG_ERR, "[%s] Valkey did not store the update: SERVFAIL, nothing applied\n", who);
         return 0;
     }
-    return serial_bump_txn_apply(z, &out[n]);
+    for (int i = 0; i < u->nbumps; i++) {
+        upd_bump_t *e = &u->bumps[i];
+        uint32_t ns = (uint32_t) u->b.ops[e->op].result;
+        int last = 1;
+        for (int k = i + 1; last && k < u->nbumps; k++)
+            last = u->bumps[k].z != e->z;
+        if (last) {
+            pthread_mutex_lock(&g_soa_mutex);
+            e->z->soa_serial = ns;
+            if (strcasecmp(e->z->name, g_zone_name) == 0)
+                g_soa_serial = ns;
+            pthread_mutex_unlock(&g_soa_mutex);
+            zonemd_update(e->z, ns);
+        }
+        if (e->jop)
+            ixfr_journal_append(e->z->name, ns, e->jop, e->name, e->val);
+    }
+    return 1;
 }
 
 /* ADR-004: a compact reply drain for bulk (potentially large-N) transactions
@@ -8826,8 +8857,10 @@ static int ddns_reverse_name(const char *ipstr, char *out, size_t cap) {
  * forward lease's TTL. `bump` advances the reverse zone's serial + IXFR journal
  * so the change replicates; an unchanged refresh passes bump=0 to renew the
  * lease TTL without churning the serial. The reverse zone is a different zone
- * than the forward one, so its key/serial/journal are addressed explicitly. */
-static void auto_ptr_apply(const char *fqdn, const char *ipstr, uint32_t ttl, int del, int bump) {
+ * than the forward one, so its key/serial/journal are addressed explicitly. Part
+ * of the forward change `u`: stored with it or not at all. */
+static void auto_ptr_apply(upd_t *u, const char *fqdn, const char *ipstr, uint32_t ttl, int del,
+                           int bump) {
     if (!g_ddns_auto_ptr)
         return;
     char rev[320];
@@ -8840,51 +8873,15 @@ static void auto_ptr_apply(const char *fqdn, const char *ipstr, uint32_t ttl, in
     snprintf(key, sizeof(key), "ddns:%s:PTR:%s", rz->name, rev);
     if (del) {
         char had[256] = "";
-        if (!(vk_get(key, had, sizeof(had)) && had[0]))
+        if (!(upd_get(u, key, had, sizeof(had)) && had[0]))
             return; /* nothing to retract → no replication event */
-    }
-    if (!bump) {
-        /* No serial bump requested (a lease-refresh renewal, no data change)
-         * — the record write alone doesn't need transactional atomicity with
-         * anything else, so keep the original single-command form. */
-        if (del)
-            vk_del(key);
-        else
-            vk_set(key, fqdn, ttl ? ttl : DEFAULT_TTL);
-        return;
-    }
-    /* ADR-004: the PTR write and its serial bump commit as one atomic unit. */
-    pthread_mutex_lock(&g_vk_mutex);
-    if (valkey_ensure(&vk) < 0) {
-        pthread_mutex_unlock(&g_vk_mutex);
-        dns_log(LOG_ERR, "[auto-PTR] %s: Valkey unreachable — not applied\n", rev);
-        return;
-    }
-    vkc_txn_t t;
-    vkc_txn_begin(&t, &vk);
-    if (del) {
-        vkc_txn_queue(&t, 2, "DEL", key);
-    } else if (ttl) {
-        char ts[16];
-        snprintf(ts, sizeof(ts), "%u", ttl);
-        vkc_txn_queue(&t, 5, "SET", key, fqdn, "EX", ts);
+        vkc_batch_del(&u->b, key);
     } else {
-        char ts[16];
-        snprintf(ts, sizeof(ts), "%u", (unsigned) DEFAULT_TTL);
-        vkc_txn_queue(&t, 5, "SET", key, fqdn, "EX", ts);
+        vkc_batch_set(&u->b, key, fqdn, ttl ? ttl : DEFAULT_TTL);
     }
-    serial_bump_txn_queue(&t, rz);
-    vkc_reply_t out[2];
-    int ok = vkc_txn_commit(&t, out) == 2;
-    pthread_mutex_unlock(&g_vk_mutex);
-    rcache_invalidate(key);
-    if (!ok) {
-        dns_log(LOG_ERR, "[auto-PTR] %s: transaction failed — not applied\n", rev);
-        return;
-    }
-    uint32_t next = serial_bump_txn_apply(rz, &out[1]);
-    if (next)
-        ixfr_journal_append(rz->name, next, del ? 'D' : 'A', rev, fqdn);
+    /* An unchanged refresh only renews the lease: no serial step. */
+    if (bump)
+        upd_bump(u, rz, del ? 'D' : 'A', rev, fqdn);
 }
 
 /* ==========================================================================
@@ -9466,6 +9463,7 @@ static int srp_handle_update(const uint8_t *pkt, int plen, uint8_t *resp, const 
     char ownerbuf[600];
     srp_owner_write(ownerbuf, sizeof(ownerbuf), h_flags, h_proto, h_alg, h_pub, h_publen);
 
+    upd_t u = {0};
     /* Host: delete-then-add addresses (possibly to nothing — a host update
      * with zero A/AAAA just removes its addresses; the name itself is kept
      * for KEY-LEASE so a returning device recovers the same identity). */
@@ -9473,17 +9471,13 @@ static int srp_handle_update(const uint8_t *pkt, int plen, uint8_t *resp, const 
         char k[768];
         skey(k, sizeof(k), "A", host->name);
         if (vk_get(k, ownerval, sizeof(ownerval))) {
-            const char *dk = k;
-            uint32_t next = txn_del_and_bump(t_zone, &dk, 1, host->name);
-            if (next)
-                ixfr_journal_append(t_zone->name, next, 'D', host->name, ownerval);
+            vkc_batch_del(&u.b, k);
+            upd_bump(&u, t_zone, 'D', host->name, ownerval);
         }
         skey(k, sizeof(k), "AAAA", host->name);
         if (vk_get(k, ownerval, sizeof(ownerval))) {
-            const char *dk = k;
-            uint32_t next = txn_del_and_bump(t_zone, &dk, 1, host->name);
-            if (next)
-                ixfr_journal_append(t_zone->name, next, 'D', host->name, ownerval);
+            vkc_batch_del(&u.b, k);
+            upd_bump(&u, t_zone, 'D', host->name, ownerval);
         }
         char a_ips[512], aaaa_ips[512];
         int a_len = 0, aaaa_len = 0;
@@ -9513,18 +9507,16 @@ static int srp_handle_update(const uint8_t *pkt, int plen, uint8_t *resp, const 
         }
         if (a_len > 0) {
             skey(k, sizeof(k), "A", host->name);
-            uint32_t next = txn_set_and_bump(t_zone, k, a_ips, lease, host->name);
-            if (next)
-                ixfr_journal_append(t_zone->name, next, 'A', host->name, a_ips);
+            vkc_batch_set(&u.b, k, a_ips, lease);
+            upd_bump(&u, t_zone, 'A', host->name, a_ips);
         }
         if (aaaa_len > 0) {
             skey(k, sizeof(k), "AAAA", host->name);
-            uint32_t next = txn_set_and_bump(t_zone, k, aaaa_ips, lease, host->name);
-            if (next)
-                ixfr_journal_append(t_zone->name, next, 'A', host->name, aaaa_ips);
+            vkc_batch_set(&u.b, k, aaaa_ips, lease);
+            upd_bump(&u, t_zone, 'A', host->name, aaaa_ips);
         }
         skey(k, sizeof(k), "OWNER", host->name);
-        vk_set(k, ownerbuf, key_lease);
+        vkc_batch_set(&u.b, k, ownerbuf, key_lease);
     }
 
     /* Services: delete-then-add SRV/TXT, or (no SRV in the update) an
@@ -9536,13 +9528,11 @@ static int srp_handle_update(const uint8_t *pkt, int plen, uint8_t *resp, const 
         char k[768];
         skey(k, sizeof(k), "SRV", svc->name);
         if (vk_get(k, ownerval, sizeof(ownerval))) {
-            const char *dk = k;
-            uint32_t next = txn_del_and_bump(t_zone, &dk, 1, svc->name);
-            if (next)
-                ixfr_journal_append(t_zone->name, next, 'D', svc->name, ownerval);
+            vkc_batch_del(&u.b, k);
+            upd_bump(&u, t_zone, 'D', svc->name, ownerval);
         }
         skey(k, sizeof(k), "TXT", svc->name);
-        vk_del(k); /* TXT is a companion of SRV; not independently journaled */
+        vkc_batch_del(&u.b, k); /* TXT is a companion of SRV; not independently journaled */
 
         const srp_rr_t *srv = srp_bucket_find(svc, DNS_TYPE_SRV, DNS_CLASS_IN);
         if (srv) {
@@ -9553,17 +9543,15 @@ static int srp_handle_update(const uint8_t *pkt, int plen, uint8_t *resp, const 
             int abs_off = (int) (srv->rdata - pkt) + 6;
             int tn = name_from_wire(pkt, plen, abs_off, target, sizeof(target));
             if (tn < 0) {
+                upd_free(&u);
                 rh->flags = htons(DNS_QR | DNS_OPCODE_UPDATE | DNS_RCODE_FORMERR);
                 return 12;
             }
             char srvval[600];
             snprintf(srvval, sizeof(srvval), "%u|%u|%u|%u|%s", lease, prio, weight, port, target);
             skey(k, sizeof(k), "SRV", svc->name);
-            {
-                uint32_t next = txn_set_and_bump(t_zone, k, srvval, lease, svc->name);
-                if (next)
-                    ixfr_journal_append(t_zone->name, next, 'A', svc->name, srvval);
-            }
+            vkc_batch_set(&u.b, k, srvval, lease);
+            upd_bump(&u, t_zone, 'A', svc->name, srvval);
 
             const srp_rr_t *txt = srp_bucket_find(svc, DNS_TYPE_TXT, DNS_CLASS_IN);
             if (txt && txt->rdlen <= 400) {
@@ -9572,13 +9560,13 @@ static int srp_handle_update(const uint8_t *pkt, int plen, uint8_t *resp, const 
                 char txtval[950];
                 snprintf(txtval, sizeof(txtval), "%u|%s", lease, hex);
                 skey(k, sizeof(k), "TXT", svc->name);
-                vk_set(k, txtval, lease);
+                vkc_batch_set(&u.b, k, txtval, lease);
             }
             skey(k, sizeof(k), "OWNER", svc->name);
-            vk_set(k, ownerbuf, key_lease);
+            vkc_batch_set(&u.b, k, ownerbuf, key_lease);
         } else {
             skey(k, sizeof(k), "OWNER", svc->name);
-            vk_del(k);
+            vkc_batch_del(&u.b, k);
         }
     }
 
@@ -9597,18 +9585,21 @@ static int srp_handle_update(const uint8_t *pkt, int plen, uint8_t *resp, const 
             snprintf(k, sizeof(k), "srp:%s:PTR:%s:%s", t_zone->name, disc->name, target);
             if (rr->class == DNS_CLASS_IN) {
                 /* value unused — target lives in the key */
-                uint32_t next = txn_set_and_bump(t_zone, k, "1", lease, disc->name);
-                if (next)
-                    ixfr_journal_append(t_zone->name, next, 'A', disc->name, target);
+                vkc_batch_set(&u.b, k, "1", lease);
+                upd_bump(&u, t_zone, 'A', disc->name, target);
             } else if (rr->class == DNS_CLASS_NONE) {
-                const char *dk = k;
-                uint32_t next = txn_del_and_bump(t_zone, &dk, 1, disc->name);
-                if (next)
-                    ixfr_journal_append(t_zone->name, next, 'D', disc->name, target);
+                vkc_batch_del(&u.b, k);
+                upd_bump(&u, t_zone, 'D', disc->name, target);
             }
         }
     }
 
+    int stored = upd_commit(&u, "SRP");
+    upd_free(&u);
+    if (!stored) {
+        rh->flags = htons(DNS_QR | DNS_OPCODE_UPDATE | DNS_RCODE_SERVFAIL);
+        return 12;
+    }
     notify_send();
 
     rh->flags = htons(DNS_QR | DNS_OPCODE_UPDATE | DNS_RCODE_NOERROR);
@@ -9627,6 +9618,8 @@ static int handle_update(const uint8_t *pkt, int plen, uint8_t *resp, const clie
     rh->id = h->id;
     rh->flags = htons(DNS_QR | DNS_OPCODE_UPDATE | DNS_RCODE_NOERROR);
     rh->qdcount = rh->ancount = rh->nscount = rh->arcount = 0;
+    upd_t u = {0};
+    t_vk_failed = 0;
     /* A secondary is a read-only replica: never apply a local UPDATE (it would
      * fork the zone from the master and corrupt IXFR history). RFC 2136 §6 lets
      * a secondary forward to the primary; we don't — point ACME/DDNS clients at
@@ -9722,6 +9715,8 @@ static int handle_update(const uint8_t *pkt, int plen, uint8_t *resp, const clie
         if (off > plen)
             goto formerr;
     }
+    if (!t_zone) /* no zone section */
+        goto formerr;
     /* RFC 9665 SRP: an SRP-shaped UPDATE (carries the RFC 9664 Update Lease
      * option) is a structurally different message from ordinary RFC 2136
      * UPDATE and is routed to its own handler entirely, before the generic
@@ -9780,6 +9775,8 @@ static int handle_update(const uint8_t *pkt, int plen, uint8_t *resp, const clie
             if (prereq_rrset_exists(nm, rtype))
                 prereq_fail = DNS_RCODE_YXRRSET;
         }
+        if (t_vk_failed) /* not a statement about the zone */
+            prereq_fail = DNS_RCODE_SERVFAIL;
         /* class=IN rdata = exact RRset match — not implemented (RFC 2136 §3.2.5) */
         if (prereq_fail) {
             rh->flags = htons(DNS_QR | DNS_OPCODE_UPDATE | prereq_fail);
@@ -9808,6 +9805,7 @@ static int handle_update(const uint8_t *pkt, int plen, uint8_t *resp, const clie
         if (!ddns_name_allowed(un)) {
             dns_log(LOG_WARNING, "[DDNS] REFUSED update of %s — outside ddns_allow_suffix [%s]\n",
                     un, g_ddns_allow_suffix);
+            upd_free(&u);
             rh->flags = htons(DNS_QR | DNS_OPCODE_UPDATE | DNS_RCODE_REFUSED);
             return (tsig_ok ? tsig_append(resp, 12, BUF_SIZE, ntohs(h->id), 0) : 12);
         }
@@ -9821,22 +9819,19 @@ static int handle_update(const uint8_t *pkt, int plen, uint8_t *resp, const clie
                  * the TTL but skip the serial bump + journal when unchanged, so a
                  * fleet refreshing every TTL/2 doesn't churn the serial/IXFR. */
                 char old[64] = "";
-                int changed = !(vk_get(k, old, sizeof(old)) && strcmp(old, ip) == 0);
+                int changed = !(upd_get(&u, k, old, sizeof(old)) && strcmp(old, ip) == 0);
                 if (changed) {
-                    /* ADR-004: the record write and its serial bump commit as
-                     * one atomic transaction — no reader can ever see one
-                     * without the other. */
-                    uint32_t next = txn_set_and_bump(t_zone, k, ip, uttl ? uttl : DEFAULT_TTL, un);
-                    if (next)
-                        ixfr_journal_append(t_zone ? t_zone->name : g_zone_name, next, 'A', un, ip);
+                    vkc_batch_set(&u.b, k, ip, uttl ? uttl : DEFAULT_TTL);
+                    upd_bump(&u, t_zone, 'A', un, ip);
                     /* auto-PTR: retract the previous address's PTR (if the IP moved),
                      * then publish the new one. Both bump the reverse zone. */
                     if (old[0] && strcmp(old, ip) != 0)
-                        auto_ptr_apply(un, old, 0, 1, 1);
-                    auto_ptr_apply(un, ip, uttl, 0, 1);
+                        auto_ptr_apply(&u, un, old, 0, 1, 1);
+                    auto_ptr_apply(&u, un, ip, uttl, 0, 1);
                 } else {
-                    vk_set(k, ip, uttl ? uttl : DEFAULT_TTL); /* TTL renewal only, no bump needed */
-                    auto_ptr_apply(un, ip, uttl, 0, 0);       /* renew PTR lease, no churn */
+                    vkc_batch_set(&u.b, k, ip,
+                                  uttl ? uttl : DEFAULT_TTL); /* TTL renewal only, no bump needed */
+                    auto_ptr_apply(&u, un, ip, uttl, 0, 0);   /* renew PTR lease, no churn */
                 }
                 dns_log(LOG_NOTICE, "[DDNS] A %s->%s%s\n", un, ip, changed ? "" : " (refresh)");
                 STAT_INC(g_stat_ddns);
@@ -9845,18 +9840,16 @@ static int handle_update(const uint8_t *pkt, int plen, uint8_t *resp, const clie
                 inet_ntop(AF_INET6, rd, ip6, sizeof(ip6));
                 dkey(k, sizeof(k), "AAAA", un);
                 char old[INET6_ADDRSTRLEN] = "";
-                int changed = !(vk_get(k, old, sizeof(old)) && strcmp(old, ip6) == 0);
+                int changed = !(upd_get(&u, k, old, sizeof(old)) && strcmp(old, ip6) == 0);
                 if (changed) {
-                    uint32_t next = txn_set_and_bump(t_zone, k, ip6, uttl ? uttl : DEFAULT_TTL, un);
-                    if (next)
-                        ixfr_journal_append(t_zone ? t_zone->name : g_zone_name, next, 'A', un,
-                                            ip6);
+                    vkc_batch_set(&u.b, k, ip6, uttl ? uttl : DEFAULT_TTL);
+                    upd_bump(&u, t_zone, 'A', un, ip6);
                     if (old[0] && strcmp(old, ip6) != 0)
-                        auto_ptr_apply(un, old, 0, 1, 1);
-                    auto_ptr_apply(un, ip6, uttl, 0, 1);
+                        auto_ptr_apply(&u, un, old, 0, 1, 1);
+                    auto_ptr_apply(&u, un, ip6, uttl, 0, 1);
                 } else {
-                    vk_set(k, ip6, uttl ? uttl : DEFAULT_TTL);
-                    auto_ptr_apply(un, ip6, uttl, 0, 0); /* renew PTR lease, no churn */
+                    vkc_batch_set(&u.b, k, ip6, uttl ? uttl : DEFAULT_TTL);
+                    auto_ptr_apply(&u, un, ip6, uttl, 0, 0); /* renew PTR lease, no churn */
                 }
                 dns_log(LOG_NOTICE, "[DDNS] AAAA %s->%s%s\n", un, ip6, changed ? "" : " (refresh)");
             } else if (ut == DNS_TYPE_TXT && rdlen >= 1) {
@@ -9870,7 +9863,8 @@ static int handle_update(const uint8_t *pkt, int plen, uint8_t *resp, const clie
                 char val[320];
                 snprintf(val, sizeof(val), "%u|%s", uttl ? uttl : DEFAULT_TTL, txt);
                 zkey(k, sizeof(k), "TXT", un);
-                txn_set_and_bump(t_zone, k, val, 0, un);
+                vkc_batch_set(&u.b, k, val, 0);
+                upd_bump(&u, t_zone, 0, NULL, NULL);
                 dns_log(LOG_NOTICE, "[UPDATE] TXT %s = %.60s%s\n", un, txt, sl > 60 ? "..." : "");
             } else if (ut == DNS_TYPE_CNAME && rdlen >= 1) {
                 char target[256];
@@ -9880,7 +9874,8 @@ static int handle_update(const uint8_t *pkt, int plen, uint8_t *resp, const clie
                 char val[320];
                 snprintf(val, sizeof(val), "%u|%s", uttl ? uttl : DEFAULT_TTL, target);
                 zkey(k, sizeof(k), "CNAME", un);
-                txn_set_and_bump(t_zone, k, val, 0, un);
+                vkc_batch_set(&u.b, k, val, 0);
+                upd_bump(&u, t_zone, 0, NULL, NULL);
                 dns_log(LOG_NOTICE, "[UPDATE] CNAME %s -> %s\n", un, target);
             } else if (ut == DNS_TYPE_MX && rdlen >= 3) {
                 uint16_t pref = (rd[0] << 8) | rd[1];
@@ -9892,7 +9887,8 @@ static int handle_update(const uint8_t *pkt, int plen, uint8_t *resp, const clie
                 char val[384];
                 snprintf(val, sizeof(val), "%u|%u|%s", uttl ? uttl : DEFAULT_TTL, pref, target);
                 zkey(k, sizeof(k), "MX", un);
-                txn_set_and_bump(t_zone, k, val, 0, un);
+                vkc_batch_set(&u.b, k, val, 0);
+                upd_bump(&u, t_zone, 0, NULL, NULL);
                 dns_log(LOG_NOTICE, "[UPDATE] MX %s -> %u %s\n", un, pref, target);
             } else if (ut == DNS_TYPE_SRV && rdlen >= 7) {
                 uint16_t prio = (rd[0] << 8) | rd[1];
@@ -9907,50 +9903,42 @@ static int handle_update(const uint8_t *pkt, int plen, uint8_t *resp, const clie
                 snprintf(val, sizeof(val), "%u|%u|%u|%u|%s", uttl ? uttl : DEFAULT_TTL, prio,
                          weight, port, target);
                 zkey(k, sizeof(k), "SRV", un);
-                txn_set_and_bump(t_zone, k, val, 0, un);
+                vkc_batch_set(&u.b, k, val, 0);
+                upd_bump(&u, t_zone, 0, NULL, NULL);
                 dns_log(LOG_NOTICE, "[UPDATE] SRV %s -> %u %u %u %s\n", un, prio, weight, port,
                         target);
             }
         } else if ((uc == DNS_CLASS_ANY || uc == DNS_CLASS_NONE) && rdlen == 0) {
-            const char *zn = t_zone ? t_zone->name : g_zone_name;
             /* A/AAAA deletes are journaled (op 'D') so a secondary can apply them
-             * incrementally; capture the old value before removing it. Each is
-             * its own atomic DEL+bump transaction (ADR-004). */
+             * incrementally; capture the old value before removing it. */
             if (ut == DNS_TYPE_A || ut == DNS_TYPE_ANY) {
                 dkey(k, sizeof(k), "A", un);
                 char old[64] = "";
-                int had = vk_get(k, old, sizeof(old)) && old[0];
+                int had = upd_get(&u, k, old, sizeof(old)) && old[0];
                 if (had) {
-                    const char *dk = k;
-                    uint32_t next = txn_del_and_bump(t_zone, &dk, 1, un);
-                    if (next) {
-                        ixfr_journal_append(zn, next, 'D', un, old);
-                        auto_ptr_apply(un, old, 0, 1, 1); /* retract the reverse PTR too */
-                    }
+                    vkc_batch_del(&u.b, k);
+                    upd_bump(&u, t_zone, 'D', un, old);
+                    auto_ptr_apply(&u, un, old, 0, 1, 1);
                 } else {
-                    vk_del(k); /* nothing there — plain delete, no bump needed */
+                    vkc_batch_del(&u.b, k); /* nothing there — plain delete, no bump needed */
                 }
             }
             if (ut == DNS_TYPE_AAAA || ut == DNS_TYPE_ANY) {
                 dkey(k, sizeof(k), "AAAA", un);
                 char old[INET6_ADDRSTRLEN] = "";
-                int had = vk_get(k, old, sizeof(old)) && old[0];
+                int had = upd_get(&u, k, old, sizeof(old)) && old[0];
                 if (had) {
-                    const char *dk = k;
-                    uint32_t next = txn_del_and_bump(t_zone, &dk, 1, un);
-                    if (next) {
-                        ixfr_journal_append(zn, next, 'D', un, old);
-                        auto_ptr_apply(un, old, 0, 1, 1);
-                    }
+                    vkc_batch_del(&u.b, k);
+                    upd_bump(&u, t_zone, 'D', un, old);
+                    auto_ptr_apply(&u, un, old, 0, 1, 1);
                 } else {
-                    vk_del(k);
+                    vkc_batch_del(&u.b, k);
                 }
             }
             /* Non-journaled types: collect whichever of TXT/CNAME/MX/SRV this
-             * message deletes and DEL them all + bump the serial exactly once,
-             * as one atomic transaction — this intentionally still leaves a
-             * gap in the IXFR chain (these types are never journaled) so those
-             * serials force an AXFR fallback, same as before ADR-004. */
+             * message deletes and DEL them all in one serial step. That leaves a
+             * gap in the IXFR chain (these types are never journaled), so those
+             * serials force an AXFR fallback. */
             char kt[768], kc[768], km[768], ks[768];
             const char *other_keys[4];
             int nother = 0;
@@ -9970,16 +9958,23 @@ static int handle_update(const uint8_t *pkt, int plen, uint8_t *resp, const clie
                 zkey(ks, sizeof(ks), "SRV", un);
                 other_keys[nother++] = ks;
             }
+            for (int o = 0; o < nother; o++)
+                vkc_batch_del(&u.b, other_keys[o]);
             if (nother)
-                txn_del_and_bump(t_zone, other_keys, nother, un);
+                upd_bump(&u, t_zone, 0, NULL, NULL);
         }
     }
+    int stored = upd_commit(&u, "UPDATE");
+    upd_free(&u);
+    if (!stored)
+        rh->flags = htons(DNS_QR | DNS_OPCODE_UPDATE | DNS_RCODE_SERVFAIL);
     /* Append TSIG to response */
     {
         int off2 = (tsig_ok ? tsig_append(resp, 12, BUF_SIZE, ntohs(h->id), 0) : 12);
         return off2;
     }
 formerr:
+    upd_free(&u);
     rh->flags = htons(DNS_QR | DNS_OPCODE_UPDATE | DNS_RCODE_FORMERR);
     return 12;
 }
