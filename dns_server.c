@@ -515,12 +515,12 @@ typedef struct {
      * timer); xfr_next_check = epoch the refresh thread should next pull. */
     time_t xfr_last_ok;
     time_t xfr_next_check;
-    /* 1 = the store holds a whole copy of the zone, possibly an old one. Until
-     * then a secondary has no answers for it, and must not say so with NXDOMAIN. */
     /* 1<<32 | the serial that the secondaries were last notified of; 0 = none yet */
     _Atomic uint64_t notify_serial;
     uint16_t xfr_skip_type[XFR_SKIP_TYPES]; /* transferred, but not stored */
     int xfr_skip_n[XFR_SKIP_TYPES];
+    /* 1 = the store holds a whole copy of the zone, possibly an old one. Until
+     * then a secondary has no answers for it, and must not say so with NXDOMAIN. */
     atomic_int xfr_loaded;
     char axfr_allow[1024];
     char notify_targets[1024];
