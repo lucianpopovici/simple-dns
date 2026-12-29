@@ -123,7 +123,11 @@ Release notes required by these fixes: unsigned UPDATE stops working by
 default (update-auth Fix 1); `hmac-sha1`/`hmac-md5` TSIG clients are rejected
 (update-auth Fix 2); advertised KSK key tags change by +1 (dnssec-denial
 Fix 1); online NSEC3 is no longer produced if D1 = Option A (dnssec-denial
-Fix 3).
+Fix 3). Signed zone transfers changed on the wire (CSA-PROTO-003): with a TSIG
+key set, a `dnsd` from before 2026-12-29 and a later one refuse each other's
+transfers. Upgrade primary and secondaries together; until then a secondary keeps
+answering from what it holds, up to the SOA expire time. A query signed with a wrong
+key now gets NOTAUTH instead of an answer.
 
 ---
 

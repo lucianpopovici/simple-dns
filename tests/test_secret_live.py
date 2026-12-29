@@ -226,8 +226,6 @@ def dnsd_config(v, exe, log, kf, c):
             kw = dict(keyring=keyring, keyname="xfr.",
                       keyalgorithm=dns.tsig.HMAC_SHA256) if keyring else {}
             return len(list(dns.query.xfr("127.0.0.1", A, port=PORT, lifetime=5, **kw))) > 0
-        except dns.tsig.BadSignature:
-            return True  # request accepted; the reply's signature is another matter
         except Exception:
             return False
     check(axfr() and not axfr(None), "sealed TSIG secret: signed transfer only")

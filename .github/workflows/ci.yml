@@ -616,6 +616,12 @@ jobs:
           DNS_VALKEY_PORT: 6379
         run: make check-xfr-tsig OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
+      - name: Signed transfers with other software — dnspython, dig, BIND, Knot (CSA-PROTO-003)
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get install -y bind9 knot
+          make check-xfr-tsig-interop CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
       - name: Out-of-bounds reads — malformed TSIG / IXFR (CSA-MEM-002)
         if: ${{ !cancelled() }}
         env:

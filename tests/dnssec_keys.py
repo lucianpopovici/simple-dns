@@ -37,20 +37,21 @@ running = []
 
 def check(ok, what, detail=""):
     global fails
-    print("  %s  %s%s" % ("PASS" if ok else "FAIL", what, "" if ok or not detail else "  [%s]" % detail),
+    print("  %s  %s%s" % ("PASS" if ok else "FAIL", what, "" if ok or not detail else "  [%s]" % (detail,)),
           flush=True)
     fails += not ok
 
 
 class Valkey:
-    def __init__(self):
+    def __init__(self, port=None):
+        self.port = port or VPORT
         exe = shutil.which("valkey-server") or shutil.which("redis-server")
         if not exe:
             print("  SKIP  no valkey-server/redis-server on PATH")
             sys.exit(1 if os.environ.get("CHECK_STRICT") == "1" else 0)
         self.dir = tempfile.mkdtemp(prefix="dnskeys-")
         os.chmod(self.dir, 0o1777)  # dnsd, run as root, drops to nobody: TSan reports
-        self.proc = subprocess.Popen([exe, "--port", str(VPORT), "--bind", "127.0.0.1", "--save", "",
+        self.proc = subprocess.Popen([exe, "--port", str(self.port), "--bind", "127.0.0.1", "--save", "",
                                       "--dir", self.dir], stdout=subprocess.DEVNULL)
         for _ in range(50):
             try:
@@ -61,7 +62,7 @@ class Valkey:
         sys.exit("Valkey does not start")
 
     def __call__(self, *args):
-        with socket.create_connection(("127.0.0.1", VPORT), 5) as s:
+        with socket.create_connection(("127.0.0.1", self.port), 5) as s:
             f = s.makefile("rwb")
             f.write(b"*%d\r\n" % len(args) + b"".join(
                 b"$%d\r\n%s\r\n" % (len(x), x) for x in (str(a).encode() for a in args)))
@@ -100,7 +101,8 @@ class Dnsd:
         self.port, self.log = port, log
         e = dict(os.environ, DNS_VALKEY_HOST="127.0.0.1", DNS_VALKEY_PORT=str(VPORT),
                  LISTEN_PORT=str(port), METRICS_PORT=str(metrics), DNS_SECCOMP="off",
-                 UDP_WORKERS="4", **env)
+                 UDP_WORKERS="4")
+        e.update(env)
         e.setdefault("ASAN_OPTIONS", "detect_leaks=0")
         self.proc = subprocess.Popen([exe], stdout=open(log, "wb"), stderr=subprocess.STDOUT, env=e)
         running.append(self.proc)

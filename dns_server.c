@@ -2741,14 +2741,15 @@ static void config_load_from_valkey(void) {
                                      "fixed\n");
             }
         }
-        if (invalid)
+        /* The flag is read by every query: write it only when it changes. */
+        if (invalid && !g_tsig_secret_invalid)
             g_tsig_secret_invalid = 1;
         if (slen > 0 &&
             (slen != g_tsig_secret_len || memcmp(g_tsig_secret, sec, (size_t) slen) != 0))
             memcpy(g_tsig_secret, sec, (size_t) slen);
         if (g_tsig_secret_len != slen)
             g_tsig_secret_len = slen;
-        if (!invalid)
+        if (!invalid && g_tsig_secret_invalid)
             g_tsig_secret_invalid = 0;
         OPENSSL_cleanse(sec, sizeof(sec));
     }
@@ -5360,6 +5361,8 @@ typedef struct {
  * Per-thread because each request runs on its own worker. */
 static __thread uint8_t g_tsig_req_mac[64];
 static __thread int g_tsig_req_mac_len;
+/* Bytes the reply being built must leave for its TSIG RR (0: it gets none). */
+static __thread int t_tsig_room;
 
 /* Find and parse a TSIG RR from the additional section.
    Returns pointer to start of TSIG record in pkt, fills t, or NULL if absent. */
@@ -5665,149 +5668,134 @@ static int tsig_verify(const uint8_t *pkt, int plen, tsig_rr_t *out) {
     return TSIG_OK;
 }
 
+/* Our key name in canonical wire form: lower case, uncompressed (RFC 8945 §4.3.3).
+ * -1 if config:tsig_key_name is not a valid name. */
+static int tsig_key_wire(uint8_t out[256]) {
+    char name[256];
+    safe_strcpy(name, g_tsig_key_name, sizeof(name));
+    strlower(name);
+    return name_to_wire(name, out, 256);
+}
+
+static int tsig_put_timers(uint8_t *p, uint64_t time_signed, uint16_t fudge) {
+    put16(p, 0, (uint16_t) (time_signed >> 32));
+    put32(p, 2, (uint32_t) time_signed);
+    put16(p, 6, fudge);
+    return 8;
+}
+
+/* The TSIG variables of a MAC (RFC 8945 §4.3.3). Returns their length, -1 if
+ * the key name is unusable. */
+static int tsig_vars_build(uint8_t vars[512], uint64_t time_signed, uint16_t fudge, uint16_t error,
+                           const uint8_t *other, int other_len) {
+    int vp = tsig_key_wire(vars);
+    if (vp < 0)
+        return -1;
+    put16(vars, vp, 255); /* class ANY */
+    put32(vars, vp + 2, 0);
+    vp += 6;
+    memcpy(vars + vp, TSIG_ALG_WIRE, TSIG_ALG_WIRE_LEN);
+    vp += TSIG_ALG_WIRE_LEN;
+    vp += tsig_put_timers(vars + vp, time_signed, fudge);
+    put16(vars, vp, error);
+    put16(vars, vp + 2, (uint16_t) other_len);
+    vp += 4;
+    if (other_len > 0)
+        memcpy(vars + vp, other, (size_t) other_len);
+    return vp + other_len;
+}
+
+/* Bytes a TSIG RR of ours takes, -1 if the key name is unusable. */
+static int tsig_rr_size(int mac_len, int other_len) {
+    uint8_t name[256];
+    int nl = tsig_key_wire(name);
+    return nl < 0 ? -1 : nl + 10 + TSIG_ALG_WIRE_LEN + 8 + 2 + mac_len + 6 + other_len;
+}
+
+/* Write a TSIG RR at off and count it in arcount. Returns the new length, or
+ * off unchanged when it does not fit: the reply then goes out unsigned, which
+ * the client refuses. */
+static int tsig_rr_write(uint8_t *buf, int off, int blen, uint16_t orig_id, uint16_t error,
+                         uint64_t time_signed, const uint8_t *mac, int mac_len,
+                         const uint8_t *other, int other_len) {
+    int size = tsig_rr_size(mac_len, other_len);
+    if (size < 0 || off + size > blen)
+        return off;
+    uint8_t name[256];
+    int nl = tsig_key_wire(name);
+    if (nl < 0)
+        return off;
+    memcpy(buf + off, name, (size_t) nl);
+    off += nl;
+    put16(buf, off, 250);     /* TSIG */
+    put16(buf, off + 2, 255); /* class ANY */
+    put32(buf, off + 4, 0);
+    put16(buf, off + 8, (uint16_t) (size - nl - 10));
+    off += 10;
+    memcpy(buf + off, TSIG_ALG_WIRE, TSIG_ALG_WIRE_LEN);
+    off += TSIG_ALG_WIRE_LEN;
+    off += tsig_put_timers(buf + off, time_signed, TSIG_FUDGE);
+    put16(buf, off, (uint16_t) mac_len);
+    off += 2;
+    memcpy(buf + off, mac, (size_t) mac_len);
+    off += mac_len;
+    put16(buf, off, orig_id);
+    put16(buf, off + 2, error);
+    put16(buf, off + 4, (uint16_t) other_len);
+    off += 6;
+    if (other_len > 0)
+        memcpy(buf + off, other, (size_t) other_len);
+    dns_hdr_t *rh = (dns_hdr_t *) buf;
+    rh->arcount = htons((uint16_t) (ntohs(rh->arcount) + 1));
+    return off + other_len;
+}
+
+/* An HMAC keyed with g_tsig_secret and, when there is one, already fed the
+ * previous MAC with its length (RFC 8945 §4.3.1). NULL on failure. */
+static EVP_MAC_CTX *tsig_hmac_new(const uint8_t *prior, int prior_len) {
+    EVP_MAC *em = EVP_MAC_fetch(NULL, "HMAC", NULL);
+    EVP_MAC_CTX *ctx = em ? EVP_MAC_CTX_new(em) : NULL; /* holds its own reference */
+    EVP_MAC_free(em);
+    if (!ctx)
+        return NULL;
+    OSSL_PARAM p[2] = {OSSL_PARAM_construct_utf8_string("digest", (char *) TSIG_DIGEST, 0),
+                       OSSL_PARAM_construct_end()};
+    uint8_t len[2] = {(uint8_t) (prior_len >> 8), (uint8_t) prior_len};
+    if (EVP_MAC_init(ctx, g_tsig_secret, (size_t) g_tsig_secret_len, p) == 1 &&
+        (prior_len <= 0 ||
+         (EVP_MAC_update(ctx, len, 2) == 1 && EVP_MAC_update(ctx, prior, (size_t) prior_len) == 1)))
+        return ctx;
+    EVP_MAC_CTX_free(ctx);
+    return NULL;
+}
+
+/* MAC = HMAC(prior MAC | msg | vars). Returns its length, 0 on failure. */
+static int tsig_mac(const uint8_t *prior, int prior_len, const uint8_t *msg, int mlen,
+                    const uint8_t *vars, int vlen, uint8_t mac[64]) {
+    size_t ml = 0;
+    EVP_MAC_CTX *ctx = tsig_hmac_new(prior, prior_len);
+    int ok = ctx && EVP_MAC_update(ctx, msg, (size_t) mlen) == 1 &&
+             EVP_MAC_update(ctx, vars, (size_t) vlen) == 1 && EVP_MAC_final(ctx, mac, &ml, 64) == 1;
+    EVP_MAC_CTX_free(ctx);
+    return ok ? (int) ml : 0;
+}
+
 /* Append a TSIG RR signed with the server key. `time_signed` goes in the
  * Time Signed field; `other`/`other_len` (0 or 6 octets) in Other Data. The
  * MAC covers the stashed request MAC (if any), the message and the TSIG
  * variables (RFC 8945 §5.3, §4.3.3). */
 static int tsig_append_ex(uint8_t *buf, int off, int blen, uint16_t orig_id, uint16_t error,
                           uint64_t time_signed, const uint8_t *other, int other_len) {
-    if (g_tsig_secret_len <= 0)
+    if (g_tsig_secret_len <= 0 || other_len < 0 || other_len > 6)
         return off;
-    if (other_len < 0 || other_len > 6)
-        return off;
-    /* Build TSIG variables for signing */
     uint8_t vars[512];
-    int vp = 0;
-    /* key name wire */
-    {
-        char *sp6 = NULL;
-        char tmp[256];
-        safe_strcpy(tmp, g_tsig_key_name, sizeof(tmp));
-        char *lbl = strtok_r(tmp, ".", &sp6);
-        while (lbl) {
-            int ll = (int) strlen(lbl);
-            vars[vp++] = (uint8_t) ll;
-            memcpy(vars + vp, lbl, ll);
-            vp += ll;
-            lbl = strtok_r(NULL, ".", &sp6);
-        }
-        vars[vp++] = 0;
-    }
-    vars[vp++] = 0;
-    vars[vp++] = 255; /* class ANY */
-    vars[vp++] = 0;
-    vars[vp++] = 0;
-    vars[vp++] = 0;
-    vars[vp++] = 0; /* ttl=0 */
-    memcpy(vars + vp, TSIG_ALG_WIRE, TSIG_ALG_WIRE_LEN);
-    vp += TSIG_ALG_WIRE_LEN;
-    vars[vp++] = (uint8_t) ((time_signed >> 40) & 0xFF);
-    vars[vp++] = (uint8_t) ((time_signed >> 32) & 0xFF);
-    vars[vp++] = (uint8_t) ((time_signed >> 24) & 0xFF);
-    vars[vp++] = (uint8_t) ((time_signed >> 16) & 0xFF);
-    vars[vp++] = (uint8_t) ((time_signed >> 8) & 0xFF);
-    vars[vp++] = (uint8_t) (time_signed & 0xFF);
-    vars[vp++] = TSIG_FUDGE >> 8;
-    vars[vp++] = TSIG_FUDGE & 0xFF;
-    vars[vp++] = error >> 8;
-    vars[vp++] = error & 0xFF;
-    vars[vp++] = (uint8_t) (other_len >> 8);
-    vars[vp++] = (uint8_t) (other_len & 0xFF);
-    if (other_len > 0) {
-        memcpy(vars + vp, other, (size_t) other_len);
-        vp += other_len;
-    }
-    unsigned int mlen = 64;
     uint8_t mac[64];
-    {
-        EVP_MAC *evp_mac = EVP_MAC_fetch(NULL, "HMAC", NULL);
-        EVP_MAC_CTX *mctx = evp_mac ? EVP_MAC_CTX_new(evp_mac) : NULL;
-        int crypto_ok = 0;
-        size_t ml2 = 0;
-        if (mctx) {
-            OSSL_PARAM params[2];
-            params[0] = OSSL_PARAM_construct_utf8_string("digest", (char *) TSIG_DIGEST, 0);
-            params[1] = OSSL_PARAM_construct_end();
-            crypto_ok = EVP_MAC_init(mctx, g_tsig_secret, g_tsig_secret_len, params) == 1;
-            /* RFC 8945 §5.4.2: response MACs prepend the request's MAC (length-prefixed). */
-            if (crypto_ok && g_tsig_req_mac_len > 0) {
-                uint8_t pre[2] = {(uint8_t) (g_tsig_req_mac_len >> 8),
-                                  (uint8_t) (g_tsig_req_mac_len & 0xFF)};
-                crypto_ok = EVP_MAC_update(mctx, pre, 2) == 1 &&
-                            EVP_MAC_update(mctx, g_tsig_req_mac, g_tsig_req_mac_len) == 1;
-            }
-            crypto_ok = crypto_ok && EVP_MAC_update(mctx, buf, off) == 1 &&
-                        EVP_MAC_update(mctx, vars, vp) == 1 &&
-                        EVP_MAC_final(mctx, mac, &ml2, sizeof(mac)) == 1;
-        }
-        EVP_MAC_CTX_free(mctx);
-        EVP_MAC_free(evp_mac);
-        g_tsig_req_mac_len = 0; /* consumed — clear so a stray future call won't reuse it */
-        if (!crypto_ok)
-            return off; /* fail closed: no (wrong) signature rather than a bogus one */
-        mlen = (unsigned) ml2;
-    }
-    /* Encode TSIG RR */
-    if (off + 200 > blen)
-        return off;
-    /* key name */
-    {
-        char *sp7 = NULL;
-        char tmp[256];
-        safe_strcpy(tmp, g_tsig_key_name, sizeof(tmp));
-        char *lbl = strtok_r(tmp, ".", &sp7);
-        while (lbl) {
-            int ll = (int) strlen(lbl);
-            buf[off++] = (uint8_t) ll;
-            memcpy(buf + off, lbl, ll);
-            off += ll;
-            lbl = strtok_r(NULL, ".", &sp7);
-        }
-        buf[off++] = 0;
-    }
-    buf[off++] = 0;
-    buf[off++] = 250; /* type TSIG=250 */
-    buf[off++] = 0;
-    buf[off++] = 255; /* class ANY */
-    buf[off++] = 0;
-    buf[off++] = 0;
-    buf[off++] = 0;
-    buf[off++] = 0; /* ttl=0 */
-    /* RDATA: alg name + time + fudge + mac len + mac + orig_id + error + other */
-    uint8_t rdata[200];
-    int rp = 0;
-    memcpy(rdata + rp, TSIG_ALG_WIRE, TSIG_ALG_WIRE_LEN);
-    rp += TSIG_ALG_WIRE_LEN;
-    rdata[rp++] = (uint8_t) ((time_signed >> 40) & 0xFF);
-    rdata[rp++] = (uint8_t) ((time_signed >> 32) & 0xFF);
-    rdata[rp++] = (uint8_t) ((time_signed >> 24) & 0xFF);
-    rdata[rp++] = (uint8_t) ((time_signed >> 16) & 0xFF);
-    rdata[rp++] = (uint8_t) ((time_signed >> 8) & 0xFF);
-    rdata[rp++] = (uint8_t) (time_signed & 0xFF);
-    rdata[rp++] = TSIG_FUDGE >> 8;
-    rdata[rp++] = TSIG_FUDGE & 0xFF;
-    rdata[rp++] = (uint8_t) (mlen >> 8);
-    rdata[rp++] = (uint8_t) (mlen & 0xFF);
-    memcpy(rdata + rp, mac, mlen);
-    rp += mlen;
-    rdata[rp++] = orig_id >> 8;
-    rdata[rp++] = orig_id & 0xFF;
-    rdata[rp++] = error >> 8;
-    rdata[rp++] = error & 0xFF;
-    rdata[rp++] = (uint8_t) (other_len >> 8);
-    rdata[rp++] = (uint8_t) (other_len & 0xFF);
-    if (other_len > 0) {
-        memcpy(rdata + rp, other, (size_t) other_len);
-        rp += other_len;
-    }
-    buf[off++] = 0;
-    buf[off++] = (uint8_t) rp;
-    memcpy(buf + off, rdata, rp);
-    off += rp;
-    /* Increment arcount */
-    dns_hdr_t *rh = (dns_hdr_t *) buf;
-    rh->arcount = htons(ntohs(rh->arcount) + 1);
-    return off;
+    int vl = tsig_vars_build(vars, time_signed, TSIG_FUDGE, error, other, other_len);
+    int ml = vl < 0 ? 0 : tsig_mac(g_tsig_req_mac, g_tsig_req_mac_len, buf, off, vars, vl, mac);
+    g_tsig_req_mac_len = 0; /* consumed — clear so a stray future call won't reuse it */
+    if (ml == 0)
+        return off; /* fail closed: no (wrong) signature rather than a bogus one */
+    return tsig_rr_write(buf, off, blen, orig_id, error, time_signed, mac, ml, other, other_len);
 }
 
 /* Append TSIG RR to a response (success path, or an error the request MAC
@@ -5883,212 +5871,32 @@ static int tsig_append_error_unsigned(uint8_t *buf, int off, int blen, uint16_t 
     return off;
 }
 
-/* ==========================================================================
- * TSIG AXFR multi-message MAC chaining (RFC 8945 §5.3.1)
- * ======================================================================= */
-
-/* Init HMAC context keyed with g_tsig_secret.  Caller frees ctx + em. */
-static EVP_MAC_CTX *tsig_hmac_new(EVP_MAC **em_out) {
-    EVP_MAC *em = EVP_MAC_fetch(NULL, "HMAC", NULL);
-    if (!em)
-        return NULL;
-    EVP_MAC_CTX *ctx = EVP_MAC_CTX_new(em);
-    if (!ctx) {
-        EVP_MAC_free(em);
-        return NULL;
-    }
-    OSSL_PARAM p[2];
-    p[0] = OSSL_PARAM_construct_utf8_string("digest", (char *) TSIG_DIGEST, 0);
-    p[1] = OSSL_PARAM_construct_end();
-    if (EVP_MAC_init(ctx, g_tsig_secret, g_tsig_secret_len, p) != 1) {
-        EVP_MAC_CTX_free(ctx);
-        EVP_MAC_free(em);
-        return NULL;
-    }
-    *em_out = em;
-    return ctx;
-}
-
-/* Feed [2-byte mac_len || mac] into ctx for RFC 8945 MAC chaining. */
-static void tsig_hmac_prepend(EVP_MAC_CTX *ctx, const uint8_t *mac, int mlen) {
-    if (mlen <= 0)
-        return;
-    uint8_t pre[2] = {(uint8_t) (mlen >> 8), (uint8_t) (mlen & 0xFF)};
-    EVP_MAC_update(ctx, pre, 2);
-    EVP_MAC_update(ctx, mac, mlen);
-}
-
-/* Encode TSIG signing variables into vars[512].  Returns byte count. */
-static int tsig_vars_build(uint8_t vars[512], time_t now, uint16_t error) {
-    int vp = 0;
-    {
-        char *sp8 = NULL;
-        char tmp[256];
-        safe_strcpy(tmp, g_tsig_key_name, sizeof(tmp));
-        char *l = strtok_r(tmp, ".", &sp8);
-        while (l) {
-            int ll = (int) strlen(l);
-            vars[vp++] = (uint8_t) ll;
-            memcpy(vars + vp, l, ll);
-            vp += ll;
-            l = strtok_r(NULL, ".", &sp8);
-        }
-        vars[vp++] = 0;
-    }
-    vars[vp++] = 0;
-    vars[vp++] = 255;
-    vars[vp++] = 0;
-    vars[vp++] = 0;
-    vars[vp++] = 0;
-    vars[vp++] = 0;
-    const char *aw = "\x0bhmac-sha256\x00";
-    memcpy(vars + vp, aw, 13);
-    vp += 13;
-    vars[vp++] = 0;
-    vars[vp++] = 0;
-    vars[vp++] = (uint8_t) ((now >> 24) & 0xFF);
-    vars[vp++] = (uint8_t) ((now >> 16) & 0xFF);
-    vars[vp++] = (uint8_t) ((now >> 8) & 0xFF);
-    vars[vp++] = (uint8_t) (now & 0xFF);
-    vars[vp++] = 0;
-    vars[vp++] = 5;
-    vars[vp++] = error >> 8;
-    vars[vp++] = error & 0xFF;
-    vars[vp++] = 0;
-    vars[vp++] = 0;
-    return vp;
-}
-
-/* Write a TSIG RR into buf at off; increments arcount.  Returns updated off. */
-static int tsig_rr_write(uint8_t *buf, int off, int blen, uint16_t orig_id, uint16_t error,
-                         time_t now, const uint8_t *mac, int mlen) {
-    if (off + 200 > blen)
+/* Sign one message of an AXFR/IXFR reply (RFC 8945 §5.3.1). Every message is
+ * signed. The first covers the request MAC and all the TSIG variables; each
+ * later one covers the MAC before it and only the timers. mac/mac_len hold the
+ * chain: mac_len is 0 before the first message. No-op if the request was not
+ * signed. A message that cannot be signed breaks the chain, so the client
+ * refuses the transfer. */
+static int tsig_xfr_sign(uint8_t *buf, int off, int blen, uint16_t qid, uint8_t mac[64],
+                         int *mac_len) {
+    int first = *mac_len == 0;
+    if (g_tsig_secret_len <= 0 || (first && g_tsig_req_mac_len == 0))
         return off;
-    const char *aw = "\x0bhmac-sha256\x00";
-    {
-        char *sp9 = NULL;
-        char tmp[256];
-        safe_strcpy(tmp, g_tsig_key_name, sizeof(tmp));
-        char *l = strtok_r(tmp, ".", &sp9);
-        while (l) {
-            int ll = (int) strlen(l);
-            buf[off++] = (uint8_t) ll;
-            memcpy(buf + off, l, ll);
-            off += ll;
-            l = strtok_r(NULL, ".", &sp9);
-        }
-        buf[off++] = 0;
-    }
-    buf[off++] = 0;
-    buf[off++] = 250;
-    buf[off++] = 0;
-    buf[off++] = 255;
-    buf[off++] = 0;
-    buf[off++] = 0;
-    buf[off++] = 0;
-    buf[off++] = 0;
-    uint8_t rd[200];
-    int rp = 0;
-    memcpy(rd + rp, aw, 13);
-    rp += 13;
-    rd[rp++] = 0;
-    rd[rp++] = 0;
-    rd[rp++] = (uint8_t) ((now >> 24) & 0xFF);
-    rd[rp++] = (uint8_t) ((now >> 16) & 0xFF);
-    rd[rp++] = (uint8_t) ((now >> 8) & 0xFF);
-    rd[rp++] = (uint8_t) (now & 0xFF);
-    rd[rp++] = 0;
-    rd[rp++] = 5;
-    rd[rp++] = (uint8_t) (mlen >> 8);
-    rd[rp++] = (uint8_t) (mlen & 0xFF);
-    memcpy(rd + rp, mac, mlen);
-    rp += mlen;
-    rd[rp++] = orig_id >> 8;
-    rd[rp++] = orig_id & 0xFF;
-    rd[rp++] = error >> 8;
-    rd[rp++] = error & 0xFF;
-    rd[rp++] = 0;
-    rd[rp++] = 0;
-    buf[off++] = 0;
-    buf[off++] = (uint8_t) rp;
-    memcpy(buf + off, rd, rp);
-    off += rp;
-    ((dns_hdr_t *) buf)->arcount = htons(ntohs(((dns_hdr_t *) buf)->arcount) + 1);
-    return off;
-}
-
-/* Sign and append TSIG to the first AXFR/IXFR response message.
- * Prepends the verified request MAC (g_tsig_req_mac) per §5.4.2.
- * Stores the computed MAC in out_mac[]/out_mac_len for subsequent chaining.
- * No-op (returns off unchanged) if TSIG not configured or request had no TSIG. */
-static int tsig_axfr_first(uint8_t *buf, int off, int blen, uint16_t qid, uint8_t out_mac[64],
-                           int *out_mac_len) {
-    *out_mac_len = 0;
-    if (g_tsig_secret_len == 0 || g_tsig_req_mac_len == 0)
-        return off;
-    time_t now = time(NULL);
+    uint64_t now = (uint64_t) time(NULL);
     uint8_t vars[512];
-    int vp = tsig_vars_build(vars, now, 0);
-    EVP_MAC *em;
-    EVP_MAC_CTX *ctx = tsig_hmac_new(&em);
-    if (!ctx)
-        return off;
-    tsig_hmac_prepend(ctx, g_tsig_req_mac, g_tsig_req_mac_len);
-    EVP_MAC_update(ctx, buf, off);
-    EVP_MAC_update(ctx, vars, vp);
-    size_t ml = 64;
-    EVP_MAC_final(ctx, out_mac, &ml, 64);
-    *out_mac_len = (int) ml;
-    EVP_MAC_CTX_free(ctx);
-    EVP_MAC_free(em);
+    int vl = first ? tsig_vars_build(vars, now, TSIG_FUDGE, 0, NULL, 0)
+                   : tsig_put_timers(vars, now, TSIG_FUDGE);
+    uint8_t out[64];
+    int ml = 0;
+    if (vl > 0)
+        ml = tsig_mac(first ? g_tsig_req_mac : mac, first ? g_tsig_req_mac_len : *mac_len, buf, off,
+                      vars, vl, out);
     g_tsig_req_mac_len = 0;
-    return tsig_rr_write(buf, off, blen, qid, 0, now, out_mac, *out_mac_len);
-}
-
-/* Update MAC chain for an intermediate AXFR/IXFR message (no TSIG RR emitted).
- * Computes HMAC([prior_mac_len||prior_mac||msg_bytes]) and updates prior_mac.
- * No-op if chaining not active (out_mac_len==0). */
-static void tsig_axfr_mid(const uint8_t *msg, int msg_len, uint8_t prior_mac[64],
-                          int *prior_mac_len) {
-    if (g_tsig_secret_len == 0 || *prior_mac_len == 0)
-        return;
-    EVP_MAC *em;
-    EVP_MAC_CTX *ctx = tsig_hmac_new(&em);
-    if (!ctx)
-        return;
-    tsig_hmac_prepend(ctx, prior_mac, *prior_mac_len);
-    EVP_MAC_update(ctx, msg, msg_len);
-    size_t ml = 64;
-    uint8_t mac[64];
-    EVP_MAC_final(ctx, mac, &ml, 64);
-    EVP_MAC_CTX_free(ctx);
-    EVP_MAC_free(em);
-    memcpy(prior_mac, mac, (size_t) ml);
-    *prior_mac_len = (int) ml;
-}
-
-/* Sign and append TSIG to the final AXFR/IXFR message using the chained MAC.
- * No-op if chaining not active (prior_mac_len==0). Returns updated off. */
-static int tsig_axfr_last(uint8_t *buf, int off, int blen, uint16_t qid, const uint8_t *prior_mac,
-                          int prior_mac_len) {
-    if (g_tsig_secret_len == 0 || prior_mac_len == 0)
+    if (ml == 0)
         return off;
-    time_t now = time(NULL);
-    uint8_t vars[512];
-    int vp = tsig_vars_build(vars, now, 0);
-    EVP_MAC *em;
-    EVP_MAC_CTX *ctx = tsig_hmac_new(&em);
-    if (!ctx)
-        return off;
-    tsig_hmac_prepend(ctx, prior_mac, prior_mac_len);
-    EVP_MAC_update(ctx, buf, off);
-    EVP_MAC_update(ctx, vars, vp);
-    size_t ml = 64;
-    uint8_t mac[64];
-    EVP_MAC_final(ctx, mac, &ml, 64);
-    EVP_MAC_CTX_free(ctx);
-    EVP_MAC_free(em);
-    return tsig_rr_write(buf, off, blen, qid, 0, now, mac, (int) ml);
+    memcpy(mac, out, (size_t) ml);
+    *mac_len = ml;
+    return tsig_rr_write(buf, off, blen, qid, 0, now, out, ml, NULL, 0);
 }
 
 /* ==========================================================================
@@ -8588,7 +8396,7 @@ finish_answer:
          * EDNS buffer — cap and fall back to TC/TCP instead of fragmenting. */
         if (max_udp > EDNS_MAX_UDP)
             max_udp = EDNS_MAX_UDP;
-        if ((uint16_t) off > max_udp) {
+        if (off + t_tsig_room > max_udp) {
             /* Truncate: keep header + question, set TC, drop answers */
             int qend = 12 + (after - 12) + 4; /* header + question section */
             rh->flags = htons(ntohs(rh->flags) | DNS_TC);
@@ -10126,7 +9934,7 @@ static void axfr_emit_one(int fd, SSL *ssl, uint16_t qid, const char *name, uint
     int mo = append_rr(mb, 12, sizeof(mb), name, type, DNS_CLASS_IN, ttl, rd, rdlen);
     if (mo < 0)
         return;
-    tsig_axfr_mid(mb, mo, mac, maclen);
+    mo = tsig_xfr_sign(mb, mo, sizeof(mb), qid, mac, maclen);
     tcp_send_msg(fd, ssl, mb, mo);
 }
 
@@ -10952,144 +10760,90 @@ static SSL_CTX *xfr_client_ctx(void) {
     return ctx;
 }
 
-/* Build TSIG signing variables from a parsed TSIG RR (mirrors the block in
- * tsig_verify): key name, class ANY, ttl 0, algorithm, time, fudge, error,
- * other-len 0. Returns the byte count. Used to verify the chained AXFR MAC. */
-static int xfr_tsig_vars_from_rr(const tsig_rr_t *t, uint8_t vars[512]) {
-    int vp = 0;
-    char tmp2[256];
-    safe_strcpy(tmp2, t->key_name, sizeof(tmp2));
-    char *sp = NULL;
-    for (char *lbl = strtok_r(tmp2, ".", &sp); lbl; lbl = strtok_r(NULL, ".", &sp)) {
-        int ll = (int) strlen(lbl);
-        vars[vp++] = (uint8_t) ll;
-        memcpy(vars + vp, lbl, ll);
-        vp += ll;
-    }
-    vars[vp++] = 0; /* end of key name */
-    vars[vp++] = 0;
-    vars[vp++] = 255; /* class ANY */
-    vars[vp++] = 0;
-    vars[vp++] = 0;
-    vars[vp++] = 0;
-    vars[vp++] = 0; /* ttl 0 (4 bytes) */
-    memcpy(vars + vp, "\x0bhmac-sha256\x00", 13);
-    vp += 13;
-    vars[vp++] = (uint8_t) (t->time_high >> 8);
-    vars[vp++] = (uint8_t) (t->time_high & 0xFF);
-    vars[vp++] = (uint8_t) ((t->time_low >> 24) & 0xFF);
-    vars[vp++] = (uint8_t) ((t->time_low >> 16) & 0xFF);
-    vars[vp++] = (uint8_t) ((t->time_low >> 8) & 0xFF);
-    vars[vp++] = (uint8_t) (t->time_low & 0xFF);
-    vars[vp++] = t->fudge >> 8;
-    vars[vp++] = t->fudge & 0xFF;
-    vars[vp++] = t->error >> 8;
-    vars[vp++] = t->error & 0xFF;
-    vars[vp++] = 0;
-    vars[vp++] = 0; /* other len 0 */
-    return vp;
-}
-
 /* Sign an outgoing AXFR query with TSIG (RFC 8945): MAC = HMAC(query || vars).
  * Returns the new length and stores the request MAC (which seeds the response
  * chain). No-op (returns off) if TSIG is not configured. */
 static int xfr_tsig_sign_query(uint8_t *buf, int off, int blen, uint16_t qid, uint8_t *reqmac,
                                int *reqmac_len) {
     *reqmac_len = 0;
-    if (g_tsig_secret_len == 0)
+    if (g_tsig_secret_len <= 0)
         return off;
-    time_t now = time(NULL);
+    uint64_t now = (uint64_t) time(NULL);
     uint8_t vars[512];
-    int vp = tsig_vars_build(vars, now, 0);
-    EVP_MAC *em;
-    EVP_MAC_CTX *ctx = tsig_hmac_new(&em);
-    if (!ctx)
+    int vl = tsig_vars_build(vars, now, TSIG_FUDGE, 0, NULL, 0);
+    if (vl > 0)
+        *reqmac_len = tsig_mac(NULL, 0, buf, off, vars, vl, reqmac);
+    if (*reqmac_len == 0)
         return off;
-    EVP_MAC_update(ctx, buf, off);
-    EVP_MAC_update(ctx, vars, vp);
-    size_t ml = 64;
-    EVP_MAC_final(ctx, reqmac, &ml, 64);
-    *reqmac_len = (int) ml;
-    EVP_MAC_CTX_free(ctx);
-    EVP_MAC_free(em);
-    return tsig_rr_write(buf, off, blen, qid, 0, now, reqmac, *reqmac_len);
+    return tsig_rr_write(buf, off, blen, qid, 0, now, reqmac, *reqmac_len, NULL, 0);
 }
 
-/* Verify one AXFR response message against the running MAC (RFC 8945 §5.3.1).
- * A signed message (TSIG RR present): MAC = HMAC(prior || msg-minus-TSIG ||
- * vars) must equal the RR's MAC; prior is reseeded to it. An unsigned
- * intermediate: prior = HMAC(prior || msg). Returns 1 on success (sets
- * *was_signed), 0 if a signed message fails verification. */
-static int xfr_tsig_verify_msg(const uint8_t *msg, int mlen, uint8_t *prior, int *prior_len,
-                               int *was_signed) {
+/* The TSIG chain of one incoming transfer. */
+typedef struct {
+    uint8_t mac[64]; /* the last MAC seen; at first the one of our request */
+    int mac_len;
+    int started;      /* the first message has been verified */
+    EVP_MAC_CTX *ctx; /* fed mac and every message since; NULL right after a signed one */
+} xfr_tsig_t;
+
+/* Take one message of an incoming transfer (RFC 8945 §5.3.1). The first must
+ * be signed. A master may leave up to 99 in a row unsigned after that; the next
+ * signature covers them all, so they are fed to the running HMAC. Only the
+ * first signature covers all the TSIG variables, the others just the timers.
+ * Returns 1 (and sets *was_signed), or 0 to reject the transfer. */
+static int xfr_tsig_verify_msg(xfr_tsig_t *x, const uint8_t *msg, int mlen, int *was_signed) {
     tsig_rr_t t;
     memset(&t, 0, sizeof(t));
     const uint8_t *trr = tsig_find(msg, mlen, &t);
-    EVP_MAC *em;
-    EVP_MAC_CTX *ctx = tsig_hmac_new(&em);
-    if (!ctx)
+    *was_signed = trr != NULL;
+    if (!trr && !x->started)
         return 0;
-    tsig_hmac_prepend(ctx, prior, *prior_len);
-    if (!trr) { /* unsigned intermediate — fold whole message into the chain */
-        EVP_MAC_update(ctx, msg, mlen);
-        uint8_t mac[64];
-        size_t ml = 64;
-        EVP_MAC_final(ctx, mac, &ml, 64);
-        EVP_MAC_CTX_free(ctx);
-        EVP_MAC_free(em);
-        memcpy(prior, mac, ml);
-        *prior_len = (int) ml;
-        *was_signed = 0;
-        return 1;
-    }
-    int minus = (int) (trr - msg);
-    if (minus <= 0) {
-        EVP_MAC_CTX_free(ctx);
-        EVP_MAC_free(em);
+    if (trr && (t.error != 0 || !tsig_name_eq(t.key_name, g_tsig_key_name) ||
+                strcmp(t.alg_name, TSIG_ALG_NAME) != 0)) {
+        if (t.error != 0)
+            dns_log(LOG_WARNING, "[XFR] the master reports TSIG error %u\n", t.error);
         return 0;
     }
-    uint8_t *tmp = malloc((size_t) minus);
-    if (!tmp) {
-        EVP_MAC_CTX_free(ctx);
-        EVP_MAC_free(em);
+    if (!x->ctx)
+        x->ctx = tsig_hmac_new(x->mac, x->mac_len);
+    if (!x->ctx)
         return 0;
-    }
-    memcpy(tmp, msg, (size_t) minus);
-    uint16_t ar = ((uint16_t) tmp[10] << 8) | tmp[11];
-    ar--;
-    tmp[10] = ar >> 8;
-    tmp[11] = ar & 0xFF;
+    if (!trr)
+        return EVP_MAC_update(x->ctx, msg, (size_t) mlen) == 1;
+    /* The MAC covers the message as it was before the TSIG RR was added. */
+    dns_hdr_t h;
+    memcpy(&h, msg, sizeof(h));
+    h.arcount = htons((uint16_t) (ntohs(h.arcount) - 1));
+    uint64_t signed_at = ((uint64_t) t.time_high << 32) | t.time_low;
     uint8_t vars[512];
-    int vp = xfr_tsig_vars_from_rr(&t, vars);
-    EVP_MAC_update(ctx, tmp, minus);
-    EVP_MAC_update(ctx, vars, vp);
-    free(tmp);
+    int vl = x->started ? tsig_put_timers(vars, signed_at, t.fudge)
+                        : tsig_vars_build(vars, signed_at, t.fudge, 0, NULL, 0);
     uint8_t mac[64];
-    size_t ml = 64;
-    EVP_MAC_final(ctx, mac, &ml, 64);
-    EVP_MAC_CTX_free(ctx);
-    EVP_MAC_free(em);
-    int ok = ((int) ml == t.mac_len) && CRYPTO_memcmp(mac, t.mac, ml) == 0;
-    if (ok) {
-        /* CSA-AUTH-002: after (never before) the MAC check, the signed time
-         * must be within the fudge window — capped at TSIG_FUDGE so the master
-         * cannot widen it — or a captured transfer could be replayed forever. */
-        uint64_t signed_at = ((uint64_t) t.time_high << 32) | t.time_low;
-        uint64_t fudge = t.fudge < TSIG_FUDGE ? t.fudge : TSIG_FUDGE;
-        uint64_t now = (uint64_t) time(NULL);
-        uint64_t skew = now > signed_at ? now - signed_at : signed_at - now;
-        if (skew > fudge) {
-            dns_log(LOG_WARNING, "[XFR] TSIG BADTIME on transfer message (skew %llus)\n",
-                    (unsigned long long) skew);
-            ok = 0;
-        }
+    size_t ml = 0;
+    int ok = vl > 0 && EVP_MAC_update(x->ctx, (const uint8_t *) &h, sizeof(h)) == 1 &&
+             EVP_MAC_update(x->ctx, msg + sizeof(h), (size_t) (trr - msg) - sizeof(h)) == 1 &&
+             EVP_MAC_update(x->ctx, vars, (size_t) vl) == 1 &&
+             EVP_MAC_final(x->ctx, mac, &ml, sizeof(mac)) == 1 && ml == (size_t) t.mac_len &&
+             CRYPTO_memcmp(mac, t.mac, ml) == 0;
+    EVP_MAC_CTX_free(x->ctx);
+    x->ctx = NULL;
+    if (!ok)
+        return 0;
+    /* CSA-AUTH-002: after (never before) the MAC check, the signed time
+     * must be within the fudge window — capped at TSIG_FUDGE so the master
+     * cannot widen it — or a captured transfer could be replayed forever. */
+    uint64_t fudge = t.fudge < TSIG_FUDGE ? t.fudge : TSIG_FUDGE;
+    uint64_t now = (uint64_t) time(NULL);
+    uint64_t skew = now > signed_at ? now - signed_at : signed_at - now;
+    if (skew > fudge) {
+        dns_log(LOG_WARNING, "[XFR] TSIG BADTIME on transfer message (skew %llus)\n",
+                (unsigned long long) skew);
+        return 0;
     }
-    if (ok) {
-        memcpy(prior, t.mac, (size_t) t.mac_len);
-        *prior_len = t.mac_len;
-    }
-    *was_signed = 1;
-    return ok;
+    memcpy(x->mac, mac, ml);
+    x->mac_len = (int) ml;
+    x->started = 1;
+    return 1;
 }
 
 /* Pull `zone` from the configured master via AXFR and replace the local store.
@@ -11207,9 +10961,9 @@ static int xfr_pull(const char *zone) {
     }
     /* TSIG-sign the request (RFC 8945, Gap 4) if a key is configured; the
      * request MAC seeds the response-chain verification below. */
-    uint8_t prior[64];
-    int prior_len = 0;
-    qo = xfr_tsig_sign_query(q, qo, sizeof(q), qid, prior, &prior_len);
+    xfr_tsig_t chain;
+    memset(&chain, 0, sizeof(chain));
+    qo = xfr_tsig_sign_query(q, qo, sizeof(q), qid, chain.mac, &chain.mac_len);
     uint8_t lb[2] = {(uint8_t) (qo >> 8), (uint8_t) (qo & 0xFF)};
     int sok = ssl ? (SSL_write(ssl, lb, 2) == 2 && SSL_write(ssl, q, qo) == qo)
                   : (send(fd, lb, 2, 0) == 2 && send(fd, q, qo, 0) == qo);
@@ -11250,7 +11004,7 @@ static int xfr_pull(const char *zone) {
                 break;
             if (tsig) {
                 int was_signed = 0;
-                if (!xfr_tsig_verify_msg(msg, mlen, prior, &prior_len, &was_signed)) {
+                if (!xfr_tsig_verify_msg(&chain, msg, mlen, &was_signed)) {
                     dns_log(LOG_WARNING, "[XFR] %s: TSIG verification FAILED — rejecting\n", zone);
                     tsig_fail = 1;
                     break;
@@ -11349,6 +11103,7 @@ static int xfr_pull(const char *zone) {
             done = 1;
         ok = up_to_date || (done && !overflow && tsig_ok);
     }
+    EVP_MAC_CTX_free(chain.ctx);
     if (ssl) {
         SSL_shutdown(ssl);
         SSL_free(ssl);
@@ -11578,7 +11333,7 @@ static void *axfr_thread(void *arg) {
         if (ne > 0) {
             uint8_t mb[BUF_SIZE];
             int mo;
-            uint8_t ixfr_mac[64];
+            uint8_t ixfr_mac[64] = {0};
             int ixfr_mac_len = 0;
             /* Opening SOA(current) — first (signed) message, echoes the question. */
             compress_reset();
@@ -11600,7 +11355,7 @@ static void *axfr_thread(void *arg) {
             if (soa_len > 0)
                 mo = append_rr(mb, mo, sizeof(mb), zname, DNS_TYPE_SOA, DNS_CLASS_IN,
                                t_zone->soa_minimum, soa_rd, (uint16_t) soa_len);
-            mo = tsig_axfr_first(mb, mo, sizeof(mb), c.query_id, ixfr_mac, &ixfr_mac_len);
+            mo = tsig_xfr_sign(mb, mo, sizeof(mb), c.query_id, ixfr_mac, &ixfr_mac_len);
             tcp_send_msg(c.fd, c.ssl, mb, mo);
             /* One difference sequence per journal entry. */
             for (int ei = 0; ei < ne; ei++) {
@@ -11660,7 +11415,7 @@ static void *axfr_thread(void *arg) {
             if (soa_len > 0)
                 mo = append_rr(mb, mo, sizeof(mb), zname, DNS_TYPE_SOA, DNS_CLASS_IN,
                                t_zone->soa_minimum, soa_rd, (uint16_t) soa_len);
-            mo = tsig_axfr_last(mb, mo, sizeof(mb), c.query_id, ixfr_mac, ixfr_mac_len);
+            mo = tsig_xfr_sign(mb, mo, sizeof(mb), c.query_id, ixfr_mac, &ixfr_mac_len);
             tcp_send_msg(c.fd, c.ssl, mb, mo);
             dns_log(LOG_NOTICE, "[IXFR] Sent %d changes serial %u->%u to %s\n", ne, c.ixfr_serial,
                     t_zone->soa_serial, cip);
@@ -11679,6 +11434,13 @@ static void *axfr_thread(void *arg) {
         mh->flags = htons(DNS_QR | DNS_AA);
         mh->ancount = htons(1);
         int mo = 12;
+        int qn = name_to_wire(zname, mb + mo, (int) sizeof(mb) - mo);
+        if (qn > 0) {
+            put16(mb, mo + qn, DNS_TYPE_IXFR);
+            put16(mb, mo + qn + 2, DNS_CLASS_IN);
+            mo += qn + 4;
+            mh->qdcount = htons(1);
+        }
         if (soa_len > 0)
             mo = append_rr(mb, mo, sizeof(mb), zname, DNS_TYPE_SOA, DNS_CLASS_IN,
                            t_zone->soa_minimum, soa_rd, (uint16_t) soa_len);
@@ -11690,7 +11452,7 @@ static void *axfr_thread(void *arg) {
 
     /* ── AXFR full transfer ── */
     uint8_t buf[BUF_SIZE];
-    uint8_t axfr_mac[64];
+    uint8_t axfr_mac[64] = {0};
     int axfr_mac_len = 0; /* TSIG chaining state (RFC 8945 §5.3.1) */
     /* First SOA */
     compress_reset();
@@ -11713,7 +11475,7 @@ static void *axfr_thread(void *arg) {
     if (soa_len > 0)
         off = append_rr(buf, off, sizeof(buf), zname, DNS_TYPE_SOA, DNS_CLASS_IN,
                         t_zone->soa_minimum, soa_rd, (uint16_t) soa_len);
-    off = tsig_axfr_first(buf, off, sizeof(buf), c.query_id, axfr_mac, &axfr_mac_len);
+    off = tsig_xfr_sign(buf, off, sizeof(buf), c.query_id, axfr_mac, &axfr_mac_len);
     tcp_send_msg(c.fd, c.ssl, buf, off);
 
     /* Send all static zone records that belong to this zone */
@@ -11777,7 +11539,7 @@ static void *axfr_thread(void *arg) {
         mh->ancount = htons(1);
         int mo = 12;
         mo = append_rr(mb, mo, sizeof(mb), r->name, r->type, DNS_CLASS_IN, r->ttl, rd, rdlen);
-        tsig_axfr_mid(mb, mo, axfr_mac, &axfr_mac_len);
+        mo = tsig_xfr_sign(mb, mo, sizeof(mb), c.query_id, axfr_mac, &axfr_mac_len);
         tcp_send_msg(c.fd, c.ssl, mb, mo);
     }
 
@@ -11807,7 +11569,7 @@ static void *axfr_thread(void *arg) {
             int mo = 12;
             mo =
                 append_rr(mb, mo, sizeof(mb), zname, DNS_TYPE_DNSKEY, DNS_CLASS_IN, 3600, dkrd, 68);
-            tsig_axfr_mid(mb, mo, axfr_mac, &axfr_mac_len);
+            mo = tsig_xfr_sign(mb, mo, sizeof(mb), c.query_id, axfr_mac, &axfr_mac_len);
             tcp_send_msg(c.fd, c.ssl, mb, mo);
         }
         if (g_zsk_ed && dnskey_rdata_ed25519(g_zsk_ed, dkrd, sizeof(dkrd)) > 0) {
@@ -11821,7 +11583,7 @@ static void *axfr_thread(void *arg) {
             int mo = 12;
             mo =
                 append_rr(mb, mo, sizeof(mb), zname, DNS_TYPE_DNSKEY, DNS_CLASS_IN, 3600, dkrd, 36);
-            tsig_axfr_mid(mb, mo, axfr_mac, &axfr_mac_len);
+            mo = tsig_xfr_sign(mb, mo, sizeof(mb), c.query_id, axfr_mac, &axfr_mac_len);
             tcp_send_msg(c.fd, c.ssl, mb, mo);
         }
     }
@@ -11838,7 +11600,7 @@ static void *axfr_thread(void *arg) {
         int mo = 12;
         mo = append_rr(mb, mo, sizeof(mb), zname, DNS_TYPE_SOA, DNS_CLASS_IN, t_zone->soa_minimum,
                        soa_rd, (uint16_t) soa_len);
-        mo = tsig_axfr_last(mb, mo, sizeof(mb), c.query_id, axfr_mac, axfr_mac_len);
+        mo = tsig_xfr_sign(mb, mo, sizeof(mb), c.query_id, axfr_mac, &axfr_mac_len);
         tcp_send_msg(c.fd, c.ssl, mb, mo);
     }
     dns_log(LOG_NOTICE, "[AXFR] Complete to %s\n", cip);
@@ -12704,11 +12466,59 @@ static int dns_process_inner(const uint8_t *pkt, int plen, uint8_t *resp, int re
     rh->qdcount = rh->ancount = rh->nscount = rh->arcount = 0;
     return 12;
 }
+/* A query that carries a TSIG gets a signed reply (RFC 8945 §5.3), or NOTAUTH
+ * when its signature does not verify (§5.2). Standard secondaries sign the SOA
+ * query that precedes a transfer and drop an unsigned reply. Returns the reply
+ * length, or -2 when the query is to be handled as unsigned. */
+static int tsig_query(const uint8_t *pkt, int plen, uint8_t *resp, int resp_len, int is_tcp,
+                      const client_addr_t *cip) {
+    const dns_hdr_t *h = (const dns_hdr_t *) pkt;
+    if (plen < 12 || plen > BUF_SIZE || (g_tsig_secret_len <= 0 && !g_tsig_secret_invalid) ||
+        (ntohs(h->flags) & (DNS_QR | DNS_OPCODE_MASK)) != DNS_OPCODE_QUERY || h->arcount == 0)
+        return -2;
+    tsig_rr_t t;
+    memset(&t, 0, sizeof(t));
+    const uint8_t *trr = tsig_find(pkt, plen, &t);
+    if (!trr)
+        return -2;
+    uint16_t qid = ntohs(h->id);
+    int trc = g_tsig_secret_invalid ? TSIG_BADKEY : tsig_verify(pkt, plen, &t);
+    int room = tsig_rr_size(32, 0);
+    if (trc == TSIG_OK && room > 0) {
+        uint8_t q[BUF_SIZE];
+        int ql = (int) (trr - pkt);
+        memcpy(q, pkt, (size_t) ql);
+        dns_hdr_t *qh = (dns_hdr_t *) q;
+        qh->arcount = htons((uint16_t) (ntohs(qh->arcount) - 1));
+        t_tsig_room = room;
+        int rc = dns_process_inner(q, ql, resp, resp_len - room, is_tcp, cip);
+        t_tsig_room = 0;
+        if (rc >= 12)
+            rc = tsig_append(resp, rc, resp_len, qid, 0);
+        g_tsig_req_mac_len = 0;
+        return rc;
+    }
+    char qn[256];
+    int qe = ntohs(h->qdcount) == 1 ? name_from_wire(pkt, plen, 12, qn, sizeof(qn)) : -1;
+    int off = qe > 0 && qe + 4 <= plen && qe + 4 <= resp_len ? qe + 4 : 12;
+    memcpy(resp, pkt, (size_t) off);
+    dns_hdr_t *rh = (dns_hdr_t *) resp;
+    rh->flags = htons((uint16_t) (DNS_QR | (ntohs(h->flags) & DNS_RD) | DNS_RCODE_NOTAUTH));
+    rh->qdcount = htons(off > 12 ? 1 : 0);
+    rh->ancount = rh->nscount = rh->arcount = 0;
+    if (trc == TSIG_BADTIME)
+        return tsig_append_badtime(resp, off, resp_len, qid, &t);
+    return tsig_append_error_unsigned(resp, off, resp_len, qid, &t,
+                                      trc == TSIG_BADSIG ? TSIG_ERR_BADSIG : TSIG_ERR_BADKEY);
+}
+
 /* Releases the request's zone keys when the reply is built, so a retired key is
  * not kept alive by an idle or finished thread. */
 static int dns_process(const uint8_t *pkt, int plen, uint8_t *resp, int resp_len, int is_tcp,
                        const client_addr_t *cip) {
-    int rc = dns_process_inner(pkt, plen, resp, resp_len, is_tcp, cip);
+    int rc = tsig_query(pkt, plen, resp, resp_len, is_tcp, cip);
+    if (rc == -2)
+        rc = dns_process_inner(pkt, plen, resp, resp_len, is_tcp, cip);
     zone_select(NULL);
     return rc;
 }
