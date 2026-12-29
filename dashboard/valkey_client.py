@@ -24,6 +24,13 @@ class _Conn:
         self._buf = b""
         if password:
             self._cmd("AUTH", password)
+        # Says that this client neither reads nor writes secrets on its own, so
+        # that `dns-secret enable` accepts it (dns_wire.h, VKC_CLIENT_NAME).
+        try:
+            self._cmd("CLIENT", "SETNAME", "simple-dns.sec1:dashboard:")
+        except ValkeyError as e:
+            if str(e) == "Connection closed":
+                raise
 
     def _send(self, *args):
         parts = [f"*{len(args)}\r\n".encode()]
@@ -117,6 +124,10 @@ class ValkeyClient:
 
     def get(self, key: str) -> str | None:
         return self._exec("GET", key)
+
+    def strlen(self, key: str) -> int:
+        """Tells whether a value is set without fetching it."""
+        return self._exec("STRLEN", key)
 
     def set(self, key: str, value: str, ex: int = 0) -> bool:
         if ex:

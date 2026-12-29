@@ -705,6 +705,15 @@ static int set(const char *name) {
     read_value(g_plain, sizeof(g_plain));
     if ((c == SEC_DNSSEC || c == SEC_TLS || c == SEC_ACME) && !holds_private_key(g_plain))
         die("nothing changed: the value holds no unencrypted private key in PEM format");
+    int minor;
+    if (schema(&minor) >= SCHEMA_MAJOR_SEALED && !sec_can_seal(name)) {
+        /* a daemon may have to store plaintext then; a person can fix the key file */
+        fprintf(stderr,
+                "dns-secret: nothing changed: encryption is on, and there is no key for "
+                "class %s in DNS_SECRETS_FILE\n",
+                sec_class_name(c));
+        return 1;
+    }
     sec_vk_t v = {&g.c, NULL, g.host, g.port, g.pass, say};
     int rc = sec_vk_set(&v, name, g_plain);
     OPENSSL_cleanse(g_plain, sizeof(g_plain));

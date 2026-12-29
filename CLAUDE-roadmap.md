@@ -23,7 +23,7 @@ The backlog files are not all the same kind of work. Sort before sequencing:
 | **Feature specs** | `CLAUDE-rfc-additions-batch3.md`, `CLAUDE-ENUM.md`, `CLAUDE-libdnswire.md`, `CLAUDE-eppd.md` | Phase 2 |
 | **Encrypted transports + client policy (2026-12-27)** | `CLAUDE-doq-fixes.md`, `CLAUDE-DoH3.md`, `CLAUDE-apid-http2.md`, `CLAUDE-policy.md` | Phase 3 |
 | **Feature specs — done, archived untracked** | `specs/CLAUDE-rfc-additions.md`, `specs/CLAUDE-rfc-additions-batch4.md`, `specs/CLAUDE-discovery.md`, `specs/CLAUDE-hidden-master.md`, `specs/CLAUDE-loadbalance.md`, `specs/CLAUDE-mdnsd.md`, `specs/CLAUDE-resolverd.md`, `specs/CLAUDE-DoQ.md`, `specs/CLAUDE-certd.md` | Done — see below |
-| **Key custody (2026-12-28)** | `CLAUDE-key-custody.md` | Phase 4 — steps 1 to 6 done; the dashboard (step 7) is open |
+| **Key custody (2026-12-28)** | `CLAUDE-key-custody.md` | Phase 4 — **done** 2026-12-29, except the HSM (deferred) |
 | **Skill edits (not codebase)** | `c-security-audit-improvements.md`, `c-security-audit.patch.md` | Out-of-band — Settings → Capabilities |
 | **Research playbook (not code)** | `CLAUDE-sec.md` | Background, parallel |
 | **Triage / exclusion record** | `CLAUDE-rfc-skipped.md` | Read-and-track only (no code) |
@@ -583,7 +583,7 @@ change gate.
 | 4 | **Done** — Readers in every daemon | Add 2 | 1, 3 |
 | 5 | **Done** — Writers, schema 2.x switch | Add 3 | 2, 4 |
 | 6 | **Done** — `tools/dns-secret` | Add 4 | 3, 5 |
-| 7 | Dashboard | Add 5 | 6 |
+| 7 | **Done** — Dashboard | Add 5 | 6 |
 | 8 | KSK in an HSM — **deferred** | Add 6 | 5 |
 
 **Release steps 1 and 2 on their own, before the rest.** Builds without them overwrite

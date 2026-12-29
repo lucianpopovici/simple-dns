@@ -53,6 +53,11 @@ POLICY_TOOL = os.getenv("DASHBOARD_POLICY_TOOL") or os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "tools", "policy-test")
 POLICY_MAX_BYTES = 2 * 1024 * 1024
 
+# Secrets are stored and inspected by tools/dns-secret, which encrypts them when
+# that is switched on. This program never reads one, so no page can show it.
+SECRET_TOOL = os.getenv("DASHBOARD_SECRET_TOOL") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "tools", "dns-secret")
+
 # ── Authentication (migration Step 5) ─────────────────────────────────────
 # Single admin account. The password hash is provisioned out-of-band; the app
 # refuses to start without one (no blank-auth default). See configure_auth().
@@ -62,8 +67,10 @@ SESSION_HOURS  = int(os.getenv("DASHBOARD_SESSION_HOURS", "12"))
 # Raw Valkey Explorer writes are opt-in; even then, secret namespaces are never
 # writable/deletable through that path (use the dedicated config pages).
 EXPLORER_WRITE = os.getenv("DASHBOARD_ENABLE_EXPLORER_WRITE", "") in ("1", "true", "yes")
-# Secret-bearing keys: masked in the Explorer, never raw-writable there.
-SECRET_KEY_RE  = re.compile(r"(^dnssec:|secret|cookie_secret|_key$|key_pem|tsig)", re.I)
+# Secret-bearing keys, and hashes of passwords: never fetched for the Explorer,
+# never raw-writable there. Must cover every name in secret.c.
+SECRET_KEY_RE  = re.compile(r"(^dnssec:|^cert:current$|secret|_key$|key_pem|tsig|password|_pw(:|$))",
+                            re.I)
 # Endpoints reachable without a session.
 PUBLIC_ENDPOINTS = {"login", "logout", "static", "healthz"}
 
@@ -325,6 +332,14 @@ def vk_del(key: str) -> bool:
         return False
 
 
+def vk_is_set(key: str) -> bool:
+    """For secrets: whether there is a value, without fetching it."""
+    try:
+        return vk.strlen(key) > 0
+    except ValkeyError:
+        return False
+
+
 def valkey_status() -> dict:
     try:
         info = vk.info()
@@ -438,20 +453,55 @@ def get_ixfr_journal(n: int = 20) -> list[str]:
 
 
 def get_dnssec_info() -> dict:
-    """Return DNSSEC key presence for the primary zone's per-zone keys
-    (dnssec:<zone>:*), falling back to the legacy un-prefixed keys."""
+    """State of the primary zone's per-zone keys (dnssec:<zone>:*), falling back
+    to the legacy un-prefixed keys. The keys themselves are not read."""
     info = {}
+    states = secret_states()
+    info["encryption"] = states.get("schema:version", "")
     zone = vk_get("config:zone_name") or "example.local"
     for suffix in ["zsk", "zsk_ed25519", "ksk", "ksk_ed25519"]:
         key = f"dnssec:{zone}:{suffix}"
-        val = vk_get(key) or vk_get(f"dnssec:{suffix}")
-        info[key] = {
-            "present": bool(val),
-            "preview": (val[:60] + "...") if val and len(val) > 60 else (val or ""),
-        }
+        name = key if vk_is_set(key) else f"dnssec:{suffix}"
+        info[key] = {"present": vk_is_set(name), "state": states.get(name, "")}
     info["nsec3_iters"] = vk_get("config:nsec3_iters") or "1"
     info["nsec3_salt"]  = vk_get("config:nsec3_salt")  or "(none)"
     return info
+
+
+def run_tool(path, args, stdin=None):
+    """(exit code, stdout + stderr) of one of our tools against this Valkey."""
+    env = dict(os.environ, DNS_VALKEY_HOST=vk.host, DNS_VALKEY_PORT=str(vk.port),
+               DNS_VALKEY_PASSWORD=vk.password or "")
+    try:
+        p = subprocess.run([path] + list(args), input=stdin or "", env=env, timeout=30,
+                           capture_output=True, text=True, errors="replace")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, str(e)
+    return p.returncode, p.stdout + p.stderr
+
+
+def secret_set(key: str, value: str) -> str:
+    """Store a secret. Returns "" or why it was not stored."""
+    if not os.access(SECRET_TOOL, os.X_OK):
+        return f"{key} not stored: tools/dns-secret is missing, run `make tools/dns-secret`"
+    rc, out = run_tool(SECRET_TOOL, ["set", key], stdin=value)
+    return "" if rc == 0 else f"{key} not stored: " + " ".join(out.split())
+
+
+def secret_states() -> dict:
+    """{name: state} from `dns-secret status`; {} if it cannot be asked. "Encrypted"
+    includes keys this dashboard has no key for, as it should not (D4)."""
+    if not os.access(SECRET_TOOL, os.X_OK):
+        return {}
+    _, out = run_tool(SECRET_TOOL, ["status"])
+    states = {}
+    for f in (ln.split("\t") for ln in out.splitlines()):
+        if f[0] == "schema:version" and len(f) == 3:
+            states[f[0]] = f[2]
+        elif len(f) >= 3:
+            no_key = f[2] == "unusable" and f[-1].startswith("no key for it")
+            states[f[0]] = "encrypted" if no_key else f[2]
+    return states
 
 
 # ── Base template ─────────────────────────────────────────────────────────
@@ -1780,15 +1830,7 @@ def policy_settings():
 
 
 def policy_tool(*args, stdin=None):
-    """(exit code, stdout + stderr) of tools/policy-test against this Valkey."""
-    env = dict(os.environ, DNS_VALKEY_HOST=vk.host, DNS_VALKEY_PORT=str(vk.port),
-               DNS_VALKEY_PASSWORD=vk.password or "")
-    try:
-        p = subprocess.run([POLICY_TOOL] + list(args), input=stdin, env=env, timeout=30,
-                           capture_output=True, text=True)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        return 1, str(e)
-    return p.returncode, p.stdout + p.stderr
+    return run_tool(POLICY_TOOL, args, stdin)
 
 
 POLICY_HIT_RE = re.compile(
@@ -1907,10 +1949,15 @@ CONFIG_TMPL = r"""
             {% if group == gid %}
             <div class="form-field">
               <label>{{ label }}</label>
+              {% if itype == 'password' %}
+              <input type="password" name="{{ key }}" value="" autocomplete="new-password"
+                     placeholder="{{ 'is set; empty = unchanged' if is_set[key] else 'not set' }}">
+              {% else %}
               <input type="{{ itype }}" name="{{ key }}"
                      value="{{ values.get(key, '') }}"
-                     placeholder="{{ ph }}"
-                     {% if itype == 'password' %}autocomplete="new-password"{% endif %}>
+                     placeholder="{{ ph }}">
+              <input type="hidden" name="_was_{{ key }}" value="{{ values.get(key, '') }}">
+              {% endif %}
               <span class="hint">{{ desc }} — <span class="key-chip">config:{{ key }}</span></span>
             </div>
             {% endif %}
@@ -1939,22 +1986,35 @@ showTab(urlGroup);
 @app.route("/config")
 def config():
     group = request.args.get("group", "zone")
-    values = {}
-    for key, *_ in CONFIG_SCHEMA:
-        values[key] = vk_get(f"config:{key}")
+    values, is_set = {}, {}
+    for key, _, itype, *_ in CONFIG_SCHEMA:
+        if itype == "password":  # its value must not reach the page
+            is_set[key] = vk_is_set(f"config:{key}")
+        else:
+            values[key] = vk_get(f"config:{key}")
     return render(CONFIG_TMPL, active="config", page_title="Configuration",
-                  schema=CONFIG_SCHEMA, values=values,
+                  schema=CONFIG_SCHEMA, values=values, is_set=is_set,
                   groups=GROUP_META, active_group=group)
 
 
 @app.route("/config/save", methods=["POST"])
 def config_save():
     saved = []
-    for key, *_ in CONFIG_SCHEMA:
+    for key, _, itype, *_ in CONFIG_SCHEMA:
         val = request.form.get(key, "")
-        if val:  # only set non-empty values
-            if vk_set(f"config:{key}", val):
-                saved.append(key)
+        # Empty = unchanged. So is a field that still holds what the page was sent
+        # with: writing it back would undo what changed since, such as the serial.
+        if not val or val == request.form.get(f"_was_{key}"):
+            continue
+        if itype == "password":
+            err = secret_set(f"config:{key}", val)
+            if err:
+                flash(err, "error")
+                continue
+        elif not vk_set(f"config:{key}", val):
+            flash(f"config:{key} not stored", "error")
+            continue
+        saved.append(key)
     flash(f"Saved {len(saved)} config key(s). Restart or reload dns_server to apply.", "success")
     group = request.form.get("_active_group", "zone")
     return redirect(url_for("config", group=group))
@@ -1974,13 +2034,14 @@ DNSSEC_TMPL = r"""
     <div class="panel-header"><span class="panel-title">Key Inventory</span></div>
     <div class="panel-body">
       <table class="data-table">
-        {% for key, info in dnssec.items() if not key.startswith('nsec') %}
+        {% for key, info in dnssec.items() if key.startswith('dnssec:') %}
         <tr>
           <td class="dim" style="width:180px"><code>{{ key }}</code></td>
           <td>
             {% if info.present %}
               <span class="status-dot ok" style="display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--green);margin-right:5px"></span>
               <span style="color:var(--green)">Present</span>
+              {% if info.state %}<span class="dim">· {{ info.state|capitalize }}</span>{% endif %}
             {% else %}
               <span class="status-dot" style="display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--red);margin-right:5px"></span>
               <span style="color:var(--red)">Missing</span>
@@ -1989,6 +2050,11 @@ DNSSEC_TMPL = r"""
         </tr>
         {% endfor %}
       </table>
+      <p class="hint" style="margin-top:10px">
+        {% if dnssec.encryption %}Secrets in Valkey: {{ dnssec.encryption }}
+        (<code>tools/dns-secret</code>).
+        {% else %}Run <code>make tools/dns-secret</code> to see whether they are encrypted.{% endif %}
+      </p>
     </div>
   </div>
 
@@ -2214,13 +2280,12 @@ def pki():
     }
     values = {f["key"]: vk_get(f"config:{f['key']}") for fs in pki_fields.values() for f in fs}
     cert_val  = vk_get("config:tls_cert_pem")
-    key_val   = vk_get("config:tls_key_pem")
     mtls_val  = vk_get("config:mtls_ca_pem")
     est_ca    = vk_get("est:cacerts")
     return render(PKI_TMPL, active="pki", page_title="PKI / TLS",
         pki_fields=pki_fields, values=values,
         cert_present=bool(cert_val), cert_lines=cert_val.count("\n"),
-        key_present=bool(key_val), mtls_present=bool(mtls_val),
+        key_present=vk_is_set("config:tls_key_pem"), mtls_present=bool(mtls_val),
         est_cacerts=bool(est_ca))
 
 
@@ -2250,7 +2315,13 @@ def pki_upload_pem():
         return redirect(url_for("pki"))
     if not pem_val.startswith("-----BEGIN"):
         flash("Value does not look like a PEM block.", "warning")
-    vk_set(f"config:{pem_key}", pem_val)
+    if pem_key == "tls_key_pem":
+        err = secret_set(f"config:{pem_key}", pem_val)
+    else:
+        err = "" if vk_set(f"config:{pem_key}", pem_val) else f"config:{pem_key} not stored"
+    if err:
+        flash(err, "error")
+        return redirect(url_for("pki"))
     flash(f"Stored config:{pem_key} ({len(pem_val)} chars). Server will hot-reload TLS.", "success")
     return redirect(url_for("pki"))
 
@@ -2482,16 +2553,14 @@ def valkey_explorer():
     if pattern:
         try:
             keys = vk.scan_match(pattern)
-            values = vk.mget(keys) if keys else []
-            ttls   = [vk.ttl(k) for k in keys]
-            # Mask secret-bearing values so a read-only Explorer view never
-            # leaks the TSIG/cookie secret or DNSSEC private keys.
+            # Secrets are not even fetched.
+            public = [k for k in keys if not is_secret_key(k)]
+            values = dict(zip(public, vk.mget(public)))
             results = [{"key": k,
-                        "value": ("••• (hidden)" if is_secret_key(k)
-                                  else (v or "")),
-                        "ttl": t,
+                        "value": "••• (hidden)" if is_secret_key(k) else (values.get(k) or ""),
+                        "ttl": vk.ttl(k),
                         "secret": is_secret_key(k)}
-                       for k, v, t in zip(keys, values, ttls)]
+                       for k in keys]
             results.sort(key=lambda r: r["key"])
         except ValkeyError:
             results = []

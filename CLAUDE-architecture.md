@@ -264,7 +264,7 @@ ADR-003/004, which is why those come first.
 
 **Status:** **Accepted (2026-12-28)** — option **B**, with one key per class of
 secret instead of a single master key. `CLAUDE-key-custody.md`: every daemon can read
-and write sealed secrets; `tools/dns-secret` switches it on; the dashboard (Add 5) is still to come. KSK in an HSM (option C) deferred there as Add 6.
+and write sealed secrets; `tools/dns-secret` switches it on, and the dashboard stores secrets through it. KSK in an HSM (option C) deferred there as Add 6.
 
 ## Context
 
