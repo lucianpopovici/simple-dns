@@ -40,6 +40,7 @@
  * config:dso_keepalive_ms tune the RFC 8490 session timers (defaults 15000
  * each, matching the RFC's own defaults).
  */
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -59,6 +60,7 @@
 #include <net/if.h>
 
 #include "dns_wire.h"
+#include "secret_vk.h"
 #include "sandbox.h"
 
 #define MDNS_PORT 5353
@@ -174,6 +176,12 @@ static int vk_get(const char *key, char *out, int olen) {
         return 0;
     safe_strcpy(out, r.str, olen);
     return 1;
+}
+/* Read a secret, sealed or not (secret_vk.h): 1 found, 0 absent, negative = cannot
+ * be read or opened, which must never be taken for absent. */
+static int vk_get_secret(const char *key, char *out, size_t olen) {
+    sec_vk_t v = {&vk, &g_vk_mutex, g_valkey_host, g_valkey_port, g_valkey_pass, dns_log};
+    return sec_vk_get(&v, key, out, olen, NULL);
 }
 
 /* Look up a shared authoritative record by name across all zones.
@@ -1316,8 +1324,12 @@ static void dso_tls_reload(void) {
     if (!g_dso_enabled)
         return;
     char blob[24576], cert[16384], key[8192];
-    if (!vk_get("cert:current", blob, sizeof(blob)) || !blob[0] ||
-        cert_current_split(blob, cert, sizeof(cert), key, sizeof(key)) < 0) {
+    int got = vk_get_secret("cert:current", blob, sizeof(blob));
+    if (got < 0) {
+        dns_log(LOG_ERR, "[DSO] cert:current cannot be read — keeping the previous one (if any)\n");
+        return;
+    }
+    if (!got || !blob[0] || cert_current_split(blob, cert, sizeof(cert), key, sizeof(key)) < 0) {
         dns_log(LOG_WARNING, "[DSO] cert:current unavailable/unparseable — Push listener stays "
                              "down until a cert is published (RFC 8765 requires TLS, never "
                              "plaintext)\n");
@@ -2278,7 +2290,9 @@ int main(int argc, char **argv) {
     (void) argc;
     (void) argv;
     srand((unsigned) time(NULL) ^ (unsigned) getpid());
-    if (load_config() < 0)
+    /* CSA-DOS-010: a Push client that hangs up mid-write must not end mdnsd */
+    signal(SIGPIPE, SIG_IGN);
+    if (sec_startup(dns_log) != 0 || load_config() < 0)
         return 1;
     if (schema_gate() != 0)
         return 1;

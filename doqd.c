@@ -31,6 +31,7 @@
  * TLS material: cert:current (written by certd), falling back to
  * config:tls_cert_pem/config:tls_key_pem — same contract as dnsd/apid.
  */
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,6 +55,7 @@
 #include <openssl/quic.h>
 
 #include "dns_wire.h"
+#include "secret_vk.h"
 #include "quic_srv.h"
 #include "sandbox.h"
 
@@ -137,6 +139,12 @@ static int vk_get(const char *key, char *out, int olen) {
     safe_strcpy(out, r.str, olen);
     return 1;
 }
+/* Read a secret, sealed or not (secret_vk.h): 1 found, 0 absent, negative = cannot
+ * be read or opened, which must never be taken for absent. */
+static int vk_get_secret(const char *key, char *out, size_t olen) {
+    sec_vk_t v = {&vk, &g_vk_mutex, g_valkey_host, g_valkey_port, g_valkey_pass, dns_log};
+    return sec_vk_get(&v, key, out, olen, NULL);
+}
 
 /* ── RFC 9250 §4.2 stream framing — a pure function, fuzzed without a live
  * QUIC socket (make fuzz-doq). A DoQ stream carries exactly one 2-octet-
@@ -167,13 +175,16 @@ static const unsigned char DOQ_ALPN[] = {3, 'd', 'o', 'q'};
  * same contract dnsd/apid use. */
 static int tls_material_load(void) {
     char blob[MAX_PEM];
-    if (vk_get("cert:current", blob, sizeof(blob)) && blob[0] &&
+    int got = vk_get_secret("cert:current", blob, sizeof(blob));
+    if (got < 0)
+        return 0; /* not a reason to fall back to an older certificate */
+    if (got && blob[0] &&
         cert_current_split(blob, g_tls_cert_pem, sizeof(g_tls_cert_pem), g_tls_key_pem,
                            sizeof(g_tls_key_pem)) == 0)
         return 1;
     char cert[MAX_PEM] = "", key[MAX_PEM] = "";
     int have_cert = vk_get("config:tls_cert_pem", cert, sizeof(cert)) && cert[0];
-    int have_key = vk_get("config:tls_key_pem", key, sizeof(key)) && key[0];
+    int have_key = vk_get_secret("config:tls_key_pem", key, sizeof(key)) == 1 && key[0];
     if (have_cert && have_key) {
         safe_strcpy(g_tls_cert_pem, cert, sizeof(g_tls_cert_pem));
         safe_strcpy(g_tls_key_pem, key, sizeof(g_tls_key_pem));
@@ -650,7 +661,9 @@ static void apply_doqd_sandbox(void) {
 int main(int argc, char **argv) {
     (void) argc;
     (void) argv;
-    if (load_config() < 0)
+    /* as every other daemon: a peer closing a socket is an error, not the end */
+    signal(SIGPIPE, SIG_IGN);
+    if (sec_startup(dns_log) != 0 || load_config() < 0)
         return 1;
     if (schema_gate() != 0)
         return 1;

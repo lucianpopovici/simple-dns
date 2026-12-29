@@ -870,3 +870,16 @@ cache for the same name replaced and freed it in between. The mDNS path also fre
 an inserted entry when the reply held no `IN` answer. A client only has to ask for
 one name from several sockets. Fixed by persisting before inserting and not freeing
 after. `make check-resolverd-cache-race` crashed the old code in 3 of 3 runs.
+
+#### CSA-AUTH-008 — TSIG switched off by a failed read  [High] [Fixed 2026-12-28]
+
+A config reload while Valkey refused or failed the read of `config:tsig_secret_b64`
+took the secret for unset. `dnsd` then served unsigned zone transfers to any address
+in `axfr_allow` until the next reload that could read it. Reproduced @ 88b9a18. It
+now keeps the secret in memory, and refuses everything if it has none.
+
+#### CSA-DOS-010 — A client hanging up on the Push port ends mdnsd  [High] [Fixed 2026-12-28]
+
+`mdnsd` did not ignore SIGPIPE. One TLS connection to `config:dso_port`, closed right
+after the handshake, terminated it; no login is needed. Reproduced @ 88b9a18 with the
+production build. Only with `config:dso_enabled`. `doqd` lacked the same line.

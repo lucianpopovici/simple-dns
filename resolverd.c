@@ -119,6 +119,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include "dns_wire.h"
+#include "secret_vk.h"
 #include "policy_live.h"
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -5926,7 +5927,7 @@ int main(int argc, char **argv) {
         return result.rcode;
     }
     /* Default: proxy mode */
-    if (schema_gate() != 0)
+    if (sec_startup(resolverd_log) != 0 || schema_gate() != 0)
         return 1;
     mode_proxy = 1;
     if (mode_proxy) {

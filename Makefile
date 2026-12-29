@@ -29,15 +29,17 @@
 # ── Source & output names ────────────────────────────────────────────────────
 # libdnswire (dns_wire.c/h) is the single shared wire-format implementation
 # (migration Step 1); every binary compiles it in.
-WIRE_SRC   := dns_wire.c
+# secret.c/h (sealed values, key file) and secret_vk.c/h (reading them from
+# Valkey) go with it: every daemon reads at least one secret.
+SECRET_SRC := secret.c
+SECRET_HDR := secret.h
+WIRE_SRC   := dns_wire.c $(SECRET_SRC) secret_vk.c
+WIRE_HDR   := dns_wire.h $(SECRET_HDR) secret_vk.h
 # Shared privilege-drop / chroot / seccomp sandbox (sandbox.c/h); linked by the
 # daemons that confine themselves after binding (dnsd, resolverd).
 SANDBOX_SRC := sandbox.c
 # apid: HTTP front end; nghttp2 (HTTP/2) is its only extra dependency.
 # libpolicy and its runtime: dnsd and resolverd enforce the same code.
-# Secrets encrypted at rest (CLAUDE-key-custody.md)
-SECRET_SRC := secret.c
-SECRET_HDR := secret.h
 POLICY_SRC := policy.c policy_store.c policy_live.c policy_geo.c
 POLICY_HDR := policy.h policy_store.h policy_live.h policy_geo.h
 # Location rules (CLAUDE-policy.md Add 5): libmaxminddb is optional, and only
@@ -48,7 +50,7 @@ GEO_CFLAGS := -DHAVE_MAXMINDDB $(shell pkg-config --cflags libmaxminddb)
 GEO_LIBS   := $(shell pkg-config --libs libmaxminddb)
 endif
 APID_SRC   := apid.c apid_req.c apid_h2.c relay_pool.c $(POLICY_SRC) $(WIRE_SRC) $(SANDBOX_SRC)
-APID_HDR   := apid_req.h apid_h2.h relay_pool.h $(POLICY_HDR) dns_wire.h sandbox.h
+APID_HDR   := apid_req.h apid_h2.h relay_pool.h $(POLICY_HDR) $(WIRE_HDR) sandbox.h
 NGHTTP2_MIN := 1.59.0
 NGHTTP2_CFLAGS = $(shell pkg-config --cflags libnghttp2 2>/dev/null)
 NGHTTP2_LIBS   = $(shell pkg-config --libs libnghttp2 2>/dev/null || echo -lnghttp2)
@@ -149,7 +151,7 @@ VERSION_FLAGS := -DBUILD_VERSION='"$(GIT_SHA)"' -DBUILD_DATE='"$(BUILD_DATE)"'
 # Phony targets
 # =============================================================================
 .PHONY: all prod debug clean sign sign-openssl verify install uninstall \
-        check check-cds check-catalog check-scan-equivalence check-axfr-concurrency check-resolverd check-resolverd-cache check-resolverd-cache-race check-resolverd-pog check-resolverd-cookie check-dnssec check-dnssec-live check-dnssec-validate check-ent check-tcp-plain check-resolverd-stress check-resolverd-tsan check-client-identity check-xfr-tsig-required check-qlog-escape check-sandbox-threads check-resolverd-acl check-resolverd-proxy check-relay-pool check-apid-concurrency check-mdnsd-lookup check-dashboard-csrf check-sidecar-sandbox check-oob-reads check-dashboard-throttle check-notify-secondary check-reload-serial check-reload-tsan check-dnsd-serve-stale check-valkey-reconnect check-rrsig-signer check-dnssec-key-safety check-dnssec-reload-race check-axfr check-ixfr check-ixfr-wrap check-ixfr-client check-xfr-client check-xfr-refresh check-xfr-tsig check-dot-mtls check-ddns-acl check-ddns-sweeper check-notify check-ptr check-role check-sig0 check-update-auth check-srp check-forwarder check-lb check-lb-health check-wire check-conformance check-frag check-negttl check-svcb check-zonemd check-csync check-dnsxl check-rr-rotate check-enum check-enum-provision check-apid-auth check-classless-atomic check-rollover-txn check-txn-atomicity check-2317 check-zoneversion check-xot check-parent-notify check-error-reporting check-id-server check-ari check-acme-challenges check-caa check-star check-dns0x20 check-serve-stale check-aggressive-nsec check-ede check-ddr check-dns64 check-dp check-dso check-doq check-doq-behaviour check-eppd fuzz-wire fuzz-response fuzz-dnsd fuzz-tlv fuzz-doq fuzz-eppd gen-signing-key help ossl-sanity doqd-ossl-sanity apid-deps-sanity check-apid-http2 fuzz-apid-h2 check-policy fuzz-policy check-secret fuzz-secret policy-tools check-policy-store check-sync-policy check-policy-dnsd check-policy-resolverd check-policy-identity check-policy-geo bgp-tools check-bgp-asn check-asnfeedd fuzz-mrt check-doh3 fuzz-doh3 doh3d doh3d_debug doh3d-deps-sanity \
+        check check-cds check-catalog check-scan-equivalence check-axfr-concurrency check-resolverd check-resolverd-cache check-resolverd-cache-race check-resolverd-pog check-resolverd-cookie check-dnssec check-dnssec-live check-dnssec-validate check-ent check-tcp-plain check-resolverd-stress check-resolverd-tsan check-client-identity check-xfr-tsig-required check-qlog-escape check-sandbox-threads check-resolverd-acl check-resolverd-proxy check-relay-pool check-apid-concurrency check-mdnsd-lookup check-dashboard-csrf check-sidecar-sandbox check-oob-reads check-dashboard-throttle check-notify-secondary check-reload-serial check-reload-tsan check-dnsd-serve-stale check-valkey-reconnect check-rrsig-signer check-dnssec-key-safety check-dnssec-reload-race check-axfr check-ixfr check-ixfr-wrap check-ixfr-client check-xfr-client check-xfr-refresh check-xfr-tsig check-dot-mtls check-ddns-acl check-ddns-sweeper check-notify check-ptr check-role check-sig0 check-update-auth check-srp check-forwarder check-lb check-lb-health check-wire check-conformance check-frag check-negttl check-svcb check-zonemd check-csync check-dnsxl check-rr-rotate check-enum check-enum-provision check-apid-auth check-classless-atomic check-rollover-txn check-txn-atomicity check-2317 check-zoneversion check-xot check-parent-notify check-error-reporting check-id-server check-ari check-acme-challenges check-caa check-star check-dns0x20 check-serve-stale check-aggressive-nsec check-ede check-ddr check-dns64 check-dp check-dso check-doq check-doq-behaviour check-eppd fuzz-wire fuzz-response fuzz-dnsd fuzz-tlv fuzz-doq fuzz-eppd gen-signing-key help ossl-sanity doqd-ossl-sanity apid-deps-sanity check-apid-http2 fuzz-apid-h2 check-policy fuzz-policy check-secret check-secret-live fuzz-secret policy-tools check-policy-store check-sync-policy check-policy-dnsd check-policy-resolverd check-policy-identity check-policy-geo bgp-tools check-bgp-asn check-asnfeedd fuzz-mrt check-doh3 fuzz-doh3 doh3d doh3d_debug doh3d-deps-sanity \
         certd certd_debug mdnsd mdnsd_debug apid apid_debug resolverd resolverd_debug doqd doqd_debug eppd eppd_debug
 
 # Fail fast, with an actionable message, if the OpenSSL paths are wrong —
@@ -200,7 +202,7 @@ all: prod
 # =============================================================================
 prod: $(BIN) sign
 
-$(BIN): $(SRC) $(POLICY_HDR) dns_wire.h sandbox.h | ossl-sanity
+$(BIN): $(SRC) $(POLICY_HDR) $(WIRE_HDR) sandbox.h | ossl-sanity
 	@echo "  CC [PROD]  $@"
 	$(CC) $(CSTD) $(GEO_CFLAGS) $(WARN) $(PROD_FLAGS) $(VERSION_FLAGS) $(SECCOMP_CFLAGS) \
 	      $(INCLUDES) -o $@ $(filter %.c,$^) $(LIBS) $(GEO_LIBS) $(SECCOMP_LIBS)
@@ -219,7 +221,7 @@ $(BIN): $(SRC) $(POLICY_HDR) dns_wire.h sandbox.h | ossl-sanity
 # =============================================================================
 debug: $(BIN_DEBUG)
 
-$(BIN_DEBUG): $(SRC) $(POLICY_HDR) dns_wire.h sandbox.h | ossl-sanity
+$(BIN_DEBUG): $(SRC) $(POLICY_HDR) $(WIRE_HDR) sandbox.h | ossl-sanity
 	@echo "  CC [DEBUG] $@"
 	$(CC) $(CSTD) $(GEO_CFLAGS) $(WARN) $(DEBUG_FLAGS) $(VERSION_FLAGS) $(SECCOMP_CFLAGS) \
 	      $(INCLUDES) -o $@ $(filter %.c,$^) $(LIBS) $(GEO_LIBS) $(SECCOMP_LIBS)
@@ -227,13 +229,13 @@ $(BIN_DEBUG): $(SRC) $(POLICY_HDR) dns_wire.h sandbox.h | ossl-sanity
 # =============================================================================
 # certd — certificate manager sidecar (ACME + EST; migration Step 2)
 # =============================================================================
-certd: certd.c $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h | ossl-sanity
+certd: certd.c $(WIRE_SRC) $(SANDBOX_SRC) $(WIRE_HDR) sandbox.h | ossl-sanity
 	@echo "  CC [PROD]  $@"
 	$(CC) $(CSTD) $(WARN) $(PROD_FLAGS) $(VERSION_FLAGS) $(SECCOMP_CFLAGS) \
 	      $(INCLUDES) -o $@ $(filter %.c,$^) $(LIBS) $(SECCOMP_LIBS)
 	strip --strip-unneeded $@
 
-certd_debug: certd.c $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h | ossl-sanity
+certd_debug: certd.c $(WIRE_SRC) $(SANDBOX_SRC) $(WIRE_HDR) sandbox.h | ossl-sanity
 	@echo "  CC [DEBUG] $@"
 	$(CC) $(CSTD) $(WARN) $(DEBUG_FLAGS) $(VERSION_FLAGS) $(SECCOMP_CFLAGS) \
 	      $(INCLUDES) -o $@ $(filter %.c,$^) $(LIBS) $(SECCOMP_LIBS)
@@ -241,13 +243,13 @@ certd_debug: certd.c $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h | ossl-sani
 # =============================================================================
 # mdnsd — mDNS / DNS-SD responder (link-local; migration Step 3)
 # =============================================================================
-mdnsd: mdnsd.c $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h | ossl-sanity
+mdnsd: mdnsd.c $(WIRE_SRC) $(SANDBOX_SRC) $(WIRE_HDR) sandbox.h | ossl-sanity
 	@echo "  CC [PROD]  $@"
 	$(CC) $(CSTD) $(WARN) $(PROD_FLAGS) $(VERSION_FLAGS) $(SECCOMP_CFLAGS) \
 	      $(INCLUDES) -o $@ $(filter %.c,$^) $(LIBS) $(SECCOMP_LIBS)
 	strip --strip-unneeded $@
 
-mdnsd_debug: mdnsd.c $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h | ossl-sanity
+mdnsd_debug: mdnsd.c $(WIRE_SRC) $(SANDBOX_SRC) $(WIRE_HDR) sandbox.h | ossl-sanity
 	@echo "  CC [DEBUG] $@"
 	$(CC) $(CSTD) $(WARN) $(DEBUG_FLAGS) $(VERSION_FLAGS) $(SECCOMP_CFLAGS) \
 	      $(INCLUDES) -o $@ $(filter %.c,$^) $(LIBS) $(SECCOMP_LIBS)
@@ -283,7 +285,7 @@ NGHTTP3_CFLAGS ?= $(shell pkg-config --cflags libnghttp3 2>/dev/null)
 NGHTTP3_LIBS   ?= $(shell pkg-config --libs libnghttp3 2>/dev/null)
 NGHTTP3_RPATH  ?= $(shell pkg-config --variable=libdir libnghttp3 2>/dev/null | sed 's/^/-Wl,-rpath,/')
 DOH3_SRC = doh3d.c doh3_req.c apid_req.c quic_srv.c relay_pool.c $(POLICY_SRC)
-DOH3_HDR = doh3_req.h apid_req.h quic_srv.h relay_pool.h $(POLICY_HDR) dns_wire.h sandbox.h
+DOH3_HDR = doh3_req.h apid_req.h quic_srv.h relay_pool.h $(POLICY_HDR) $(WIRE_HDR) sandbox.h
 
 doh3d-deps-sanity: doqd-ossl-sanity
 	@pkg-config --exists libnghttp3 || [ -n "$(NGHTTP3_LIBS)" ] || \
@@ -300,13 +302,13 @@ doh3d_debug: $(DOH3_SRC) $(WIRE_SRC) $(SANDBOX_SRC) $(DOH3_HDR) | doh3d-deps-san
 	$(CC) $(CSTD) $(WARN) $(DEBUG_FLAGS) $(VERSION_FLAGS) $(SECCOMP_CFLAGS) $(NGHTTP3_CFLAGS) \
 	      $(INCLUDES) -o $@ $(filter %.c,$^) $(LIBS) $(NGHTTP3_LIBS) $(NGHTTP3_RPATH) $(SECCOMP_LIBS)
 
-doqd: doqd.c quic_srv.c $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h quic_srv.h | doqd-ossl-sanity
+doqd: doqd.c quic_srv.c $(WIRE_SRC) $(SANDBOX_SRC) $(WIRE_HDR) sandbox.h quic_srv.h | doqd-ossl-sanity
 	@echo "  CC [PROD]  $@"
 	$(CC) $(CSTD) $(WARN) $(PROD_FLAGS) $(VERSION_FLAGS) $(SECCOMP_CFLAGS) \
 	      $(INCLUDES) -o $@ $(filter %.c,$^) $(LIBS) $(SECCOMP_LIBS)
 	strip --strip-unneeded $@
 
-doqd_debug: doqd.c quic_srv.c $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h quic_srv.h | doqd-ossl-sanity
+doqd_debug: doqd.c quic_srv.c $(WIRE_SRC) $(SANDBOX_SRC) $(WIRE_HDR) sandbox.h quic_srv.h | doqd-ossl-sanity
 	@echo "  CC [DEBUG] $@"
 	$(CC) $(CSTD) $(WARN) $(DEBUG_FLAGS) $(VERSION_FLAGS) $(SECCOMP_CFLAGS) \
 	      $(INCLUDES) -o $@ $(filter %.c,$^) $(LIBS) $(SECCOMP_LIBS)
@@ -326,20 +328,20 @@ doqd_debug: doqd.c quic_srv.c $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h qu
 # see the header of object_graph.h) backing RESOLVERD_CACHE_BACKEND=objectdb.
 POG_SRC = object_graph.c
 
-resolverd: resolverd.c $(POLICY_SRC) $(WIRE_SRC) $(SANDBOX_SRC) $(POG_SRC) $(POLICY_HDR) dns_wire.h sandbox.h object_graph.h | ossl-sanity
+resolverd: resolverd.c $(POLICY_SRC) $(WIRE_SRC) $(SANDBOX_SRC) $(POG_SRC) $(POLICY_HDR) $(WIRE_HDR) sandbox.h object_graph.h | ossl-sanity
 	@echo "  CC [PROD]  $@"
 	$(CC) $(CSTD) $(GEO_CFLAGS) $(WARN) -Wno-misleading-indentation $(PROD_FLAGS) $(VERSION_FLAGS) \
 	      $(SECCOMP_CFLAGS) $(INCLUDES) -o $@ $(filter %.c,$^) $(LIBS) $(GEO_LIBS) $(SECCOMP_LIBS)
 	strip --strip-unneeded $@
 
-resolverd_tsan: resolverd.c $(POLICY_SRC) $(WIRE_SRC) $(SANDBOX_SRC) $(POG_SRC) $(POLICY_HDR) dns_wire.h sandbox.h object_graph.h | ossl-sanity
+resolverd_tsan: resolverd.c $(POLICY_SRC) $(WIRE_SRC) $(SANDBOX_SRC) $(POG_SRC) $(POLICY_HDR) $(WIRE_HDR) sandbox.h object_graph.h | ossl-sanity
 	@echo "  CC [TSAN]  $@"
 	$(CC) $(CSTD) $(GEO_CFLAGS) $(WARN) -Wno-misleading-indentation $(TSAN_FLAGS) $(VERSION_FLAGS) \
 	      $(SECCOMP_CFLAGS) $(INCLUDES) -o $@ $(filter %.c,$^) $(LIBS) $(GEO_LIBS) $(SECCOMP_LIBS)
 
 # Built and run, not blocking: dnsd's live config reload is a known
 # reader/writer race (CSA-CONC-002) with its own fix.
-dns_server_tsan: $(SRC) $(POLICY_HDR) dns_wire.h sandbox.h | ossl-sanity
+dns_server_tsan: $(SRC) $(POLICY_HDR) $(WIRE_HDR) sandbox.h | ossl-sanity
 	@echo "  CC [TSAN]  $@"
 	$(CC) $(CSTD) $(GEO_CFLAGS) $(WARN) $(TSAN_FLAGS) $(VERSION_FLAGS) $(SECCOMP_CFLAGS) \
 	      $(INCLUDES) -o $@ $(filter %.c,$^) $(LIBS) $(GEO_LIBS) $(SECCOMP_LIBS)
@@ -347,7 +349,7 @@ dns_server_tsan: $(SRC) $(POLICY_HDR) dns_wire.h sandbox.h | ossl-sanity
 tests/udp_stress: tests/udp_stress.c
 	$(CC) $(CSTD) -O2 -Wall -Wextra -o $@ $< -lpthread
 
-resolverd_debug: resolverd.c $(POLICY_SRC) $(WIRE_SRC) $(SANDBOX_SRC) $(POG_SRC) $(POLICY_HDR) dns_wire.h sandbox.h object_graph.h | ossl-sanity
+resolverd_debug: resolverd.c $(POLICY_SRC) $(WIRE_SRC) $(SANDBOX_SRC) $(POG_SRC) $(POLICY_HDR) $(WIRE_HDR) sandbox.h object_graph.h | ossl-sanity
 	@echo "  CC [DEBUG] $@"
 	$(CC) $(CSTD) $(GEO_CFLAGS) $(WARN) -Wno-misleading-indentation $(DEBUG_FLAGS) $(VERSION_FLAGS) \
 	      $(SECCOMP_CFLAGS) $(INCLUDES) -o $@ $(filter %.c,$^) $(LIBS) $(GEO_LIBS) $(SECCOMP_LIBS)
@@ -362,13 +364,13 @@ resolverd_debug: resolverd.c $(POLICY_SRC) $(WIRE_SRC) $(SANDBOX_SRC) $(POG_SRC)
 # (the first non-dnsd/resolverd daemon to use libsandbox) but not POG_SRC —
 # eppd has no cache tier.
 # =============================================================================
-eppd: eppd.c $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h | ossl-sanity
+eppd: eppd.c $(WIRE_SRC) $(SANDBOX_SRC) $(WIRE_HDR) sandbox.h | ossl-sanity
 	@echo "  CC [PROD]  $@"
 	$(CC) $(CSTD) $(WARN) $(PROD_FLAGS) $(VERSION_FLAGS) \
 	      $(SECCOMP_CFLAGS) $(INCLUDES) -o $@ $(filter %.c,$^) $(LIBS) $(SECCOMP_LIBS)
 	strip --strip-unneeded $@
 
-eppd_debug: eppd.c $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h | ossl-sanity
+eppd_debug: eppd.c $(WIRE_SRC) $(SANDBOX_SRC) $(WIRE_HDR) sandbox.h | ossl-sanity
 	@echo "  CC [DEBUG] $@"
 	$(CC) $(CSTD) $(WARN) $(DEBUG_FLAGS) $(VERSION_FLAGS) \
 	      $(SECCOMP_CFLAGS) $(INCLUDES) -o $@ $(filter %.c,$^) $(LIBS) $(SECCOMP_LIBS)
@@ -477,7 +479,7 @@ uninstall:
 # DNSSEC known-answer + negative tests.
 # Includes resolverd.c with -DUNIT_TEST, so it inherits that file's (dense,
 # pre-clang-format) style — suppress the indentation warning for now.
-check-dnssec: tests/test_dnssec_verify.c tests/test_rollover.c resolverd.c $(POLICY_SRC) $(POLICY_HDR) $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h | ossl-sanity
+check-dnssec: tests/test_dnssec_verify.c tests/test_rollover.c resolverd.c $(POLICY_SRC) $(POLICY_HDR) $(WIRE_SRC) $(SANDBOX_SRC) $(WIRE_HDR) sandbox.h | ossl-sanity
 	@echo "  CC [TEST]  tests/test_dnssec_verify"
 	$(CC) $(CSTD) $(WARN) -Wno-misleading-indentation $(DEBUG_FLAGS) \
 	      $(INCLUDES) -I. -o tests/test_dnssec_verify \
@@ -492,7 +494,7 @@ check-dnssec: tests/test_dnssec_verify.c tests/test_rollover.c resolverd.c $(POL
 
 # RFC 8198 aggressive NSEC/NSEC3 cache: rdata extraction, gap-covering
 # lookup, and end-to-end SOA+NSEC authority-section validation.
-check-aggressive-nsec: tests/test_aggressive_nsec.c resolverd.c $(POLICY_SRC) $(POLICY_HDR) $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h | ossl-sanity
+check-aggressive-nsec: tests/test_aggressive_nsec.c resolverd.c $(POLICY_SRC) $(POLICY_HDR) $(WIRE_SRC) $(SANDBOX_SRC) $(WIRE_HDR) sandbox.h | ossl-sanity
 	@echo "  CC [TEST]  tests/test_aggressive_nsec"
 	$(CC) $(CSTD) $(WARN) -Wno-misleading-indentation -Wno-unused-function \
 	      $(DEBUG_FLAGS) \
@@ -503,7 +505,7 @@ check-aggressive-nsec: tests/test_aggressive_nsec.c resolverd.c $(POLICY_SRC) $(
 # name_from_wire compression-handling tests.
 # -Wno-unused-function: -DUNIT_TEST compiles out resolverd.c's main(), which
 # is the only caller of some helpers.
-check-conformance: tests/test_conformance.c $(WIRE_SRC) dns_wire.h | ossl-sanity
+check-conformance: tests/test_conformance.c $(WIRE_SRC) $(WIRE_HDR) | ossl-sanity
 	@echo "  CC [TEST]  tests/test_conformance"
 	$(CC) $(CSTD) $(WARN) \
 	      $(DEBUG_FLAGS) \
@@ -973,7 +975,7 @@ check-resolverd-proxy: $(BIN_DEBUG) resolverd_debug
 # but a compiler.
 # Policy engine (CLAUDE-policy.md Add 1): the unit table under ASan+UBSan, then
 # the speed bound on an optimised build.
-check-policy: tests/test_policy.c policy.c policy.h $(WIRE_SRC) dns_wire.h | ossl-sanity
+check-policy: tests/test_policy.c policy.c policy.h $(WIRE_SRC) $(WIRE_HDR) | ossl-sanity
 	@echo "  CC [TEST]  tests/test_policy"
 	@$(CC) $(CSTD) $(WARN) $(DEBUG_FLAGS) $(INCLUDES) -I. -o tests/test_policy \
 	      tests/test_policy.c policy.c $(WIRE_SRC) $(LIBS)
@@ -989,6 +991,14 @@ check-secret: tests/test_secret.c $(SECRET_SRC) $(SECRET_HDR) dns_wire.h | ossl-
 	      tests/test_secret.c $(LIBS)
 	./tests/test_secret
 
+# Every daemon reads sealed secrets, and copes with ones it cannot open (Add 2).
+# Starts its own Valkey. With OpenSSL >= 4.0, SECRET_QUIC="./doqd_debug
+# ./doh3d_debug" adds the QUIC daemons.
+check-secret-live: $(BIN_DEBUG) certd_debug apid_debug eppd_debug mdnsd_debug tests/test_secret_live.py tests/sealing.py tests/dnssec_keys.py
+	@echo "  CHECK  sealed secrets in every daemon (own Valkey, dnspython, cryptography)"
+	@python3 -c 'import dns.dnssec, cryptography' 2>/dev/null || { echo "  SKIP  python3 dnspython/cryptography not installed"; exit $(if $(filter 1,$(CHECK_STRICT)),1,0); }; \
+	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_secret_live.py . $(SECRET_QUIC)
+
 fuzz-secret: fuzz/fuzz_secret.c $(SECRET_SRC) $(SECRET_HDR) | ossl-sanity
 	@echo "  CC [FUZZ]  fuzz_secret (sealed values + key file; clang, ASan+UBSan+libFuzzer)"
 	clang -g -O1 -fsanitize=fuzzer,address,undefined -D_GNU_SOURCE -I. -I$(OSSL_INC) \
@@ -997,7 +1007,7 @@ fuzz-secret: fuzz/fuzz_secret.c $(SECRET_SRC) $(SECRET_HDR) | ossl-sanity
 	./fuzz/fuzz_secret fuzz/corpus_secret -max_total_time=60 -max_len=1024 \
 	      -timeout=10 -print_final_stats=1
 
-fuzz-policy: fuzz/fuzz_policy.c policy.c policy.h $(WIRE_SRC) dns_wire.h | ossl-sanity
+fuzz-policy: fuzz/fuzz_policy.c policy.c policy.h $(WIRE_SRC) $(WIRE_HDR) | ossl-sanity
 	@echo "  CC [FUZZ]  fuzz_policy (compile + evaluate; clang, ASan+UBSan+libFuzzer)"
 	clang -g -O1 -fsanitize=fuzzer,address,undefined -D_GNU_SOURCE -I. -I$(OSSL_INC) \
 	      -o fuzz/fuzz_policy fuzz/fuzz_policy.c policy.c $(WIRE_SRC) \
@@ -1006,7 +1016,7 @@ fuzz-policy: fuzz/fuzz_policy.c policy.c policy.h $(WIRE_SRC) dns_wire.h | ossl-
 	      -timeout=10 -print_final_stats=1
 
 # Check a policy, ask it about a client, manage its versions in Valkey.
-tools/policy-test: tools/policy_test.c policy.c policy.h policy_store.c policy_store.h policy_geo.c policy_geo.h $(WIRE_SRC) dns_wire.h | ossl-sanity
+tools/policy-test: tools/policy_test.c policy.c policy.h policy_store.c policy_store.h policy_geo.c policy_geo.h $(WIRE_SRC) $(WIRE_HDR) | ossl-sanity
 	@echo "  CC [TOOL]  $@"
 	@$(CC) $(CSTD) $(GEO_CFLAGS) $(WARN) -O2 $(INCLUDES) -I. -o $@ $(filter %.c,$^) $(LIBS) $(GEO_LIBS)
 
@@ -1072,7 +1082,10 @@ fuzz-mrt: fuzz/fuzz_mrt.c tools/mrt.c tools/mrt.h
 # forged identity headers, DoT client certificates.
 check-policy-identity: $(BIN_DEBUG) apid_debug resolverd_debug tools/policy-test tests/test_policy_identity.py
 	@python3 -c 'import dns.message, h2' 2>/dev/null || { echo "  SKIP  python3 dnspython/h2 not installed"; exit 0; }; \
-	 GEO_TEST=$(GEO) python3 tests/test_policy_identity.py ./$(BIN_DEBUG) ./apid_debug ./resolverd_debug ./tools/policy-test
+	 GEO_TEST=$(GEO) python3 tests/test_policy_identity.py ./$(BIN_DEBUG) ./apid_debug ./resolverd_debug ./tools/policy-test && \
+	 { python3 -c 'import cryptography' 2>/dev/null || exit 0; } && \
+	 echo "  again with a sealed token key" && \
+	 SEALED=1 GEO_TEST=$(GEO) python3 tests/test_policy_identity.py ./$(BIN_DEBUG) ./apid_debug ./resolverd_debug ./tools/policy-test
 
 # doh3d end to end (CLAUDE-DoH3.md Add 3). CHECK_STRICT=1 turns the SKIP into
 # a failure.
@@ -1089,7 +1102,7 @@ fuzz-doh3: fuzz/fuzz_doh3.c doh3_req.c apid_req.c dns_wire.c doh3_req.h apid_req
 	mkdir -p fuzz/corpus_doh3
 	./fuzz/fuzz_doh3 -max_total_time=$(or $(FUZZ_SECS),60) fuzz/corpus_doh3
 
-check-relay-pool: tests/test_relay_pool.c relay_pool.c relay_pool.h $(WIRE_SRC) dns_wire.h | ossl-sanity
+check-relay-pool: tests/test_relay_pool.c relay_pool.c relay_pool.h $(WIRE_SRC) $(WIRE_HDR) | ossl-sanity
 	@echo "  CC [TEST]  tests/test_relay_pool"
 	@$(CC) $(CSTD) $(WARN) $(DEBUG_FLAGS) $(INCLUDES) -I. -o tests/test_relay_pool \
 	      tests/test_relay_pool.c relay_pool.c $(WIRE_SRC) $(LIBS)
@@ -1108,7 +1121,7 @@ check-apid-http2: apid_debug resolverd_debug tests/h2_probe.py
 
 # libFuzzer over apid's HTTP/2 request assembly and the DoH request rules
 # (nghttp2 itself is fuzzed upstream).
-fuzz-apid-h2: fuzz/fuzz_apid_h2.c apid_req.c apid_req.h $(WIRE_SRC) dns_wire.h | ossl-sanity
+fuzz-apid-h2: fuzz/fuzz_apid_h2.c apid_req.c apid_req.h $(WIRE_SRC) $(WIRE_HDR) | ossl-sanity
 	@echo "  CC [FUZZ]  fuzz_apid_h2 (request assembly + doh_extract; clang, ASan+UBSan+libFuzzer)"
 	clang -g -O1 -fsanitize=fuzzer,address,undefined -D_GNU_SOURCE -I. -I$(OSSL_INC) \
 	      -o fuzz/fuzz_apid_h2 fuzz/fuzz_apid_h2.c apid_req.c $(WIRE_SRC) \
@@ -1147,7 +1160,7 @@ check-apid-concurrency: apid_debug
 # zone records up by direct GET (suffix walk), never with the qname in a SCAN
 # glob, and only answers on-link sources. Unit test of mdnsd.c (UNIT_TEST);
 # the lookup cases use Valkey on 127.0.0.1:6379.
-check-mdnsd-lookup: tests/test_mdnsd_lookup.c mdnsd.c $(WIRE_SRC) dns_wire.h | ossl-sanity
+check-mdnsd-lookup: tests/test_mdnsd_lookup.c mdnsd.c $(WIRE_SRC) $(WIRE_HDR) | ossl-sanity
 	@echo "  CC [TEST]  tests/test_mdnsd_lookup"
 	$(CC) $(CSTD) $(WARN) -Wno-unused-function $(DEBUG_FLAGS) $(INCLUDES) -I. \
 	      -o tests/test_mdnsd_lookup tests/test_mdnsd_lookup.c $(WIRE_SRC) $(LIBS)
@@ -1493,7 +1506,7 @@ check-negttl: $(BIN_DEBUG)
 # (presentation -> TLV -> wire); then an end-to-end serve check: encode a record
 # with the same test binary, store it as a hex-TLV HTTPS value, and confirm dnsd
 # emits wire that dig parses back to the expected SvcParams.
-check-svcb: tests/test_svcb.c $(BIN_DEBUG) $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h | ossl-sanity
+check-svcb: tests/test_svcb.c $(BIN_DEBUG) $(WIRE_SRC) $(SANDBOX_SRC) $(WIRE_HDR) sandbox.h | ossl-sanity
 	@echo "  CC [TEST]  tests/test_svcb"
 	$(CC) $(CSTD) $(WARN) -Wno-misleading-indentation $(DEBUG_FLAGS) \
 	      $(INCLUDES) -I. -o tests/test_svcb \
@@ -1526,7 +1539,7 @@ check-svcb: tests/test_svcb.c $(BIN_DEBUG) $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h
 # then have an INDEPENDENT python verifier AXFR the live zone and recompute the
 # SIMPLE/SHA-384 digest, asserting it matches what dnsd published. Needs Valkey +
 # python3 (+ dig for the optional presentation-format sanity).
-check-zonemd: tests/test_zonemd.c $(BIN_DEBUG) $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h | ossl-sanity
+check-zonemd: tests/test_zonemd.c $(BIN_DEBUG) $(WIRE_SRC) $(SANDBOX_SRC) $(WIRE_HDR) sandbox.h | ossl-sanity
 	@echo "  CC [TEST]  tests/test_zonemd"
 	$(CC) $(CSTD) $(WARN) -Wno-misleading-indentation $(DEBUG_FLAGS) \
 	      $(INCLUDES) -I. -o tests/test_zonemd \
@@ -1563,7 +1576,7 @@ check-zonemd: tests/test_zonemd.c $(BIN_DEBUG) $(WIRE_SRC) $(SANDBOX_SRC) dns_wi
 # RFC 7477 CSYNC — codec KAT (csync_encode_rdata in libdnswire) plus an
 # integration test: store a CSYNC record in Valkey, run dnsd, and verify `dig`
 # returns the correct type 62 answer.
-check-csync: tests/test_csync.c $(BIN_DEBUG) $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h | ossl-sanity
+check-csync: tests/test_csync.c $(BIN_DEBUG) $(WIRE_SRC) $(SANDBOX_SRC) $(WIRE_HDR) sandbox.h | ossl-sanity
 	@echo "  CC [TEST]  tests/test_csync"
 	$(CC) $(CSTD) $(WARN) -Wno-misleading-indentation $(DEBUG_FLAGS) \
 	      $(INCLUDES) -I. -o tests/test_csync \
@@ -2208,11 +2221,11 @@ check-ari: certd_debug | ossl-sanity
 # rather than a full mock ACME server — this builds certd.c under UNIT_TEST
 # and exercises those helpers directly, including a live TLS handshake
 # against the real tlsalpn01_start listener.
-check-acme-challenges: tests/test_certd_challenges.c certd.c dns_wire.c dns_wire.h | ossl-sanity
+check-acme-challenges: tests/test_certd_challenges.c certd.c $(WIRE_SRC) $(WIRE_HDR) | ossl-sanity
 	@echo "  CC [TEST]  tests/test_certd_challenges (RFC 8737 TLS-ALPN-01 + RFC 8738 IP identifiers)"
 	$(CC) $(CSTD) -Wall -Wextra -Wno-unused-function -DUNIT_TEST $(DEBUG_FLAGS) \
 	      $(INCLUDES) -I. -o tests/test_certd_challenges \
-	      tests/test_certd_challenges.c dns_wire.c $(LIBS)
+	      tests/test_certd_challenges.c $(WIRE_SRC) $(LIBS)
 	./tests/test_certd_challenges
 
 # CLAUDE-certd.md Integration item: honor CAA (8659) before requesting
@@ -2331,7 +2344,7 @@ check-star: certd_debug | ossl-sanity
 	 test -z "$$LEFTOVER" || { echo "  FAIL  acme:star_order_url still set after disabling with an active order"; exit 1; }; \
 	 echo "  OK  recurrent order established once, refreshed via star-certificate only (no reauthorization), and canceled on disable"
 
-check-wire: tests/test_name_from_wire.c resolverd.c $(POLICY_SRC) $(POLICY_HDR) $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h | ossl-sanity
+check-wire: tests/test_name_from_wire.c resolverd.c $(POLICY_SRC) $(POLICY_HDR) $(WIRE_SRC) $(SANDBOX_SRC) $(WIRE_HDR) sandbox.h | ossl-sanity
 	@echo "  CC [TEST]  tests/test_name_from_wire"
 	$(CC) $(CSTD) $(WARN) -Wno-misleading-indentation -Wno-unused-function \
 	      $(DEBUG_FLAGS) \
@@ -2342,7 +2355,7 @@ check-wire: tests/test_name_from_wire.c resolverd.c $(POLICY_SRC) $(POLICY_HDR) 
 # libFuzzer smoke target for the name parser (requires clang). Links OpenSSL
 # because libdnswire's nsec3_hash_raw (RFC 8198 aggressive-cache support) uses
 # EVP SHA-1.
-fuzz-wire: fuzz/fuzz_name_from_wire.c $(WIRE_SRC) dns_wire.h | ossl-sanity
+fuzz-wire: fuzz/fuzz_name_from_wire.c $(WIRE_SRC) $(WIRE_HDR) | ossl-sanity
 	@echo "  CC [FUZZ]  fuzz_name_from_wire (clang, ASan+UBSan+libFuzzer)"
 	clang -g -O1 -fsanitize=fuzzer,address,undefined -I. -I$(OSSL_INC) \
 	      -o fuzz/fuzz_name_from_wire \
@@ -2361,7 +2374,7 @@ fuzz-wire: fuzz/fuzz_name_from_wire.c $(WIRE_SRC) dns_wire.h | ossl-sanity
 # closed port, so no input can reach a real Valkey. Seeds: fuzz/corpus_dnsd
 # (fuzz/gen_corpus_dnsd.py). FUZZ_SECS (default 60).
 FUZZ_SECS ?= 60
-fuzz-dnsd: fuzz/fuzz_dnsd.c dns_server.c $(POLICY_SRC) $(POLICY_HDR) $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h | ossl-sanity
+fuzz-dnsd: fuzz/fuzz_dnsd.c dns_server.c $(POLICY_SRC) $(POLICY_HDR) $(WIRE_SRC) $(SANDBOX_SRC) $(WIRE_HDR) sandbox.h | ossl-sanity
 	@echo "  CC [FUZZ]  fuzz_dnsd (dnsd dns_process + TSIG/SIG(0); clang, ASan+UBSan+libFuzzer)"
 	clang -g -O1 -fsanitize=fuzzer,address,undefined -DUNIT_TEST -D_GNU_SOURCE -I. -I$(OSSL_INC) \
 	      $(SECCOMP_CFLAGS) -Wno-unused-function -Wno-unused-variable \
@@ -2370,7 +2383,7 @@ fuzz-dnsd: fuzz/fuzz_dnsd.c dns_server.c $(POLICY_SRC) $(POLICY_HDR) $(WIRE_SRC)
 	mkdir -p fuzz/corpus_dnsd
 	ASAN_OPTIONS=detect_leaks=0 ./fuzz/fuzz_dnsd -max_total_time=$(FUZZ_SECS) -rss_limit_mb=4096 fuzz/corpus_dnsd
 
-fuzz-response: fuzz/fuzz_response.c resolverd.c $(POLICY_SRC) $(POLICY_HDR) $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h | ossl-sanity
+fuzz-response: fuzz/fuzz_response.c resolverd.c $(POLICY_SRC) $(POLICY_HDR) $(WIRE_SRC) $(SANDBOX_SRC) $(WIRE_HDR) sandbox.h | ossl-sanity
 	@echo "  CC [FUZZ]  fuzz_response (resolverd response parser; clang, ASan+UBSan+libFuzzer)"
 	clang -g -O1 -fsanitize=fuzzer,address,undefined -DUNIT_TEST -I. -I$(OSSL_INC) \
 	      -Wno-unused-function \
@@ -2383,7 +2396,7 @@ fuzz-response: fuzz/fuzz_response.c resolverd.c $(POLICY_SRC) $(POLICY_HDR) $(WI
 # libFuzzer over the ADR-003 length-prefixed TLV codec (structured Valkey values).
 # Reader parses untrusted inter-daemon-bus bytes; writer must not overflow.
 # Links OpenSSL for the same reason as fuzz-wire above.
-fuzz-tlv: fuzz/fuzz_tlv.c $(WIRE_SRC) dns_wire.h | ossl-sanity
+fuzz-tlv: fuzz/fuzz_tlv.c $(WIRE_SRC) $(WIRE_HDR) | ossl-sanity
 	@echo "  CC [FUZZ]  fuzz_tlv (TLV codec; clang, ASan+UBSan+libFuzzer)"
 	clang -g -O1 -fsanitize=fuzzer,address,undefined -I. -I$(OSSL_INC) \
 	      -o fuzz/fuzz_tlv \
@@ -2397,7 +2410,7 @@ fuzz-tlv: fuzz/fuzz_tlv.c $(WIRE_SRC) dns_wire.h | ossl-sanity
 # valid frame is opaque and forwarded to dnsd untouched. #includes doqd.c
 # (same pattern as fuzz-response/resolverd.c) so -DUNIT_TEST drops doqd's own
 # main(). Needs the same OpenSSL >= 4.0 floor as doqd itself.
-fuzz-doq: fuzz/fuzz_doq.c doqd.c quic_srv.c $(WIRE_SRC) dns_wire.h quic_srv.h | doqd-ossl-sanity
+fuzz-doq: fuzz/fuzz_doq.c doqd.c quic_srv.c $(WIRE_SRC) $(WIRE_HDR) quic_srv.h | doqd-ossl-sanity
 	@echo "  CC [FUZZ]  fuzz_doq (doqd stream framing; clang, ASan+UBSan+libFuzzer)"
 	clang -g -O1 -fsanitize=fuzzer,address,undefined -DUNIT_TEST -I. -I$(OSSL_INC) \
 	      -Wno-unused-function \
@@ -2412,7 +2425,7 @@ fuzz-doq: fuzz/fuzz_doq.c doqd.c quic_srv.c $(WIRE_SRC) dns_wire.h quic_srv.h | 
 # structured parsing eppd does on unauthenticated registrar bytes. #includes
 # eppd.c (same pattern as fuzz-doq/fuzz-response) so -DUNIT_TEST drops eppd's
 # own main(). Links SANDBOX_SRC since eppd.c references sandbox_apply.
-fuzz-eppd: fuzz/fuzz_eppd.c eppd.c $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h | ossl-sanity
+fuzz-eppd: fuzz/fuzz_eppd.c eppd.c $(WIRE_SRC) $(SANDBOX_SRC) $(WIRE_HDR) sandbox.h | ossl-sanity
 	@echo "  CC [FUZZ]  fuzz_eppd (RFC 5734 framing + XML tokenizer; clang, ASan+UBSan+libFuzzer)"
 	clang -g -O1 -fsanitize=fuzzer,address,undefined -DUNIT_TEST -I. -I$(OSSL_INC) \
 	      $(SECCOMP_CFLAGS) -Wno-unused-function \
@@ -3768,7 +3781,7 @@ check-serve-stale: resolverd_debug
 # info-code mapping against a silently-wrong constant (tests/test_ede.c), and
 # a live dig-driven check that the OPT/EDE actually lands on the wire — gated
 # on the client having sent EDNS at all, and carrying the correct EDE code.
-check-ede: tests/test_ede.c resolverd.c $(POLICY_SRC) $(POLICY_HDR) $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h resolverd_debug | ossl-sanity
+check-ede: tests/test_ede.c resolverd.c $(POLICY_SRC) $(POLICY_HDR) $(WIRE_SRC) $(SANDBOX_SRC) $(WIRE_HDR) sandbox.h resolverd_debug | ossl-sanity
 	@echo "  CC [TEST]  tests/test_ede"
 	$(CC) $(CSTD) $(WARN) -Wno-misleading-indentation -Wno-unused-function \
 	      $(DEBUG_FLAGS) \
@@ -3838,7 +3851,7 @@ check-ddr: resolverd_debug
 # live upstream, and a live dig-driven check that the actual dns_resolve
 # integration synthesizes correctly, passes a real AAAA through unchanged,
 # and honors the exclude list.
-check-dns64: tests/test_dns64.c resolverd.c $(POLICY_SRC) $(POLICY_HDR) $(WIRE_SRC) $(SANDBOX_SRC) dns_wire.h sandbox.h resolverd_debug | ossl-sanity
+check-dns64: tests/test_dns64.c resolverd.c $(POLICY_SRC) $(POLICY_HDR) $(WIRE_SRC) $(SANDBOX_SRC) $(WIRE_HDR) sandbox.h resolverd_debug | ossl-sanity
 	@echo "  CC [TEST]  tests/test_dns64"
 	$(CC) $(CSTD) $(WARN) -Wno-misleading-indentation -Wno-unused-function \
 	      $(DEBUG_FLAGS) \
@@ -4009,7 +4022,7 @@ DOQ_SKIP_RC = $(if $(filter 1,$(CHECK_STRICT)),1,0)
 check-doq: $(BIN_DEBUG) doqd_debug
 	@echo "  CC [TEST]  tests/test_doq"
 	@clang -std=c99 -D_GNU_SOURCE -g -fsanitize=address,undefined -DUNIT_TEST -I. \
-	      -Wno-unused-function -I$(OSSL_INC) -o tests/test_doq tests/test_doq.c quic_srv.c dns_wire.c \
+	      -Wno-unused-function -I$(OSSL_INC) -o tests/test_doq tests/test_doq.c quic_srv.c $(WIRE_SRC) \
 	      -L$(OSSL_LIB) -lssl -lcrypto -lpthread -Wl,-rpath,$(OSSL_LIB)
 	./tests/test_doq
 	@echo "  CHECK  RFC 9250 DNS-over-QUIC (requires Valkey + kdig +quic + openssl)"
@@ -4259,6 +4272,7 @@ help:
 	@echo "  make check-xot       RFC 9103 XoT: 'dot' ALPN actually selected on DoT/XFR listener (needs Valkey + openssl + dig)"
 	@echo "  make check-parent-notify RFC 9859 generalized NOTIFY(CDS/CDNSKEY) to a parent on KSK rollover (needs Valkey + python3)"
 	@echo "  make check-secret       Sealed secrets and the key file (unit test, no Valkey)"
+	@echo "  make check-secret-live  Sealed secrets in every daemon (own Valkey)"
 	@echo "  make check-dnssec-key-safety   unreadable DNSSEC/ACME keys are never overwritten (own Valkey)"
 	@echo "  make check-dnssec-reload-race  key reloads and rollovers under query load, ASan + TSan (own Valkey)"
 	@echo "  make check-rollover-txn  ADR-004 ZSK rollover phases are atomic transactions (needs Valkey + dig)"

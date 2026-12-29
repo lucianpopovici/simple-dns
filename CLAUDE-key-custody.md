@@ -9,8 +9,8 @@ and D6 decided by the owner the same day. D2 and D5 are the spec's own defaults.
 |-----:|---------|-----------|--------|
 | Fix 1 | A key that cannot be read is never replaced (CSA-KEY-001) | dnsd, certd | **Done** 2026-12-28 (`make check-dnssec-key-safety`) |
 | Fix 2 | Key reload must not free keys in use (CSA-CONC-003) | dnsd | **Done** 2026-12-28 (`make check-dnssec-reload-race`) |
-| Add 1 | Sealed-value format, key file, `secret.{c,h}` | libsecret (new) | **Done** 2026-12-28 (`make check-secret`, `fuzz-secret`); no daemon uses it yet (Add 2) |
-| Add 2 | Every reader opens sealed values | all daemons | Specced |
+| Add 1 | Sealed-value format, key file, `secret.{c,h}` | libsecret (new) | **Done** 2026-12-28 (`make check-secret`, `fuzz-secret`); read by every daemon since Add 2 |
+| Add 2 | Every reader opens sealed values | all daemons | **Done** 2026-12-28 (`make check-secret-live`) |
 | Add 3 | Every writer seals; schema 2.x switches it on | dnsd, certd, libdnswire | Specced |
 | Add 4 | `tools/dns-secret` | tools | Specced |
 | Add 5 | Dashboard | dashboard | Specced |
@@ -365,9 +365,10 @@ int sec_open(const char *vk_key, const char *stored, char *out, size_t outsz);
 
 ## Add 2: readers
 
-Each daemon gets `vk_get_secret(key, out, olen)`: `vk_get3`, then `sec_open`.
-Same three results, where -1 also covers "cannot be opened". Log the Valkey key,
-the kid and the reason, once per change of state.
+One shared reader, `sec_vk_get` in `secret_vk.{c,h}`, with a thin wrapper in each
+daemon. Results: 1 found, 0 absent, -1 Valkey cannot be asked (may pass), -2 there
+but cannot be opened (will not pass, so `dnsd` does not wait 30 s for it at startup).
+It logs the Valkey key, the kid and the reason, once per change of state.
 
 | Daemon | Sites | If it cannot be opened |
 |--------|-------|------------------------|
@@ -401,6 +402,27 @@ the kid and the reason, once per change of state.
 **Acceptance** — `make check-secret-live`: every row, with a sealed value that
 opens, one with an unknown kid, and one altered. No secret or sealed value in any
 log at debug level.
+
+### Notes from the implementation
+
+- `sec_startup` comes first in every `main()`: a `DNS_SECRETS_FILE` that cannot be
+  used stops the daemon.
+- A sealed key that changes its name (rollover finish, legacy adoption) is sealed
+  again for the new one: `secret_for_name` in `dns_server.c`. Add 3 item 4 is
+  therefore done for values that are already sealed; new keys are still written in
+  plaintext. **Until Add 3, do not use `require`:** `dnsd` could not read a key it has
+  just made.
+- `cert:current` that cannot be read is no reason to fall back to `config:tls_*`:
+  that pair may be long out of date.
+- Found on the way, all fixed:
+  - A config reload while Valkey refused reads switched TSIG off, and transfers were
+    then open to any address in `axfr_allow` (CSA-AUTH-008). `dnsd` now keeps the
+    secret it has.
+  - `certd` took an unreadable `cert:current` for no certificate and ordered one.
+  - `mdnsd` and `doqd` did not ignore SIGPIPE: a client that hung up on the Push
+    port ended `mdnsd` (CSA-DOS-010).
+- **Not fixed, needs its own change:** `dnsd`'s signature on TSIG zone transfers it
+  serves does not verify in `dig` or dnspython; both reject the transfer.
 
 ---
 

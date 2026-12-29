@@ -51,6 +51,7 @@
 #include <openssl/bio.h>
 
 #include "dns_wire.h"
+#include "secret_vk.h"
 #include "sandbox.h"
 
 #define ACME_CA_PROD "https://acme-v02.api.letsencrypt.org/directory"
@@ -248,22 +249,11 @@ static int vk_get(const char *key, char *out, int olen) {
     safe_strcpy(out, r.str, olen);
     return 1;
 }
-/* GET that tells "no such key" from "cannot tell": 1 = value in out, 0 = Valkey
- * says the key does not exist, -1 = unreachable or refused (CSA-KEY-001). */
-static int vk_get3(const char *key, char *out, int olen) {
-    vkc_reply_t r;
-    pthread_mutex_lock(&g_vk_mutex);
-    int rc = vkc_call_to(&vk, g_valkey_host, g_valkey_port, g_valkey_pass, 1, &r, 2, "GET", key);
-    pthread_mutex_unlock(&g_vk_mutex);
-    if (rc < 0)
-        return -1;
-    if (r.type == 4)
-        return 0;
-    if (r.type != 2 || strlen(r.str) >= (size_t) olen)
-        return -1;
-    safe_strcpy(out, r.str, (size_t) olen);
-    OPENSSL_cleanse(r.str, sizeof(r.str));
-    return 1;
+/* Read a secret, sealed or not (secret_vk.h): 1 found, 0 absent, negative = cannot
+ * be read or opened, which must never be taken for absent. */
+static int vk_get_secret(const char *key, char *out, size_t olen) {
+    sec_vk_t v = {&vk, &g_vk_mutex, g_valkey_host, g_valkey_port, g_valkey_pass, dns_log};
+    return sec_vk_get(&v, key, out, olen, NULL);
 }
 static int vk_del(const char *key) {
     pthread_mutex_lock(&g_vk_mutex);
@@ -328,17 +318,21 @@ static int ecdsa_der_to_raw(const uint8_t *der, int dl, uint8_t raw[64]) {
 /* cert_current_split lives in libdnswire (dns_wire.c) — shared with dnsd,
  * apid, and mdnsd so the cert:current parsing exists once. */
 
-/* Refresh the local mirror of the active cert from cert:current. */
-static void cert_current_load(void) {
+/* Refresh the local mirror of the active cert from cert:current. -1 if that cannot
+ * be read or opened: there may well be a certificate, so do not order another. */
+static int cert_current_load(void) {
     static char blob[MAX_PEM];
-    blob[0] = 0;
-    if (!vk_get("cert:current", blob, sizeof(blob)) || !blob[0])
-        return;
+    int got = vk_get_secret("cert:current", blob, sizeof(blob));
+    if (got < 0)
+        return -1;
+    if (!got || !blob[0])
+        return 0;
     static char cert[MAX_PEM], key[MAX_PEM];
     if (cert_current_split(blob, cert, sizeof(cert), key, sizeof(key)) < 0)
-        return;
+        return 0;
     safe_strcpy(g_tls_cert_pem, cert, sizeof(g_tls_cert_pem));
     safe_strcpy(g_tls_key_pem, key, sizeof(g_tls_key_pem));
+    return 0;
 }
 
 /* cert_post_issue — publish an issued certificate.
@@ -657,7 +651,7 @@ static int acme_account_key_ensure(void) {
     if (g_acme_key)
         return 0;
     char pem[MAX_PEM] = {0};
-    int got = vk_get3("acme:account_key", pem, sizeof(pem));
+    int got = vk_get_secret("acme:account_key", pem, sizeof(pem));
     if (got == 1) {
         static char nopass[1] = ""; /* an encrypted PEM fails instead of prompting */
         BIO *b = BIO_new_mem_buf(pem, -1);
@@ -671,7 +665,7 @@ static int acme_account_key_ensure(void) {
      * not be read would lose the ACME account (CSA-KEY-001). */
     if (got != 0) {
         dns_log(LOG_ERR,
-                got < 0 ? "[ACME] cannot read acme:account_key from Valkey — not creating another\n"
+                got < 0 ? "[ACME] cannot read or open acme:account_key — not creating another\n"
                         : "[ACME] acme:account_key is not a usable private key — left as it is; "
                           "restore it, or delete it to register a new account\n");
         return -1;
@@ -1598,8 +1592,9 @@ static int acme_star_tick(void) {
         return 0;
     char allow_get_s[8] = "", key_pem[MAX_PEM] = "";
     vk_get("acme:star_allow_get", allow_get_s, sizeof(allow_get_s));
-    if (!vk_get("acme:star_key_pem", key_pem, sizeof(key_pem)) || !key_pem[0]) {
-        dns_log(LOG_ERR, "[ACME-STAR] missing persisted key for the active recurrent order\n");
+    if (vk_get_secret("acme:star_key_pem", key_pem, sizeof(key_pem)) != 1 || !key_pem[0]) {
+        dns_log(LOG_ERR,
+                "[ACME-STAR] missing or unreadable persisted key for the active recurrent order\n");
         return -1;
     }
     int code = 0;
@@ -1969,7 +1964,18 @@ static void valkey_env_load(void) {
     g_valkey_port = atoi(cfgenv("DNS_VALKEY_PORT", "6379"));
     safe_strcpy(g_valkey_pass, cfgenv("DNS_VALKEY_PASSWORD", ""), sizeof(g_valkey_pass));
 }
-static void load_config(void) {
+/* A client key from config:*, kept as it is when absent or unreadable. */
+static int config_key_load(const char *key, char dst[MAX_PEM]) {
+    static char pem[MAX_PEM];
+    int got = vk_get_secret(key, pem, sizeof(pem));
+    if (got == 1)
+        safe_strcpy(dst, pem, MAX_PEM);
+    OPENSSL_cleanse(pem, sizeof(pem));
+    return got;
+}
+/* -1 if a client key is set but cannot be read or opened. */
+static int load_config(void) {
+    int bad = 0;
     char val[512];
     if (vk_get("config:acme_domain", val, sizeof(val)) && val[0])
         safe_strcpy(g_acme_domain, val, sizeof(g_acme_domain));
@@ -1998,25 +2004,33 @@ static void load_config(void) {
     if (vk_get("config:acme_star_renew_before_secs", val, sizeof(val)) && val[0])
         g_acme_star_renew_before_secs = atol(val);
     vk_get("config:acme_client_cert_pem", g_acme_client_cert_pem, sizeof(g_acme_client_cert_pem));
-    vk_get("config:acme_client_key_pem", g_acme_client_key_pem, sizeof(g_acme_client_key_pem));
+    if (config_key_load("config:acme_client_key_pem", g_acme_client_key_pem) < 0)
+        bad = -1;
     vk_get("config:acme_ca_pem", g_acme_ca_pem, sizeof(g_acme_ca_pem));
     if (vk_get("config:est_server", val, sizeof(val)) && val[0])
         safe_strcpy(g_est_server, val, sizeof(g_est_server));
     if (vk_get("config:est_domain", val, sizeof(val)) && val[0])
         safe_strcpy(g_est_domain, val, sizeof(g_est_domain));
     vk_get("config:est_client_cert_pem", g_est_client_cert_pem, sizeof(g_est_client_cert_pem));
-    vk_get("config:est_client_key_pem", g_est_client_key_pem, sizeof(g_est_client_key_pem));
+    if (config_key_load("config:est_client_key_pem", g_est_client_key_pem) < 0)
+        bad = -1;
     vk_get("config:est_ca_pem", g_est_ca_pem, sizeof(g_est_ca_pem));
     vk_get("acme:account_url", g_acme_account_url, sizeof(g_acme_account_url));
+    return bad;
 }
 
 static int renewal_check(void) {
-    load_config();
-    cert_current_load();
+    int unreadable = load_config() < 0;
+    unreadable |= cert_current_load() < 0;
     if (!g_acme_domain[0] && !g_est_server[0]) {
         dns_log(LOG_INFO,
                 "[PKI] Nothing configured (config:acme_domain / config:est_server empty)\n");
         return 0;
+    }
+    if (unreadable) {
+        dns_log(LOG_ERR, "[PKI] cert:current or a client key cannot be read — no certificate "
+                         "is ordered until it can\n");
+        return -1;
     }
     if (g_acme_domain[0]) {
         char leftover[512] = "";
@@ -2125,6 +2139,8 @@ int main(int argc, char **argv) {
     /* est_cacerts is exercised on demand only; reference it so a build with
      * the function unused still compiles clean under -Wall. */
     (void) est_cacerts;
+    if (sec_startup(dns_log) != 0)
+        return 1;
     valkey_env_load();
     if (schema_gate() != 0)
         return 1;
