@@ -130,7 +130,10 @@ answering from what it holds, up to the SOA expire time. A query signed with a w
 key now gets NOTAUTH instead of an answer. Secondaries transfer every zone in full
 once after the upgrade (CSA-PROTO-004). A zone whose serial had already fallen behind
 its `zone_table` entry is reported in `dnsd`'s log at start: set its counter above the
-serial that the secondaries hold.
+serial that the secondaries hold. Secondaries may have missed changes for good
+(CSA-PROTO-005): after upgrading the primary, delete `xfr:<zone>:serial` on each secondary
+once, for a full transfer. A secondary answers SERVFAIL for a zone it has never loaded
+(CSA-PROTO-006); one that its primary does not serve stays that way.
 
 ---
 

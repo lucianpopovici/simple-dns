@@ -926,6 +926,26 @@ Reproduced on CSA-PROTO-003's fix. Two faults:
 
 `make check-zone-serial`.
 
+#### CSA-PROTO-005 — An incremental transfer can skip a change  [Medium] [Fixed 2026-12-29]
+
+`dnsd` journaled each UPDATE as leading from the serial it had last seen. If `apid`,
+`eppd` or another `dnsd` had changed the zone and the notification had not arrived yet,
+one entry spanned both changes but held only one: secondaries took the new serial and
+never got the other change. Reproduced (journal `1|3`, `3|5` with a change missing in
+each). Every change is one `INCR`, so an entry now leads from the serial just below its
+own; a change that was not journaled leaves a gap, which means a full transfer. The same
+serial was also read and written without its lock (CSA-CONC-005, found by TSan).
+`make check-zone-serial`.
+
+#### CSA-PROTO-006 — A secondary denies the names of a zone it has not loaded  [Medium] [Fixed 2026-12-29]
+
+Until its first transfer succeeded, a secondary answered NXDOMAIN, with AA, for every
+name, and resolvers cache that. It also handed the empty zone on to its own secondaries.
+It now answers SERVFAIL (EDE 14) and refuses transfers until it has a whole copy, and
+retries the first transfer at least every 60 s. Related: a zone added at run time waited
+up to an hour for its first transfer, and a full transfer deleted all records before
+writing the new ones, so names were denied meanwhile. `make check-zone-serial`.
+
 #### CSA-WEB-003 — The dashboard shows private keys and secrets, and can turn a serial back  [Medium] [Fixed 2026-12-29]
 
 Needs a logged-in session, so this is about what a shared screen, a browser cache or a
