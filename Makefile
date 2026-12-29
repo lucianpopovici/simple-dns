@@ -2089,6 +2089,7 @@ check-rollover-txn: $(BIN_DEBUG) | ossl-sanity
 	 $$VC set config:zone:$$Z:rollover_commit_hold 0 >/dev/null;                                    \
 	 ASAN_OPTIONS=detect_leaks=0 LISTEN_PORT=$(TPORT) ./$(BIN_DEBUG) >/tmp/dnsd_rolltxn.log 2>&1 & DNS=$$!; \
 	 sleep 1.5;                                                                                     \
+	 SERIAL_BEFORE=$$($$VC get config:zone:$$Z:serial);                                              \
 	 $$VC set config:zone:$$Z:zsk_rollover_request $$(date +%s) >/dev/null;                         \
 	 sleep 5;                                                                                        \
 	 DNSKEY_COUNT=$$(dig +short @127.0.0.1 -p $(TPORT) $$Z DNSKEY +time=2 +tries=1 | grep -c .);   \
@@ -2100,7 +2101,7 @@ check-rollover-txn: $(BIN_DEBUG) | ossl-sanity
 	 $$VC del zone_table:$$Z config:rollover_tick_secs config:zone:$$Z:rollover_publish_hold config:zone:$$Z:rollover_commit_hold >/dev/null; \
 	 for k in $$($$VC --scan --pattern "dnssec:$$Z:*") $$($$VC --scan --pattern "config:zone:$$Z:*"); do $$VC del "$$k" >/dev/null; done; \
 	 echo "  config:zone:$$Z:serial after full cycle: $$SERIAL_AFTER   DNSKEY RRs: $$DNSKEY_COUNT   leftover next/phase keys: [$$NEXT_LEFT]"; \
-	 test "$$SERIAL_AFTER" = "3" || { echo "  FAIL  expected exactly 3 serial bumps (publish+commit+done) on a fresh counter, got $$SERIAL_AFTER"; exit 1; }; \
+	 test "$$((SERIAL_AFTER - SERIAL_BEFORE))" = "3" || { echo "  FAIL  expected exactly 3 serial bumps (publish+commit+done), got $$SERIAL_BEFORE -> $$SERIAL_AFTER"; exit 1; }; \
 	 test -z "$$NEXT_LEFT" || { echo "  FAIL  finish() left a next-key/phase-marker artifact behind: $$NEXT_LEFT"; exit 1; }; \
 	 test "$$DNSKEY_COUNT" -ge 2 || { echo "  FAIL  zone stopped answering DNSKEY after rollover"; exit 1; }; \
 	 echo "  OK  each rollover phase committed as one atomic transaction: exact serial count, no leftover next-keys, DNSKEY still served"
