@@ -11400,7 +11400,7 @@ static void *axfr_thread(void *arg) {
         if (ne > 0) {
             uint8_t mb[BUF_SIZE];
             int mo;
-            uint8_t ixfr_mac[64];
+            uint8_t ixfr_mac[64] = {0};
             int ixfr_mac_len = 0;
             /* Opening SOA(current) — first (signed) message, echoes the question. */
             compress_reset();
@@ -11519,7 +11519,7 @@ static void *axfr_thread(void *arg) {
 
     /* ── AXFR full transfer ── */
     uint8_t buf[BUF_SIZE];
-    uint8_t axfr_mac[64];
+    uint8_t axfr_mac[64] = {0};
     int axfr_mac_len = 0; /* TSIG chaining state (RFC 8945 §5.3.1) */
     /* First SOA */
     compress_reset();
