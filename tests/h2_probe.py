@@ -93,7 +93,7 @@ def stub():
     threading.Thread(target=loop, daemon=True).start()
 
 
-def make_certs(d):
+def make_certs(d, san="DNS:localhost"):
     def run(*a):
         subprocess.run(["openssl"] + list(a), check=True, capture_output=True, cwd=d)
 
@@ -103,7 +103,7 @@ def make_certs(d):
     for name, cn, eku in (("srv", "localhost", "serverAuth"), ("cli", "operator", "clientAuth")):
         run("req", *ec, "-keyout", name + ".key", "-out", name + ".csr", "-subj", "/CN=" + cn)
         with open(os.path.join(d, name + ".ext"), "w") as f:
-            f.write("extendedKeyUsage=%s\nsubjectAltName=DNS:localhost\n" % eku)
+            f.write("extendedKeyUsage=%s\nsubjectAltName=%s\n" % (eku, san))
         run("x509", "-req", "-in", name + ".csr", "-CA", "ca.pem", "-CAkey", "ca.key",
             "-CAcreateserial", "-out", name + ".pem", "-days", "2", "-extfile", name + ".ext")
 

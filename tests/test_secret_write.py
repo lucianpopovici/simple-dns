@@ -190,9 +190,10 @@ def certd(v, m, exe, log, kd, tmp):
     print("  -- certd")
     d = os.path.join(tmp, "certs")
     os.mkdir(d)
-    make_certs(d)
+    # by address: certd tries only the first one of a name, and the stub is IPv4
+    make_certs(d, san="DNS:localhost,IP:127.0.0.1")
     stub = start([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                  "star_stub.py"), "localhost", str(STUB), d + "/srv.pem", d + "/srv.key",
+                  "star_stub.py"), "127.0.0.1", str(STUB), d + "/srv.pem", d + "/srv.key",
                   d + "/srv.pem", d + "/cli.pem", "300"], log + "-stub")
     ctx = ssl.create_default_context()
     ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
@@ -211,7 +212,7 @@ def certd(v, m, exe, log, kd, tmp):
         return text(log)[n:]
 
     def setup(schema):
-        v.setup(acme_domain="www." + A, acme_ca="https://localhost:%d/dir" % STUB,
+        v.setup(acme_domain="www." + A, acme_ca="https://127.0.0.1:%d/dir" % STUB,
                 acme_ca_pem=text(d + "/ca.pem"), acme_star_enabled=1, acme_star_lifetime_secs=3600,
                 acme_star_renew_before_secs=200000)
         v("SET", "schema:version", schema)
