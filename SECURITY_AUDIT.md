@@ -946,6 +946,26 @@ retries the first transfer at least every 60 s. Related: a zone added at run tim
 up to an hour for its first transfer, and a full transfer deleted all records before
 writing the new ones, so names were denied meanwhile. `make check-zone-serial`.
 
+#### CSA-DATA-001 — A write that failed is reported as success  [High] [Open]
+
+With Valkey down or read-only, `dnsd` answers an UPDATE with NOERROR and stores nothing
+(reproduced). `eppd` answers 1000 and `apid` 200 or 201 in the same case (by reading).
+`CLAUDE-ha-dr.md` Fix 1.
+
+#### CSA-KEY-002 — An emptied Valkey becomes a signed denial, and a new KSK  [High] [Open]
+
+If Valkey loses its data, a running `dnsd` denies every name of its zones, signed, and
+one that is started makes new keys, so the zone is bogus until the parent has a new DS.
+Both reproduced. Restarting a replicated Valkey without persistence is enough. Until it is
+fixed: use an AOF, keep backups, and do not restart `dnsd` on an empty Valkey.
+`CLAUDE-ha-dr.md` Fix 2.
+
+#### CSA-PROTO-007 — A secondary drops record types and cuts long TXT records  [High] [Open]
+
+A `dnsd` secondary stores A, AAAA, NS, CNAME, DNAME, MX, TXT and SRV and drops the rest
+without a log line: CAA, PTR, TLSA and SSHFP were denied in the test. Of a TXT record it
+keeps the first 255 bytes. `CLAUDE-ha-dr.md` Fix 3.
+
 #### CSA-WEB-003 — The dashboard shows private keys and secrets, and can turn a serial back  [Medium] [Fixed 2026-12-29]
 
 Needs a logged-in session, so this is about what a shared screen, a browser cache or a

@@ -350,14 +350,16 @@ parent action — protect it accordingly.
 
 # ADR-007: Valkey HA, persistence, and disaster recovery
 
-**Status:** Proposed
+**Status:** Proposed; specced 2026-12-29 in `CLAUDE-ha-dr.md`, which replaces the
+recommendations below where they differ: durability and restore come before failover,
+and queries are kept up by secondaries, not by Valkey replication.
 
 ## Context
 
 A single Valkey is a SPOF for both **availability** and **durability**, holding
 zones, certs, DNSSEC keys, and (future) EPP registry objects. Unreviewed:
 replication/failover, persistence (RDB/AOF — possibly off), and
-backup/restore/DR. The `stale:` shadow keys give partial resilience but no DR
+backup/restore/DR. The in-process stale table gives partial resilience but no DR
 design. If Valkey loses data, you lose the zone *and* the keys.
 
 ## Decision

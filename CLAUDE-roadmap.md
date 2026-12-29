@@ -250,7 +250,7 @@ complex/extensible values; add a `schema:version` key + an in-repo format
 registry). This is mostly a decision + a registry doc, not much code.
 ADR-005/006/007 (data access/cache, key custody, HA/DR): skim and defer; revisit
 when their trigger arrives. *(Since then: ADR-006 done 2026-12-29,
-ADR-005 done 2026-12-29; ADR-007 still open.)*
+ADR-005 done 2026-12-29; ADR-007 is Phase 5.)*
 
 **DONE (2026-06-26):**
 - **ADR-003 — Accepted (option C), implemented.** `schema:version` key (1.0) +
@@ -593,6 +593,27 @@ ordinary ZSK rollover. Open owner decisions: none.
 
 **Release note:** `dnsd` no longer starts when a zone's DNSSEC key cannot be read;
 `config:dnssec_key_error=servfail` limits that to the zone.
+
+---
+
+## Phase 5 — Valkey failure and recovery (specced 2026-12-29)
+
+Spec: `CLAUDE-ha-dr.md` (ADR-007). Behind the security-sensitive change gate.
+
+| Step | Work | Spec | Needs |
+|-----:|------|------|-------|
+| 1 | A failed write is reported as failed (CSA-DATA-001) | Fix 1 | — |
+| 2 | An emptied Valkey: SERVFAIL, no new keys (CSA-KEY-002) | Fix 2 | — |
+| 3 | Secondaries get every record type, whole (CSA-PROTO-007) | Fix 3 | — |
+| 4 | Durable Valkey settings, and a check of them | Add 1 | — |
+| 5 | A serial never goes back | Add 3 | — |
+| 6 | `tools/dns-backup` | Add 2 | 2, 5 |
+| 7 | Runbook and drill | Add 6 | 3, 6 |
+| 8 | DNSSEC keys to the secondaries | Add 4 | 3 |
+| 9 | Sentinel | Add 5 | 1, 2, 5 |
+
+**Release steps 1–3 on their own, before the rest.** Step 9 needs three hosts. Open owner
+decisions: D1–D6; steps 1–5 do not depend on them.
 
 ---
 
