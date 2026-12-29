@@ -5927,7 +5927,7 @@ int main(int argc, char **argv) {
         return result.rcode;
     }
     /* Default: proxy mode */
-    if (sec_startup(resolverd_log) != 0 || schema_gate() != 0)
+    if (sec_startup("resolverd", resolverd_log) != 0 || schema_gate() != 0)
         return 1;
     mode_proxy = 1;
     if (mode_proxy) {

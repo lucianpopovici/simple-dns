@@ -11,8 +11,8 @@ and D6 decided by the owner the same day. D2 and D5 are the spec's own defaults.
 | Fix 2 | Key reload must not free keys in use (CSA-CONC-003) | dnsd | **Done** 2026-12-28 (`make check-dnssec-reload-race`) |
 | Add 1 | Sealed-value format, key file, `secret.{c,h}` | libsecret (new) | **Done** 2026-12-28 (`make check-secret`, `fuzz-secret`); read by every daemon since Add 2 |
 | Add 2 | Every reader opens sealed values | all daemons | **Done** 2026-12-28 (`make check-secret-live`) |
-| Add 3 | Every writer seals; schema 2.x switches it on | dnsd, certd, apid, libdnswire | **Done** 2026-12-29 (`make check-secret-write`); off until Add 4 |
-| Add 4 | `tools/dns-secret` | tools | Specced |
+| Add 3 | Every writer seals; schema 2.x switches it on | dnsd, certd, apid, libdnswire | **Done** 2026-12-29 (`make check-secret-write`); off until `dns-secret enable` |
+| Add 4 | `tools/dns-secret` | tools, libdnswire | **Done** 2026-12-29 (`make check-dns-secret`) |
 | Add 5 | Dashboard | dashboard | Specced |
 | Add 6 | KSK in an HSM | dnsd | Deferred (D6) |
 
@@ -483,7 +483,7 @@ log at debug level.
 
 | Command | Does |
 |---------|------|
-| `keygen <class> [kid]` | prints one key-file line |
+| `keygen <class> [kid]` | prints one key-file line (default id: the date) |
 | `status` | per secret: name, class, plaintext or kid, whether it opens. Never a value |
 | `enable` | checks below, then schema 2.x, then seals everything it holds keys for |
 | `reseal [class]` | re-seals with the first key of the class; run again if interrupted |
@@ -506,6 +506,32 @@ log at debug level.
 half-way and rerun, rotate each class, disable; `redis-cli --rdb` output searched
 for each plaintext after enable; an old client blocks `enable`.
 
+### Notes from the implementation
+
+- **The connection name carries the key ids.** The Add 3 name proves only that a daemon
+  *can* open sealed values. One without a key file, or with the wrong one, would have
+  passed, and `dnsd` would not have started again after `enable`. `sec_startup()` now
+  names connections `simple-dns.sec1:<daemon>:<class>=<kid>/<check>+…,…`, with `!`
+  before a class under `require`. `<check>` is 32 bits of a hash of the key: two files
+  may use one id for different keys. `enable` and `reseal` refuse if a connected daemon
+  lacks the key that is about to seal a class it reads; `disable` if one requires it.
+  Which daemon reads what is the table `g_readers` in `tools/dns_secret.c`: extend it
+  with a new daemon or class.
+- `enable`, `reseal` and `disable` make a second pass 2 s after the first, for a writer
+  that had read `schema:version` or an old value just before.
+- `disable` writes the plaintext first and changes the schema last; `enable` the other
+  way round. Interrupted, both leave 2.x, which keeps older daemons out.
+- Every sealed value is opened and compared before it replaces the plaintext.
+- `keygen` refuses to write into a file that others can read. A umask in the tool would
+  not help: the shell creates the file.
+- `set` refuses an empty value (a failed command at the other end of a pipe would
+  otherwise switch TSIG off), and for the classes of private keys anything that holds
+  none in PEM format.
+- `status` prints tab-separated lines for Add 5; exit status 1 if something is wrong.
+- **For Add 5:** the dashboard's own connection must be named `simple-dns.sec1`, or
+  `enable` refuses while it runs. That name says that it no longer reads or writes
+  secrets itself.
+
 ---
 
 ## Add 5: dashboard
@@ -518,8 +544,7 @@ for each plaintext after enable; an old client blocks `enable`.
    unchanged (`:1955`). **Worth doing even without the rest of this spec.**
 3. `get_dnssec_info` (`:440`): drop `preview`. No page shows it, and it holds the
    start of the private key. Show the state from `dns-secret status`.
-4. `README.md:411` uses `valkey-cli GET config:tsig_secret_b64`: change it to
-   `dns-secret get`.
+4. ~~`README.md` uses `valkey-cli GET config:tsig_secret_b64`~~ (done with Add 4).
 
 **Acceptance** — no response body contains a stored secret; saving an untouched
 form changes no secret.

@@ -13489,7 +13489,7 @@ int main(int argc, char **argv) {
     SSL_load_error_strings();
 
     /* Phase 0: keys for sealed values, before anything reads one */
-    if (sec_startup(dns_log) != 0)
+    if (sec_startup("dnsd", dns_log) != 0)
         return 1;
 
     /* Phase 1: Bootstrap Valkey */

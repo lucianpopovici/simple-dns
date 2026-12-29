@@ -175,13 +175,15 @@ int sec_vk_set(const sec_vk_t *v, const char *vk_key, const char *plain) {
     return rc;
 }
 
-int sec_startup(sec_log_t log) {
-    char err[256] = "";
+int sec_startup(const char *daemon, sec_log_t log) {
+    char err[256] = "", keys[SEC_KEYS_MAX * (SEC_KEYTAG_MAX + 10)];
     int n = sec_load_env(err, sizeof(err));
     if (n < 0) {
         log(LOG_ERR, "[secret] FATAL: DNS_SECRETS_FILE is set but cannot be used: %s\n", err);
         return -1;
     }
+    sec_key_summary(keys, sizeof(keys));
+    snprintf(vkc_client_name, sizeof(vkc_client_name), VKC_CLIENT_NAME ":%s:%s", daemon, keys);
     if (n > 0)
         log(LOG_INFO, "[secret] %d key(s) loaded for sealed values\n", n);
     return 0;

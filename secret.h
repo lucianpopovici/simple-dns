@@ -38,6 +38,10 @@ enum {
  * of secrets in the C code. */
 sec_class_t sec_class_of(const char *vk_key);
 const char *sec_class_name(sec_class_t c);
+sec_class_t sec_class_by_name(const char *name); /* SEC_NONE if there is none */
+/* The i-th secret with a fixed name, NULL after the last. The others are those under
+ * dnssec: that sec_class_of() knows. */
+const char *sec_fixed_name(int i);
 
 /* Load a key file. Returns the number of keys, or -1 with a message (never any key
  * material) in err. On failure the keys loaded before stay in use. */
@@ -48,6 +52,15 @@ int sec_load_env(char *err, size_t errsz);
 /* 1 if values of this Valkey key can be sealed / must be sealed. */
 int sec_can_seal(const char *vk_key);
 int sec_required(const char *vk_key);
+
+/* "<kid>/<check>" of the i-th key of a class in the key file; the first one seals. The
+ * check is 32 bits of a hash of the key: it tells two keys with one id apart and is not
+ * secret. 0 if there is no i-th key. */
+#define SEC_KEYTAG_MAX (SEC_KID_MAX + 10)
+int sec_key_tag(sec_class_t c, int i, char out[SEC_KEYTAG_MAX]);
+/* All of them, for other programs to see which keys this one has:
+ * "dnssec=k2/0a1b2c3d+k1/99887766,!tls=k1/..." with "!" for a required class. */
+void sec_key_summary(char *out, size_t outsz);
 
 /* Seal plain for storage under vk_key. out must not overlap plain. */
 int sec_seal(const char *vk_key, const char *plain, char *out, size_t outsz);

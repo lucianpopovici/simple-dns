@@ -43,24 +43,25 @@ const char *sec_class_name(sec_class_t c) {
     return (int) c >= 0 && (int) c < SEC_NCLASS ? g_class_names[c] : "none";
 }
 
+static const struct {
+    const char *name;
+    sec_class_t cls;
+} g_fixed[] = {
+    {"cert:current", SEC_TLS},
+    {"config:tls_key_pem", SEC_TLS},
+    {"config:eppd_tls_key_pem", SEC_TLS},
+    {"config:xfr_client_key_pem", SEC_TLS},
+    {"acme:account_key", SEC_ACME},
+    {"acme:star_key_pem", SEC_ACME},
+    {"config:acme_client_key_pem", SEC_ACME},
+    {"config:est_client_key_pem", SEC_ACME},
+    {"config:tsig_secret_b64", SEC_AUTH},
+    {"config:ddns_secret", SEC_AUTH},
+    {"config:cookie_secret", SEC_AUTH},
+    {"config:policy_token_key", SEC_TOKEN},
+};
+
 sec_class_t sec_class_of(const char *vk_key) {
-    static const struct {
-        const char *name;
-        sec_class_t cls;
-    } fixed[] = {
-        {"cert:current", SEC_TLS},
-        {"config:tls_key_pem", SEC_TLS},
-        {"config:eppd_tls_key_pem", SEC_TLS},
-        {"config:xfr_client_key_pem", SEC_TLS},
-        {"acme:account_key", SEC_ACME},
-        {"acme:star_key_pem", SEC_ACME},
-        {"config:acme_client_key_pem", SEC_ACME},
-        {"config:est_client_key_pem", SEC_ACME},
-        {"config:tsig_secret_b64", SEC_AUTH},
-        {"config:ddns_secret", SEC_AUTH},
-        {"config:cookie_secret", SEC_AUTH},
-        {"config:policy_token_key", SEC_TOKEN},
-    };
     /* dnssec:[<zone>:]<name>; its other members (rollover state, dates) are public */
     static const char *const dnssec[] = {"zsk",         "zsk_ed25519",     "ksk",
                                          "ksk_ed25519", "zsk_next",        "zsk_ed25519_next",
@@ -74,10 +75,14 @@ sec_class_t sec_class_of(const char *vk_key) {
                 return SEC_DNSSEC;
         return SEC_NONE;
     }
-    for (size_t i = 0; i < sizeof(fixed) / sizeof(fixed[0]); i++)
-        if (strcmp(vk_key, fixed[i].name) == 0)
-            return fixed[i].cls;
+    for (size_t i = 0; i < sizeof(g_fixed) / sizeof(g_fixed[0]); i++)
+        if (strcmp(vk_key, g_fixed[i].name) == 0)
+            return g_fixed[i].cls;
     return SEC_NONE;
+}
+
+const char *sec_fixed_name(int i) {
+    return i >= 0 && (size_t) i < sizeof(g_fixed) / sizeof(g_fixed[0]) ? g_fixed[i].name : NULL;
 }
 
 const char *sec_strerror(int rc) {
@@ -103,7 +108,7 @@ const char *sec_strerror(int rc) {
 
 /* ── Key file ─────────────────────────────────────────────────────────────── */
 
-static sec_class_t class_by_name(const char *s) {
+sec_class_t sec_class_by_name(const char *s) {
     for (int i = 1; i < SEC_NCLASS; i++)
         if (strcmp(s, g_class_names[i]) == 0)
             return (sec_class_t) i;
@@ -134,13 +139,13 @@ static const char *ring_line(sec_ring_t *r, char *line) {
     if (n == 0 || f[0][0] == '#')
         return NULL;
     if (n == 2 && strcmp(f[0], "require") == 0) {
-        sec_class_t c = class_by_name(f[1]);
+        sec_class_t c = sec_class_by_name(f[1]);
         if (c == SEC_NONE)
             return "unknown class";
         r->require |= 1u << c;
         return NULL;
     }
-    sec_class_t c = class_by_name(f[0]);
+    sec_class_t c = sec_class_by_name(f[0]);
     if (c == SEC_NONE)
         return "unknown class";
     if (n != 3)
@@ -269,6 +274,41 @@ int sec_can_seal(const char *vk_key) {
 
 int sec_required(const char *vk_key) {
     return (g_ring.require & (1u << sec_class_of(vk_key))) != 0;
+}
+
+int sec_key_tag(sec_class_t c, int i, char out[SEC_KEYTAG_MAX]) {
+    for (int k = 0; k < g_ring.n; k++) {
+        if (g_ring.key[k].cls != c || i-- > 0)
+            continue;
+        static const char label[] = "simple-dns key check";
+        uint8_t in[sizeof(label) + SEC_KEY_LEN], md[EVP_MAX_MD_SIZE] = {0};
+        memcpy(in, label, sizeof(label));
+        memcpy(in + sizeof(label), g_ring.key[k].key, SEC_KEY_LEN);
+        int ok = EVP_Digest(in, sizeof(in), md, NULL, EVP_sha256(), NULL) == 1;
+        OPENSSL_cleanse(in, sizeof(in));
+        snprintf(out, SEC_KEYTAG_MAX, "%s/%02x%02x%02x%02x", g_ring.key[k].kid, md[0], md[1], md[2],
+                 md[3]);
+        return ok;
+    }
+    return 0;
+}
+
+void sec_key_summary(char *out, size_t outsz) {
+    char tag[SEC_KEYTAG_MAX];
+    size_t n = 0;
+    if (outsz)
+        out[0] = 0;
+    for (int c = 1; c < SEC_NCLASS; c++)
+        for (int i = 0; sec_key_tag((sec_class_t) c, i, tag); i++) {
+            int w = i ? snprintf(out + n, outsz - n, "+%s", tag)
+                      : snprintf(out + n, outsz - n, "%s%s%s=%s", n ? "," : "",
+                                 g_ring.require & (1u << c) ? "!" : "", g_class_names[c], tag);
+            if (w < 0 || (size_t) w >= outsz - n) {
+                out[n] = 0;
+                return;
+            }
+            n += (size_t) w;
+        }
 }
 
 static int make_aad(const char *kid, const char *vk_key, char out[SEC_AAD_MAX]) {

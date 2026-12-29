@@ -315,7 +315,7 @@ def clients(v, exe, log, kd):
 
     def others():
         rows = [dict(f.split("=", 1) for f in r.split()) for r in v("CLIENT", "LIST").splitlines()]
-        return [r for r in rows if r.get("name") != CLIENT and r.get("cmd") not in
+        return [r for r in rows if not r.get("name", "").startswith(CLIENT) and r.get("cmd") not in
                 ("client", "client|list")]
     n0 = len(v("CLIENT", "LIST").splitlines())
     kf = key_file(kd, "tls")

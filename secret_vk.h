@@ -46,6 +46,6 @@ int sec_vk_set(const sec_vk_t *v, const char *vk_key, const char *plain);
 
 /* Load the key file named by DNS_SECRETS_FILE. Call first thing in main(), before the
  * sandbox and any thread. 0 = go on, -1 = set but unusable: do not start. */
-int sec_startup(sec_log_t log);
+int sec_startup(const char *daemon, sec_log_t log);
 
 #endif

@@ -663,7 +663,7 @@ int main(int argc, char **argv) {
     (void) argv;
     /* as every other daemon: a peer closing a socket is an error, not the end */
     signal(SIGPIPE, SIG_IGN);
-    if (sec_startup(dns_log) != 0 || load_config() < 0)
+    if (sec_startup("doqd", dns_log) != 0 || load_config() < 0)
         return 1;
     if (schema_gate() != 0)
         return 1;

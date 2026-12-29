@@ -1948,7 +1948,7 @@ int main(int argc, char **argv) {
     OpenSSL_add_all_algorithms();
     SSL_load_error_strings();
     signal(SIGPIPE, SIG_IGN);
-    if (sec_startup(dns_log) != 0 || load_config() != 0 || schema_gate() != 0)
+    if (sec_startup("apid", dns_log) != 0 || load_config() != 0 || schema_gate() != 0)
         return 1;
     tls_reload();
     int ports[LISTEN_COUNT];

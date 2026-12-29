@@ -89,6 +89,7 @@ unreachable the server opens a config portal on `CONFIG_PORT` (default 8080).
 | `policy_store.{c,h}` | The one place that knows the `policy:*` key layout: put, check, load, activate (`make check-policy-store`). `tools/policy-test` is its command line. |
 | `policy_geo.{c,h}` | Location lookups from MaxMind DB files (`CLAUDE-policy.md` Add 5, `make check-policy-geo`). libmaxminddb is optional; only `dnsd`, `resolverd` and `policy-test` link it. |
 | `tools/mrt.{c,h}`, `tools/bgp-rib-extract.c` | Reader of MRT `TABLE_DUMP_V2` routing tables (`make fuzz-mrt`); no daemon links it. |
+| `tools/dns-secret` (`tools/dns_secret.c`) | Encrypts the secrets in Valkey, rotates their keys, goes back to plaintext (`CLAUDE-key-custody.md` Add 4, `make check-dns-secret`). |
 | `tools/bgp-asn-build`, `tools/asnfeedd`, `tools/asnfeed/` | BGP ASN databases (`CLAUDE-policy.md` Add 8): the builder, the daemon that keeps the `online`, `live` and `offline` files (`make check-bgp-asn`, `check-asnfeedd`), and the BIRD templates. |
 | `policy_live.{c,h}` | The policy runtime `dnsd` and `resolverd` share: load, poll, evaluate, apply to an answer (`make check-policy-dnsd`, `check-policy-resolverd`). |
 | `relay_pool.{c,h}` | Worker threads that run loopback DNS relays for an event loop (bounded queue, eventfd completion). |
@@ -740,7 +741,8 @@ The Valkey bus is a **versioned contract**, not an ad-hoc set of strings
   `sec_class_of()` is the only list of secrets: a new Valkey key that holds one must be
   added there. Store one only with `sec_vk_set()`, or with what `sec_vk_prepare()`
   returns: they seal it on schema 2.x. Covered by `make check-secret`, `fuzz-secret`,
-  `check-secret-live` and `check-secret-write`.
+  `check-secret-live` and `check-secret-write`. A new daemon passes its name to
+  `sec_startup()` and goes into `g_readers` in `tools/dns_secret.c`.
 
 - **Zone keys in memory** (`CLAUDE-key-custody.md` Fixes 1 and 2): `zone_keys_t` is
   immutable once published and reference-counted. Request code selects a zone only
