@@ -548,10 +548,10 @@ host:update republishes glue for every domain currently referencing that
 host (a bounded `epp:domain:*` KEYS scan, same convention as
 `find_parent_zone`'s `zone_table:*` scan).
 
-No IXFR-journal entry or NOTIFY is written by the publish step — secondaries
-converge via the normal periodic-refresh → IXFR-gap → AXFR-fallback path,
-identical to how `apid`'s own zone-record writes already propagate; this is
-existing, accepted precedent, not a limitation `eppd` introduces.
+No IXFR-journal entry is written by the publish step, as for `apid`'s and `certd`'s
+zone writes: the secondaries' next pull is a full one (IXFR gap → AXFR). They pull at
+once: `dnsd` compares every zone's serial once a second with the one it last sent a
+NOTIFY for (`notify_moved`), so **a writer only has to step the serial**.
 
 This is the first daemon anywhere in the fleet with an actual delegation
 concept behind it: **RFC 9471 (glue in referrals)**, previously parked as a

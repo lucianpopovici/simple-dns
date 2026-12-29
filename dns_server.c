@@ -517,6 +517,8 @@ typedef struct {
     time_t xfr_next_check;
     /* 1 = the store holds a whole copy of the zone, possibly an old one. Until
      * then a secondary has no answers for it, and must not say so with NXDOMAIN. */
+    /* 1<<32 | the serial that the secondaries were last notified of; 0 = none yet */
+    _Atomic uint64_t notify_serial;
     uint16_t xfr_skip_type[XFR_SKIP_TYPES]; /* transferred, but not stored */
     int xfr_skip_n[XFR_SKIP_TYPES];
     atomic_int xfr_loaded;
@@ -12368,12 +12370,19 @@ static int notify_got_ack(int fd, uint16_t id) {
     return 0;
 }
 
+static void notify_moved(void);
+
 static void *notify_thread(void *arg) {
     (void) arg;
     pthread_mutex_lock(&g_notify_mutex);
     for (;;) {
-        while (!g_notify_jobs)
-            pthread_cond_wait(&g_notify_cond, &g_notify_mutex);
+        pthread_mutex_unlock(&g_notify_mutex);
+        notify_moved();
+        pthread_mutex_lock(&g_notify_mutex);
+        if (!g_notify_jobs) {
+            struct timespec idle = {.tv_sec = time(NULL) + 1};
+            pthread_cond_timedwait(&g_notify_cond, &g_notify_mutex, &idle);
+        }
         time_t now = time(NULL);
         notify_job_t **pp = &g_notify_jobs;
         while (*pp) {
@@ -12526,8 +12535,10 @@ static void notify_send(void) {
     int n = g_zone_count;
     pthread_mutex_unlock(&g_zones_mutex);
     for (int i = 0; i < n; i++) {
-        if (g_zones[i].notify_targets[0] && !zone_keys_bad(&g_zones[i]))
-            notify_zone(g_zones[i].name, g_zones[i].notify_targets);
+        if (!g_zones[i].notify_targets[0] || zone_keys_bad(&g_zones[i]))
+            continue;
+        atomic_store(&g_zones[i].notify_serial, 1ULL << 32 | zone_serial_now(&g_zones[i]));
+        notify_zone(g_zones[i].name, g_zones[i].notify_targets);
     }
     /* Fallback: legacy single-zone notify config if no per-zone targets set. */
     if (n == 0 && g_notify_targets[0])
@@ -12545,6 +12556,7 @@ static void notify_one_zone(const char *zname) {
                 return;
             }
             safe_strcpy(targets, g_zones[i].notify_targets, sizeof(targets));
+            atomic_store(&g_zones[i].notify_serial, 1ULL << 32 | zone_serial_now(&g_zones[i]));
             break;
         }
     pthread_mutex_unlock(&g_zones_mutex);
@@ -12552,6 +12564,36 @@ static void notify_one_zone(const char *zname) {
         safe_strcpy(targets, g_notify_targets, sizeof(targets)); /* legacy single-zone */
     if (targets[0])
         notify_zone(zname, targets);
+}
+
+/* NOTIFY the secondaries of every zone whose serial is not the one they were last told.
+ * Whoever changed the zone (an UPDATE, apid, eppd, certd, the dashboard) and whenever,
+ * also while this server was down: only the serial counts. At most once a second, so a
+ * burst of changes is one NOTIFY (RFC 1996 §3.5). Runs in notify_thread. */
+static void notify_moved(void) {
+    static time_t last = 0;
+    time_t now = time(NULL);
+    if (now == last || atomic_load(&g_store_lost))
+        return;
+    last = now;
+    pthread_mutex_lock(&g_zones_mutex);
+    int n = g_zone_count;
+    pthread_mutex_unlock(&g_zones_mutex);
+    for (int i = 0; i < n; i++) {
+        zone_entry_t *z = &g_zones[i];
+        uint64_t cur = 1ULL << 32 | zone_serial_now(z);
+        if (atomic_load(&z->notify_serial) == cur || !z->active || zone_keys_bad(z) ||
+            xfr_zone_state(z) != XFR_ZONE_OK)
+            continue;
+        pthread_mutex_lock(&g_zones_mutex);
+        int any =
+            z->notify_targets[0] || (strcasecmp(z->name, g_zone_name) == 0 && g_notify_targets[0]);
+        pthread_mutex_unlock(&g_zones_mutex);
+        if (!any)
+            continue;            /* told as soon as there is a target */
+        zonemd_seed_if_stale(z); /* a secondary may verify it as soon as it is told */
+        notify_one_zone(z->name);
+    }
 }
 
 /* RFC 9859 §3: generalized NOTIFY — signal a configured parent (registry/

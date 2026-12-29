@@ -153,7 +153,13 @@ def dnsd(v, exe, log, tmp):
                                               "00003c0004c0000209")
     with socket.create_connection(("127.0.0.1", PORT), 5) as c:
         c.sendall(m)
-        rc = c.recv(100)[5] & 15
+        r = b""
+        while len(r) < 6:  # the length may come in a segment of its own
+            x = c.recv(100)
+            if not x:
+                break
+            r += x
+        rc = r[5] & 15 if len(r) > 5 else "no answer"
     check(rc == dns.rcode.FORMERR and d.alive(), "a message without a zone is refused")
 
     v("SHUTDOWN", "NOSAVE")
