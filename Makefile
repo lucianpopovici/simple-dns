@@ -991,8 +991,7 @@ check-secret: tests/test_secret.c $(SECRET_SRC) $(SECRET_HDR) dns_wire.h | ossl-
 	      tests/test_secret.c $(LIBS)
 	./tests/test_secret
 
-# Every daemon reads sealed secrets, and copes with ones it cannot open (Add 2).
-# Starts its own Valkey.
+# tools/dns-secret against a running dnsd (Add 4). Starts its own Valkey.
 check-dns-secret: tools/dns-secret $(BIN_DEBUG) tests/test_dns_secret.py tests/dnssec_keys.py
 	@echo "  CHECK  dns-secret: encrypt, rotate and go back under a running dnsd (own Valkey, dnspython)"
 	@python3 -c 'import dns.dnssec, cryptography' 2>/dev/null || { echo "  SKIP  python3 dnspython/cryptography not installed"; exit $(if $(filter 1,$(CHECK_STRICT)),1,0); }; \
@@ -1016,6 +1015,7 @@ check-xfr-tsig-interop: $(BIN_DEBUG) tests/test_tsig_xfr.py tests/dnssec_keys.py
 	@python3 -c 'import dns.tsig' 2>/dev/null || { echo "  SKIP  python3 dnspython not installed"; exit $(if $(filter 1,$(CHECK_STRICT)),1,0); }; \
 	 PATH="$$PATH:/usr/sbin" CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_tsig_xfr.py ./$(BIN_DEBUG)
 
+# Every daemon reads sealed secrets, and copes with ones it cannot open (Add 2).
 # Starts its own Valkey. With OpenSSL >= 4.0, SECRET_QUIC="./doqd_debug
 # ./doh3d_debug" adds the QUIC daemons.
 check-secret-live: $(BIN_DEBUG) certd_debug apid_debug eppd_debug mdnsd_debug tests/test_secret_live.py tests/sealing.py tests/dnssec_keys.py
