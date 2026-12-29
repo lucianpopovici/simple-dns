@@ -560,6 +560,9 @@ static pthread_mutex_t g_zones_mutex = PTHREAD_MUTEX_INITIALIZER;
 /* Guards every zone's soa_serial and timers, and g_soa_*. Taken alone or inside
  * g_zones_mutex, never the other way round. */
 static pthread_mutex_t g_soa_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* config:zone_name and config:notify_targets as last loaded, for the threads that send
+ * NOTIFY: a reload rewrites the globals. Guarded by g_zones_mutex. */
+static char g_legacy_zone[256], g_legacy_notify[1024];
 static uint32_t zone_serial_now(const zone_entry_t *z);
 static void xfr_zone_added(void);
 
@@ -3128,6 +3131,10 @@ static void config_load_from_valkey(void) {
 #undef G
 #undef GI
 #undef GU
+    pthread_mutex_lock(&g_zones_mutex);
+    safe_strcpy(g_legacy_zone, g_zone_name, sizeof(g_legacy_zone));
+    safe_strcpy(g_legacy_notify, g_notify_targets, sizeof(g_legacy_notify));
+    pthread_mutex_unlock(&g_zones_mutex);
     dns_log(LOG_INFO, "[Config] dns:%d dot:%d http:%d https:%d zone:%s serial:%u\n", g_dns_port,
             g_dot_port, g_http_port, g_https_port, g_zone_name, zone_serial_now(NULL));
 }
@@ -12559,9 +12566,9 @@ static void notify_one_zone(const char *zname) {
             atomic_store(&g_zones[i].notify_serial, 1ULL << 32 | zone_serial_now(&g_zones[i]));
             break;
         }
+    if (!targets[0] && strcasecmp(zname, g_legacy_zone) == 0)
+        safe_strcpy(targets, g_legacy_notify, sizeof(targets)); /* legacy single-zone */
     pthread_mutex_unlock(&g_zones_mutex);
-    if (!targets[0] && strcasecmp(zname, g_zone_name) == 0)
-        safe_strcpy(targets, g_notify_targets, sizeof(targets)); /* legacy single-zone */
     if (targets[0])
         notify_zone(zname, targets);
 }
@@ -12582,12 +12589,12 @@ static void notify_moved(void) {
     for (int i = 0; i < n; i++) {
         zone_entry_t *z = &g_zones[i];
         uint64_t cur = 1ULL << 32 | zone_serial_now(z);
-        if (atomic_load(&z->notify_serial) == cur || !z->active || zone_keys_bad(z) ||
+        if (atomic_load(&z->notify_serial) == cur || zone_keys_bad(z) ||
             xfr_zone_state(z) != XFR_ZONE_OK)
             continue;
         pthread_mutex_lock(&g_zones_mutex);
-        int any =
-            z->notify_targets[0] || (strcasecmp(z->name, g_zone_name) == 0 && g_notify_targets[0]);
+        int any = z->active && (z->notify_targets[0] ||
+                                (strcasecmp(z->name, g_legacy_zone) == 0 && g_legacy_notify[0]));
         pthread_mutex_unlock(&g_zones_mutex);
         if (!any)
             continue;            /* told as soon as there is a target */
