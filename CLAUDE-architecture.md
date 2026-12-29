@@ -213,9 +213,11 @@ signature changes. Regression: `make check-scan-equivalence`.
 
 # ADR-005: Data-access and caching model (the QPS path)
 
-**Status:** Proposed
+**Status:** **Accepted and implemented (2026-12-29)** — options **B + C + D** in `dnsd`:
+UDP workers (`config:udp_workers`), pipelined reads (PERF-003), and a record cache
+that is on by default (`config:record_cache_ttl`). See "Implementation" below.
 
-## Context
+## Context (as of 2026-06)
 
 The known ceiling (~3k–8k QPS authoritative UDP) is: single-threaded `select()`
 + **per-query synchronous Valkey GET** (README: "zone records are read every
@@ -257,6 +259,44 @@ ADR-003/004, which is why those come first.
   serialization point for reads.
 - A read-through cache is also your degraded-mode data source when Valkey is
   down (ADR-007).
+
+## Implementation (2026-12-29)
+
+The cache existed since 2026-06 but was off by default, and since PERF-003 it saved
+nothing on A and AAAA queries: the pipelined read asked Valkey for every key without
+looking in the cache. What it does now:
+
+- **What is cached.** `zone:`, `ddns:` and `srp:` values, "no such key", and which
+  types exist at a name (the 27 `EXISTS` + 1 index lookup behind every negative
+  answer). A repeated query sends Valkey no command at all, except a `TTL` for a
+  `ddns:` lease. Keys that are absent at one name share one entry, so a name costs
+  about two entries, not six.
+- **Only queries use it.** UPDATE and its prerequisites, SRP and transfers read Valkey.
+- **A change shows at once.** A thread with a subscription of its own drops changed
+  keys, so an import or a config reload does not hold it up. `dnsd`'s own writes drop
+  their key before the client gets its answer. After a write by another daemon the
+  old answer can be served until the notification arrives, normally under 1 ms.
+- **No change is lost.** While the subscription is down the cache is not used, and it
+  starts empty when the subscription is back. A value read before a change and
+  stored after it is refused. If Valkey does not allow `CONFIG SET
+  notify-keyspace-events`, the cache stays off and the log says so.
+- **A failed read is not an absence.** It is never cached, and a negative answer that
+  rests on one is SERVFAIL. Before, a read that failed just before Valkey
+  answered again was taken for "no such record".
+- **Bound.** `record_cache_ttl` (30 s) limits what remains: a subscription that dies
+  without closing. TCP keepalive notices that after about 15 s.
+
+Valkey stays the only source of truth; the cache is not the outage store. That is
+the serve-stale table (PERF-007), which still answers while Valkey is unreachable.
+
+Numbers are in `CLAUDE-perf.md`, "Record cache". Test: `make check-record-cache`.
+
+**Why on by default.** It is 4–6 times faster on repeated names, costs at most about
+16 MB, is no slower on names never asked before, and falls back to reading Valkey
+whenever it cannot be told of changes. `config:record_cache_ttl 0` turns it off.
+
+**Not done:** a full in-process zone image. Nothing measured asks for it; names not
+in the cache still cost one or two round trips.
 
 ---
 
@@ -476,8 +516,7 @@ Lower-tier than the ADRs above but real; track and decide before GA.
 2. **ADR-006** (key custody) — at least the encrypt-at-rest floor — before any
    production signing or off-box backup.
 3. **ADR-007** (HA/DR) — before depending on a single Valkey in production.
-4. **ADR-005** (caching/QPS) — when you hit the throughput ceiling; co-design
-   with ADR-004's snapshot and ADR-007's degraded mode.
+4. **ADR-005** (caching/QPS) — done 2026-12-29.
 5. **ADR-008** (embedded store) — pilot (option C, resolverd cache) any time;
    the dnsd zone-store role (option D) only together with ADR-005/004.
 6. Open issues 1–6 — before GA.
