@@ -922,3 +922,11 @@ Reproduced on CSA-PROTO-003's fix. Two faults:
   short, or refused by Valkey, is redone in full.
 
 `make check-zone-serial`.
+
+#### CSA-WEB-003 — The dashboard shows private keys and secrets, and can turn a serial back  [Medium] [Fixed 2026-12-29]
+
+Needs a logged-in session, so this is about what a shared screen, a browser cache or a
+proxy log sees, and about damage by accident. The Explorer showed `cert:current` with the
+TLS private key; the configuration page had the TSIG, DDNS and cookie secrets in its HTML;
+saving that page restored an old `config:zone_serial`. See `CLAUDE-key-custody.md` Add 5.
+`make check-dashboard-secrets`.

@@ -58,9 +58,9 @@ Other controls:
   The throttle table holds at most `DASHBOARD_LOGIN_TABLE_MAX` (10000) entries
   and forgets an address after an hour (CSA-WEB-002).
 - The **Valkey Explorer** is read-only unless `DASHBOARD_ENABLE_EXPLORER_WRITE=1`;
-  even then it refuses to set/delete secret-bearing keys
-  (`dnssec:*`, `*secret*`, `cookie_secret`, `*_key`, `*key_pem*`, `*tsig*`) and
-  masks their values on display. Manage those through the DNSSEC/PKI/Config
+  even then it refuses to set/delete secret-bearing keys (`dnssec:*`,
+  `cert:current`, `*secret*`, `*_key`, `*key_pem*`, `*tsig*`, and the hashes of
+  passwords) and does not fetch their values. Manage those through the DNSSEC/PKI/Config
   pages, never the raw explorer.
 - Bind to localhost (default) or front with a TLS-terminating proxy; never run
   `--debug` on an exposed instance (it enables the Werkzeug debugger).
@@ -73,6 +73,17 @@ Other controls:
   send a `Secure` cookie over plain `http://` only to localhost; for plain-HTTP
   access from another host set `DASHBOARD_INSECURE_COOKIE=1` (better: put TLS
   in front).
+
+## Secrets
+
+No page shows a stored secret: the configuration page says "is set" or "not set", and an
+empty field leaves the secret as it is. New secrets are stored by `tools/dns-secret`
+(`make tools/dns-secret`; `DASHBOARD_SECRET_TOOL` for another path), which must be there
+even if encryption is off.
+
+If secrets are encrypted (main `README.md`, "Encrypting private keys and shared
+secrets"), start the dashboard with `DNS_SECRETS_FILE` naming a key file with the `tls`
+and `auth` classes. Do not give it the `dnssec` key: it shows only the state of those keys.
 
 ## Requirements
 

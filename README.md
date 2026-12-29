@@ -506,14 +506,14 @@ There is one key per class of secret, so that a daemon can be given only what it
 | Class | Secrets | Daemons that need it |
 |---|---|---|
 | `dnssec` | zone signing keys | dnsd |
-| `tls` | `cert:current` and other TLS keys | dnsd, certd, apid, doqd, doh3d, eppd, mdnsd |
+| `tls` | `cert:current` and other TLS keys | dnsd, certd, apid, doqd, doh3d, eppd, mdnsd, dashboard |
 | `acme` | ACME account and order keys | certd |
-| `auth` | TSIG, DDNS and cookie secrets | dnsd, apid |
+| `auth` | TSIG, DDNS and cookie secrets | dnsd, apid, dashboard |
 | `token` | policy token key | dnsd, resolverd, apid, doh3d |
 
 **Switching it on**
 
-1. Upgrade every daemon and tool on every host. Nothing changes yet.
+1. Upgrade every daemon and tool, and the dashboard, on every host. Nothing changes yet.
 2. Make the keys, in a directory that only root can read:
 
    ```bash
@@ -539,8 +539,8 @@ There is one key per class of secret, so that a daemon can be given only what it
    refuses a plaintext value of the class.
 
 From then on daemons of an older release refuse to start (`schema:version` is 2.x).
-**The dashboard cannot handle encrypted secrets yet**: `enable` stops while it is
-connected. With several Valkey servers, do this on each; servers that copy `dnssec:*`
+An older dashboard would go on storing plaintext, and `enable` sees it only while it
+is connected. With several Valkey servers, do this on each; servers that copy `dnssec:*`
 from each other need the same `dnssec` key.
 
 **Changing a key.** The order matters: every daemon must be able to read the new key

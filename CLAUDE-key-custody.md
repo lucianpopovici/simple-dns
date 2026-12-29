@@ -13,7 +13,7 @@ and D6 decided by the owner the same day. D2 and D5 are the spec's own defaults.
 | Add 2 | Every reader opens sealed values | all daemons | **Done** 2026-12-28 (`make check-secret-live`) |
 | Add 3 | Every writer seals; schema 2.x switches it on | dnsd, certd, apid, libdnswire | **Done** 2026-12-29 (`make check-secret-write`); off until `dns-secret enable` |
 | Add 4 | `tools/dns-secret` | tools, libdnswire | **Done** 2026-12-29 (`make check-dns-secret`) |
-| Add 5 | Dashboard | dashboard | Specced |
+| Add 5 | Dashboard | dashboard | **Done** 2026-12-29 (`make check-dashboard-secrets`) |
 | Add 6 | KSK in an HSM | dnsd | Deferred (D6) |
 
 Order: Fix 1, Fix 2, then Adds 1–5. **Fixes 1 and 2 were live bugs in the shipped
@@ -548,6 +548,20 @@ for each plaintext after enable; an old client blocks `enable`.
 
 **Acceptance** — no response body contains a stored secret; saving an untouched
 form changes no secret.
+
+### Notes from the implementation
+
+- **The Explorer showed `cert:current`** (certificate and private key), which its filter
+  did not name, and the password hashes. With writes enabled it could also overwrite
+  them. The test reads the names from `secret.c`, so a new secret that the filter misses
+  fails it. Secrets are not fetched at all now; "is set" comes from `STRLEN`.
+- **Saving the configuration page wrote every field back** as it was when the page was
+  loaded, `zone_serial` included: a zone that had changed since got its old serial, and
+  secondaries ignored the changes. Only fields that differ from what the page was sent
+  with are stored.
+- There is no fallback without the tool: a secret is then refused, other fields are saved.
+- `dns-secret set` refuses on 2.x if the key file has no key for the class. A daemon
+  stores plaintext with a warning in that case; a person can fix the key file.
 
 ---
 
