@@ -627,6 +627,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: make check-zone-serial CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
+      - name: Record cache never hides a change (ADR-005)
+        if: ${{ !cancelled() }}
+        run: make check-record-cache CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
       - name: Out-of-bounds reads — malformed TSIG / IXFR (CSA-MEM-002)
         if: ${{ !cancelled() }}
         env:

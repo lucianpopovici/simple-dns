@@ -38,40 +38,42 @@ layer was reviewed by reading only), OpenSSL ≥ 3.5 (doqd was read, not built).
   (dynamic UPDATE, AXFR/IXFR, resolverd cache concurrency, mdnsd) plus protocol
   correctness and the non-dnsd daemons.
 
-**Counts (new, this run):** Critical 1 · High 9 · Medium 12 · Low 6 · Info 0
+**Counts (new, this run):** Critical 1 · High 9 · Medium 12 · Low 6 · Info 0.
+**All 28 are fixed** (2026-11-15 and 2026-11-16). The descriptions, line numbers and
+"Fix" lines below are as found; what was done is in `CLAUDE-index.md`, "Audit fixes".
 
 ### Status table
 
 | ID | Sev | Status | Evidence | One-line |
 |---|---|---|---|---|
-| CSA-AUTH-001 | Critical | Open | Reproduced | Unsigned RFC 2136 UPDATE accepted when no TSIG secret is set (the default) |
-| CSA-AUTH-002 | High | Open | Reproduced | TSIG time/fudge never checked — signed messages replayable indefinitely |
-| CSA-AUTH-003 | High | Open | Reproduced | apid `/list` dumps `zone:*`/`ddns:*` with no authentication |
-| CSA-AUTH-004 | High | Open | Reproduced | apid `/zone` write accepts the DDNS shared secret (any type, any name) |
-| CSA-DNSSEC-001 | High | Open | Reproduced | KSK key tag computed with ZSK flags — RRSIG(DNSKEY)/DS tag off by one |
-| CSA-DNSSEC-002 | High | Open | Reproduced | NXDOMAIN "proof" is one NSEC3 matching the qname — not a valid denial |
-| CSA-PROTO-001 | High | Open | Reproduced | NODATA answered as NXDOMAIN (existence tracked per type, not per name) |
-| CSA-PROTO-002 | High | Open | Reproduced | Plain TCP/53 speaks TLS as soon as a certificate is loaded |
-| CSA-CONC-001 | High | Open | Reproduced | resolverd cache/LRU use-after-free under concurrent UDP load |
-| CSA-NET-003 | High | Open | By inspection | IPv6 client address collapses to 0.0.0.0 (RRL, cookies, ACLs) |
-| CSA-AUTH-005 | Medium | Open | Reproduced | AXFR/IXFR does not require TSIG; malformed CIDR in ACL matches all |
-| CSA-AUTH-006 | Medium | Open | By inspection | DoH/DoQ clients reach dnsd as 127.0.0.1 (identity lost across the proxy hop) |
-| CSA-AUTH-007 | Medium | Open | By inspection | resolverd has no client ACL; `--no-dnssec`/`--no-mdns` are no-ops |
-| CSA-DOS-002 | Medium | Open | Reproduced | No TCP/DoT connection cap; TLS handshake has no timeout |
-| CSA-DOS-003 | Medium | Open | Reproduced | apid handles one connection at a time per listener |
-| CSA-DOS-004 | Medium | Open | By inspection | RRL keyed on qname — random-subdomain floods bypass it |
-| CSA-DOS-005 | Medium | Open | By inspection | mdnsd runs a full-keyspace SCAN per query; 20–120 ms sleep in the recv loop |
-| CSA-INJ-001 | Medium | Open | By inspection | mdnsd puts the qname into a SCAN MATCH glob |
-| CSA-INJ-002 | Medium | Open | By inspection | Raw qname written into the JSON query log |
-| CSA-SBX-001 | Medium | Open | By inspection | seccomp filter loaded without TSYNC; background threads start before it |
-| CSA-SBX-002 | Medium | Open | By inspection | apid, certd, mdnsd, doqd run with no sandbox |
-| CSA-WEB-001 | Medium | Open | By inspection | Dashboard has no CSRF protection on state-changing POSTs |
-| CSA-CONC-002 | Low | Open | By inspection | Live config reload rewrites globals while workers read them |
-| CSA-MEM-001 | Low | Open | By inspection | certd double free on the EST 202 retry path |
-| CSA-MEM-002 | Low | Open | By inspection | Small out-of-bounds reads in TSIG alg-name copy, IXFR authority scan, forwarder RRL truncation |
-| CSA-DOS-006 | Low | Open | By inspection | NOTIFY on a secondary: blocking `getaddrinfo` per packet, no TSIG |
-| CSA-WEB-002 | Low | Open | By inspection | Dashboard login throttle trusts `X-Forwarded-For`; table unbounded |
-| CSA-CRYPTO-001 | Low | Open | By inspection | EPP registrar password and authInfo: plaintext storage, `strcmp` |
+| CSA-AUTH-001 | Critical | Fixed 2026-11-15 | Reproduced | Unsigned RFC 2136 UPDATE accepted when no TSIG secret is set (the default) |
+| CSA-AUTH-002 | High | Fixed 2026-11-15 | Reproduced | TSIG time/fudge never checked — signed messages replayable indefinitely |
+| CSA-AUTH-003 | High | Fixed 2026-11-15 | Reproduced | apid `/list` dumps `zone:*`/`ddns:*` with no authentication |
+| CSA-AUTH-004 | High | Fixed 2026-11-15 | Reproduced | apid `/zone` write accepts the DDNS shared secret (any type, any name) |
+| CSA-DNSSEC-001 | High | Fixed 2026-11-15 | Reproduced | KSK key tag computed with ZSK flags — RRSIG(DNSKEY)/DS tag off by one |
+| CSA-DNSSEC-002 | High | Fixed 2026-11-15 | Reproduced | NXDOMAIN "proof" is one NSEC3 matching the qname — not a valid denial |
+| CSA-PROTO-001 | High | Fixed 2026-11-15 | Reproduced | NODATA answered as NXDOMAIN (existence tracked per type, not per name) |
+| CSA-PROTO-002 | High | Fixed 2026-11-15 | Reproduced | Plain TCP/53 speaks TLS as soon as a certificate is loaded |
+| CSA-CONC-001 | High | Fixed 2026-11-15 | Reproduced | resolverd cache/LRU use-after-free under concurrent UDP load |
+| CSA-NET-003 | High | Fixed 2026-11-15 | By inspection | IPv6 client address collapses to 0.0.0.0 (RRL, cookies, ACLs) |
+| CSA-AUTH-005 | Medium | Fixed 2026-11-15 | Reproduced | AXFR/IXFR does not require TSIG; malformed CIDR in ACL matches all |
+| CSA-AUTH-006 | Medium | Fixed 2026-11-15 | By inspection | DoH/DoQ clients reach dnsd as 127.0.0.1 (identity lost across the proxy hop) |
+| CSA-AUTH-007 | Medium | Fixed 2026-11-15 | By inspection | resolverd has no client ACL; `--no-dnssec`/`--no-mdns` are no-ops |
+| CSA-DOS-002 | Medium | Fixed 2026-11-15 | Reproduced | No TCP/DoT connection cap; TLS handshake has no timeout |
+| CSA-DOS-003 | Medium | Fixed 2026-11-15 | Reproduced | apid handles one connection at a time per listener |
+| CSA-DOS-004 | Medium | Fixed 2026-11-15 | By inspection | RRL keyed on qname — random-subdomain floods bypass it |
+| CSA-DOS-005 | Medium | Fixed 2026-11-15 | By inspection | mdnsd runs a full-keyspace SCAN per query; 20–120 ms sleep in the recv loop |
+| CSA-INJ-001 | Medium | Fixed 2026-11-15 | By inspection | mdnsd puts the qname into a SCAN MATCH glob |
+| CSA-INJ-002 | Medium | Fixed 2026-11-15 | By inspection | Raw qname written into the JSON query log |
+| CSA-SBX-001 | Medium | Fixed 2026-11-15 | By inspection | seccomp filter loaded without TSYNC; background threads start before it |
+| CSA-SBX-002 | Medium | Fixed 2026-11-15 | By inspection | apid, certd, mdnsd, doqd run with no sandbox |
+| CSA-WEB-001 | Medium | Fixed 2026-11-15 | By inspection | Dashboard has no CSRF protection on state-changing POSTs |
+| CSA-CONC-002 | Low | Fixed 2026-11-16 | By inspection | Live config reload rewrites globals while workers read them |
+| CSA-MEM-001 | Low | Fixed 2026-11-16 | By inspection | certd double free on the EST 202 retry path |
+| CSA-MEM-002 | Low | Fixed 2026-11-16 | By inspection | Small out-of-bounds reads in TSIG alg-name copy, IXFR authority scan, forwarder RRL truncation |
+| CSA-DOS-006 | Low | Fixed 2026-11-16 | By inspection | NOTIFY on a secondary: blocking `getaddrinfo` per packet, no TSIG |
+| CSA-WEB-002 | Low | Fixed 2026-11-16 | By inspection | Dashboard login throttle trusts `X-Forwarded-For`; table unbounded |
+| CSA-CRYPTO-001 | Low | Fixed 2026-11-16 | By inspection | EPP registrar password and authInfo: plaintext storage, `strcmp` |
 
 Already tracked elsewhere and unchanged at this commit: DNSSEC private keys as
 plaintext PEM in Valkey (ADR-006).
@@ -80,7 +82,7 @@ plaintext PEM in Valkey (ADR-006).
 
 ### Findings — Critical / High
 
-#### CSA-AUTH-001 — Unsigned dynamic UPDATE accepted by default  [Critical] [Open]
+#### CSA-AUTH-001 — Unsigned dynamic UPDATE accepted by default  [Critical] [Fixed 2026-11-15]
 - Location: `dns_server.c:8068` (`handle_update`); secret load `dns_server.c:2485`.
 - Reachability: any host that can send UDP to the DNS port; source spoofable.
 - Issue: the gate is `!has_sig0 && g_tsig_secret_len > 0 && !tsig_verify(...)`.
@@ -98,7 +100,7 @@ plaintext PEM in Valkey (ADR-006).
   error, not as "disabled". Do NOT make this a config toggle that defaults to
   open.
 
-#### CSA-AUTH-002 — TSIG time window never checked  [High] [Open]
+#### CSA-AUTH-002 — TSIG time window never checked  [High] [Fixed 2026-11-15]
 - Location: `dns_server.c:4675-4772` (`tsig_verify`); time/fudge are parsed at
   `:4632-4635` and fed into the MAC, never compared with the clock. Same gap in
   the XFR client's verifier (`:9456` onward).
@@ -113,7 +115,7 @@ plaintext PEM in Valkey (ADR-006).
   Side note: BADSIG (16) is written into the 4-bit header rcode at `:8069`, so
   the client sees a different rcode.
 
-#### CSA-AUTH-003 — apid `/list` is unauthenticated  [High] [Open]
+#### CSA-AUTH-003 — apid `/list` is unauthenticated  [High] [Fixed 2026-11-15]
 - Location: `apid.c:701` (handler) sits above the auth check at `apid.c:730`.
 - Reachability: any client of the plain-HTTP listener.
 - Reproduced: `GET /list` with no credentials returned every `ddns:*` and
@@ -121,7 +123,7 @@ plaintext PEM in Valkey (ADR-006).
 - Impact: full zone enumeration, bypassing the AXFR ACL and NSEC3.
 - Fix: move the handler below the auth gate and require mgmt (mTLS).
 
-#### CSA-AUTH-004 — DDNS secret authorises arbitrary zone writes  [High] [Open]
+#### CSA-AUTH-004 — DDNS secret authorises arbitrary zone writes  [High] [Fixed 2026-11-15]
 - Location: `apid.c:826` (`/zone` POST/PUT) and the DELETE branch below it —
   neither checks `is_mgmt`; auth at `apid.c:730` accepts `?key=<ddns_secret>`.
 - Reachability: any holder of the DDNS secret, which travels in a URL over
@@ -135,7 +137,7 @@ plaintext PEM in Valkey (ADR-006).
   injection). `qs_get` uses `strstr`, so `xkey=` matches `key=` — parse on
   `&` boundaries.
 
-#### CSA-DNSSEC-001 — KSK key tag off by one  [High] [Open]
+#### CSA-DNSSEC-001 — KSK key tag off by one  [High] [Fixed 2026-11-15]
 - Location: `dns_server.c:3472-3476` (`dnssec_init_key` always uses the ZSK
   rdata encoders, flags 256). `dnssec_load_existing` (`:3510`) does it
   correctly.
@@ -152,7 +154,7 @@ plaintext PEM in Valkey (ADR-006).
   regenerated.
 - Test gap: `check-dnssec-live` checks for RRSIG presence only.
 
-#### CSA-DNSSEC-002 — Signed NXDOMAIN is not a valid denial  [High] [Open]
+#### CSA-DNSSEC-002 — Signed NXDOMAIN is not a valid denial  [High] [Fixed 2026-11-15]
 - Location: `dns_server.c:5866-5888` (`add_nsec3_denial`), called from `:7110`.
 - Reproduced: NXDOMAIN for `nope.example.test` returned one NSEC3 whose owner
   is H(`nope.example.test`), next = H(apex), bitmap `A`. No closest-encloser
@@ -165,7 +167,7 @@ plaintext PEM in Valkey (ADR-006).
   NSEC with the NXNAME type) is the simplest correct scheme; otherwise emit
   the three-record white-lies proof. Publish NSEC3PARAM if NSEC3 stays.
 
-#### CSA-PROTO-001 — NODATA answered as NXDOMAIN  [High] [Open]
+#### CSA-PROTO-001 — NODATA answered as NXDOMAIN  [High] [Fixed 2026-11-15]
 - Location: `dns_server.c:7100` — rcode is chosen from `found`, which records
   whether the *queried type* was found.
 - Reproduced: on a `zone_table` zone with `www A`, `www AAAA` → NXDOMAIN;
@@ -176,7 +178,7 @@ plaintext PEM in Valkey (ADR-006).
 - Fix: decide existence per name — any type at the name, or any name beneath
   it, means NODATA. The apex always exists.
 
-#### CSA-PROTO-002 — Plain TCP/53 becomes TLS once a certificate is loaded  [High] [Open]
+#### CSA-PROTO-002 — Plain TCP/53 becomes TLS once a certificate is loaded  [High] [Fixed 2026-11-15]
 - Location: `dns_server.c:11092-11104` (`dot_thread` wraps the socket whenever
   `g_dot_ctx` is non-NULL); the plain-TCP accept at `:12171` passes no
   transport flag in `dot_conn_t`.
@@ -186,7 +188,7 @@ plaintext PEM in Valkey (ADR-006).
   signed answers become unreachable for clients with a 512-byte buffer.
 - Fix: add an `is_tls` field to `dot_conn_t`, set by the accepting listener.
 
-#### CSA-CONC-001 — resolverd cache/LRU use-after-free  [High] [Open]
+#### CSA-CONC-001 — resolverd cache/LRU use-after-free  [High] [Fixed 2026-11-15]
 - Location: `resolverd.c:3238-3277` (`cache_insert` links the entry into the
   hash bucket, releases the bucket lock, and only then calls `lru_insert` at
   `:3271`); `resolverd.c:3340` (`cache_lookup` calls `lru_touch(e)` after
@@ -203,7 +205,7 @@ plaintext PEM in Valkey (ADR-006).
   protects its lifetime.
 - Test gap: no TSan job in CI.
 
-#### CSA-NET-003 — IPv6 clients collapse to 0.0.0.0  [High] [Open]
+#### CSA-NET-003 — IPv6 clients collapse to 0.0.0.0  [High] [Fixed 2026-11-15]
 - Location: `dns_server.c:11840`, `:11857` (`IPV6_V6ONLY`), `:12139` and
   `:12217` (dead `IN6_IS_ADDR_V4MAPPED` branches).
 - Impact: all IPv6 clients share one RRL bucket and one cookie identity, and
@@ -215,7 +217,7 @@ plaintext PEM in Valkey (ADR-006).
 
 ### Findings — Medium
 
-#### CSA-AUTH-005 — Transfers do not require TSIG; ACL parser fails open  [Medium] [Open]
+#### CSA-AUTH-005 — Transfers do not require TSIG; ACL parser fails open  [Medium] [Fixed 2026-11-15]
 - Location: `dns_server.c:11194` (result of `tsig_verify` discarded before
   `axfr_thread`); ACL check `:9961`; CIDR parse `:1441-1470`.
 - Reproduced: with a TSIG secret configured, an unsigned AXFR from an
@@ -225,7 +227,7 @@ plaintext PEM in Valkey (ADR-006).
 - Fix: when a TSIG secret is configured, refuse unsigned transfers. Reject
   ACL entries whose prefix is not a number in 0–32.
 
-#### CSA-AUTH-006 — Client identity lost across the apid/doqd → dnsd hop  [Medium] [Open]
+#### CSA-AUTH-006 — Client identity lost across the apid/doqd → dnsd hop  [Medium] [Fixed 2026-11-15]
 - Location: `apid.c` `dns_forward` and `doqd.c` `dns_forward` (loopback UDP/TCP
   to dnsd).
 - Issue: dnsd sees 127.0.0.1 for every DoH/DoQ client. RRL and cookies are
@@ -235,7 +237,7 @@ plaintext PEM in Valkey (ADR-006).
   private EDNS option accepted only from loopback), or apply the client
   policy in the front-end daemon.
 
-#### CSA-AUTH-007 — resolverd answers anyone; two documented flags do nothing  [Medium] [Open]
+#### CSA-AUTH-007 — resolverd answers anyone; two documented flags do nothing  [Medium] [Fixed 2026-11-15]
 - Location: listeners bind `INADDR_ANY` (`resolverd.c:4694` onward) with no
   client ACL or rate limit anywhere in the file; `resolverd.c:5688-5689`.
 - Issue: an open recursive resolver is a reflection source. `--no-dnssec` and
@@ -244,7 +246,7 @@ plaintext PEM in Valkey (ADR-006).
 - Fix: add an allow-list defaulting to loopback + RFC 1918; implement or
   remove the two flags (the Makefile's `check-resolverd` passes `--no-mdns`).
 
-#### CSA-DOS-002 — No connection cap; TLS handshake without timeout  [Medium] [Open]
+#### CSA-DOS-002 — No connection cap; TLS handshake without timeout  [Medium] [Fixed 2026-11-15]
 - Location: `dns_server.c:12160-12225` (one detached thread per accepted
   connection, `pthread_create` result unchecked — `c` and the fd leak on
   failure); `SO_RCVTIMEO` is set at `:11113`, after `SSL_accept` at `:11104`.
@@ -253,13 +255,13 @@ plaintext PEM in Valkey (ADR-006).
 - Fix: cap concurrent connections (doqd already does, `doqd.c:548`), set the
   socket timeouts before the handshake, check `pthread_create`.
 
-#### CSA-DOS-003 — apid serves one connection at a time  [Medium] [Open]
+#### CSA-DOS-003 — apid serves one connection at a time  [Medium] [Fixed 2026-11-15]
 - Location: `apid.c:1290` and `:1309` (accept → handle → close, inline, 10 s
   timeout).
 - Reproduced: one idle connection delayed `/health` by 9.9 s.
 - Fix: worker pool or thread-per-connection with a cap.
 
-#### CSA-DOS-004 — RRL keyed on qname  [Medium] [Open]
+#### CSA-DOS-004 — RRL keyed on qname  [Medium] [Fixed 2026-11-15]
 - Location: `dns_server.c:5154-5190`; direct-mapped 4,096-entry table where a
   collision resets the bucket; one global mutex.
 - Issue: every random subdomain gets a fresh bucket, so the NXDOMAIN flood RRL
@@ -268,7 +270,7 @@ plaintext PEM in Valkey (ADR-006).
 - Fix: key negative answers on (client prefix, zone), positive on (client
   prefix, qname, qtype); run the check before building the response.
 
-#### CSA-DOS-005 — mdnsd: keyspace SCAN and a sleep per query  [Medium] [Open]
+#### CSA-DOS-005 — mdnsd: keyspace SCAN and a sleep per query  [Medium] [Fixed 2026-11-15]
 - Location: `mdnsd.c:182-195` (`zone_glob_get`), `mdnsd.c:2003` (`usleep`
   inside the single-threaded receive loop).
 - Issue: up to 10 questions × 6 types per packet, each a full SCAN of the
@@ -278,14 +280,14 @@ plaintext PEM in Valkey (ADR-006).
   zones; schedule delayed responses instead of sleeping; drop off-link
   sources.
 
-#### CSA-INJ-001 — mdnsd glob injection into SCAN MATCH  [Medium] [Open]
+#### CSA-INJ-001 — mdnsd glob injection into SCAN MATCH  [Medium] [Fixed 2026-11-15]
 - Location: `mdnsd.c:184` (`"zone:*:%s:%s"` with the wire qname).
 - Issue: `name_from_wire` copies label bytes verbatim; `*`, `?`, `[` in a
   `.local` qname become pattern characters, returning the first matching
   record from any zone.
 - Fix: as CSA-DOS-005 (no glob); otherwise escape glob metacharacters.
 
-#### CSA-INJ-002 — Query-log JSON injection  [Medium] [Open]
+#### CSA-INJ-002 — Query-log JSON injection  [Medium] [Fixed 2026-11-15]
 - Location: `dns_server.c:779-795` (`qlog_write`); also `%s` of qnames in
   `dns_log` calls.
 - Issue: labels may contain `"`, newlines and control bytes; they are written
@@ -293,7 +295,7 @@ plaintext PEM in Valkey (ADR-006).
 - Fix: escape per RFC 8259 / RFC 4343 presentation format at the logging
   boundary.
 
-#### CSA-SBX-001 — seccomp does not cover threads started before it  [Medium] [Open]
+#### CSA-SBX-001 — seccomp does not cover threads started before it  [Medium] [Fixed 2026-11-15]
 - Location: `sandbox.c:397` (`seccomp_load` with no
   `SCMP_FLTATR_CTL_TSYNC`; the comment at `sandbox.c:223` says TSYNC is used,
   the comment in `eppd.c` above `accept_loop` says it is not);
@@ -306,7 +308,7 @@ plaintext PEM in Valkey (ADR-006).
 - Fix: set TSYNC on the filter, or create every thread after `sandbox_apply`.
   Not verified at runtime (libseccomp unavailable here).
 
-#### CSA-SBX-002 — Four daemons have no sandbox  [Medium] [Open]
+#### CSA-SBX-002 — Four daemons have no sandbox  [Medium] [Fixed 2026-11-15]
 - Location: `apid.c`, `certd.c`, `mdnsd.c`, `doqd.c` never call
   `sandbox_apply`.
 - Issue: apid parses HTTP from the internet and holds a Valkey connection
@@ -315,7 +317,7 @@ plaintext PEM in Valkey (ADR-006).
 - Fix: apply libsandbox in each; create one Valkey ACL user per daemon that
   mirrors the data-ownership table.
 
-#### CSA-WEB-001 — Dashboard lacks CSRF protection  [Medium] [Open]
+#### CSA-WEB-001 — Dashboard lacks CSRF protection  [Medium] [Fixed 2026-11-15]
 - Location: `dashboard/app.py` — every POST route (`/config/save`,
   `/dnssec/delete-key`, `/pki/upload-pem`, …); no token anywhere in the file.
 - Fix: per-session token on every form; set `SESSION_COOKIE_SAMESITE=Strict`
@@ -325,7 +327,7 @@ plaintext PEM in Valkey (ADR-006).
 
 ### Findings — Low
 
-#### CSA-CONC-002 — Config reload races with readers  [Low] [Open]
+#### CSA-CONC-002 — Config reload races with readers  [Low] [Fixed 2026-11-16]
 - Location: `keyspace_apply` (`dns_server.c:2939`) → `config_load_from_valkey`
   (`:2280`); also SIGHUP at `:12066`.
 - Issue: globals are reset to defaults and rewritten while worker threads read
@@ -334,12 +336,12 @@ plaintext PEM in Valkey (ADR-006).
 - Fix: build a new config struct and swap a pointer; do not reload on
   `config:zone_serial`.
 
-#### CSA-MEM-001 — certd double free on EST 202 retry  [Low] [Open]
+#### CSA-MEM-001 — certd double free on EST 202 retry  [Low] [Fixed 2026-11-16]
 - Location: `certd.c:1792` frees `body`; if the retry allocation or CSR build
   fails, `body` is not reassigned and is freed again at `:1815`.
 - Fix: set `body = NULL` after the first free. (Flagged by `clang --analyze`.)
 
-#### CSA-MEM-002 — Small out-of-bounds reads  [Low] [Open]
+#### CSA-MEM-002 — Small out-of-bounds reads  [Low] [Fixed 2026-11-16]
 - `dns_server.c:4618`: TSIG algorithm-name label copied with only `rp < plen`
   checked, not `rp + c`.
 - `dns_server.c:11175`: IXFR authority scan reads type/rdlen at `ra`..`ra+9`
@@ -349,20 +351,20 @@ plaintext PEM in Valkey (ADR-006).
 - All read within or just past a stack buffer; none was hit by the fuzz run.
   Fix: bounds-check before each read.
 
-#### CSA-DOS-006 — NOTIFY handling on a secondary  [Low] [Open]
+#### CSA-DOS-006 — NOTIFY handling on a secondary  [Low] [Fixed 2026-11-16]
 - Location: `dns_server.c:11059` — a blocking `getaddrinfo` per NOTIFY on the
   query thread; NOTIFY is not TSIG-verified and the UDP source is spoofable.
 - Fix: resolve the primary once at config load; require TSIG when configured;
   rate-limit `xfr_refresh_kick`.
 
-#### CSA-WEB-002 — Login throttle trusts X-Forwarded-For  [Low] [Open]
+#### CSA-WEB-002 — Login throttle trusts X-Forwarded-For  [Low] [Fixed 2026-11-16]
 - Location: `dashboard/app.py:63` (`_client_ip`), `_login_fails` dict.
 - Issue: a client rotates the header to avoid the back-off; the dict grows
   without bound.
 - Fix: honour the header only behind a configured proxy; bound and expire the
   table.
 
-#### CSA-CRYPTO-001 — EPP credentials  [Low] [Open]
+#### CSA-CRYPTO-001 — EPP credentials  [Low] [Fixed 2026-11-16]
 - Location: `eppd.c:911` (registrar password: plaintext in
   `config:eppd_registrar_pw:<clID>`, compared with `strcmp`), `eppd.c:3729`
   (authInfo `strcmp`).
@@ -394,7 +396,8 @@ the same host — use the ratios, not the absolute numbers.
   `str[0]` only.
 - **PERF-003** Six sequential GETs per miss (NS, ddns A, zone A, srp A, CNAME,
   wildcard). Pipeline them, or serve from an in-process zone image refreshed
-  by keyspace notifications (ADR-005).
+  by keyspace notifications (ADR-005). Both done: pipelined 2026-11-16, cached
+  2026-12-29.
 - **PERF-004** Negative answers are signed online with two algorithms on every
   query; random names defeat `rcache`. Cache signed negative responses per
   covering range once CSA-DNSSEC-002 is fixed.
@@ -579,7 +582,7 @@ EDNS DO-bit offset) are confirmed fixed. The findings below concentrate in the
 
 ## Findings
 
-### CSA-TLS-001 — certd performs no TLS server-cert verification on the default (system-trust) path  [High] [Open]
+### CSA-TLS-001 — certd performs no TLS server-cert verification on the default (system-trust) path  [High] [Fixed 2026-06-25]
 - Location: `certd.c:535-544` (`https_connect`-style setup), no `SSL_get_verify_result` anywhere in `certd.c`.
 - Reachability: Every ACME (directory/order/finalize) and EST connection certd
   makes when **no explicit CA PEM is configured** — the normal deployment that
@@ -600,7 +603,7 @@ EDNS DO-bit offset) are confirmed fixed. The findings below concentrate in the
   hostname does not verify.
 - Tooling: manual.
 
-### CSA-TLS-002 — No TLS hostname verification on any outbound connection (DoT MITM)  [High] [Open]
+### CSA-TLS-002 — No TLS hostname verification on any outbound connection (DoT MITM)  [High] [Fixed 2026-06-25]
 - Location: `resolverd.c:1620, 1755` (DoT/`dot_connect`), `certd.c:573`,
   `dns_server.c:952` (rsyslog), `dns_server.c:7490` (XFR client),
   `simple_dns.c:3644`. No `SSL_set1_host` / `X509_VERIFY_PARAM_set1_host` /
@@ -623,7 +626,7 @@ EDNS DO-bit offset) are confirmed fixed. The findings below concentrate in the
   client.
 - Tooling: manual + grep (no host-check API present).
 
-### CSA-NET-001 — resolverd does not validate the response transaction ID or question section  [High] [Open]
+### CSA-NET-001 — resolverd does not validate the response transaction ID or question section  [High] [Fixed 2026-06-25]
 - Location: `resolverd.c:1995-2120` (`upstream_query_one` / `upstream_query`);
   `build_query` sets `h->id` at `resolverd.c:1576` but nothing ever reads the
   response ID back.
@@ -645,7 +648,7 @@ EDNS DO-bit offset) are confirmed fixed. The findings below concentrate in the
   randomisation as defense-in-depth.
 - Tooling: manual (grep confirmed no ID comparison exists).
 
-### CSA-RAND-001 — Predictable PRNG for resolver transaction IDs and source ports  [Medium] [Open]
+### CSA-RAND-001 — Predictable PRNG for resolver transaction IDs and source ports  [Medium] [Fixed 2026-06-25]
 - Location: `resolverd.c:1997` (`id = rand() & 0xFFFF`), `resolverd.c:2036`
   (`sp = 1024 + rand() % 64511`), seeded `srand(time(NULL))` at
   `resolverd.c:3834`. Same pattern: `dns_server.c:8814/8164`,
@@ -662,7 +665,7 @@ EDNS DO-bit offset) are confirmed fixed. The findings below concentrate in the
   already in the seccomp allowlist.
 - Tooling: grep + manual.
 
-### CSA-TIME-001 — DDNS shared secret compared with non-constant-time strcmp  [Medium] [Open]
+### CSA-TIME-001 — DDNS shared secret compared with non-constant-time strcmp  [Medium] [Fixed 2026-06-25]
 - Location: `apid.c:1041` (`strcmp(akey, secret)`), mirrored at
   `simple_dns.c:4336`.
 - Reachability: Unauthenticated HTTP `/update` request (the `?key=` DDNS path)
@@ -676,7 +679,7 @@ EDNS DO-bit offset) are confirmed fixed. The findings below concentrate in the
   lengths (or hash both sides and compare digests). Rate-limit failures.
 - Tooling: grep + manual.
 
-### CSA-TIME-002 — TSIG MAC verified with non-constant-time memcmp  [Low] [Open]
+### CSA-TIME-002 — TSIG MAC verified with non-constant-time memcmp  [Low] [Fixed 2026-06-25]
 - Location: `dns_server.c:4238`, `dns_server.c:7445` (XFR), `simple_dns.c:2204`.
 - Reachability: Any TSIG-signed request (UPDATE, AXFR/IXFR) from a client that
   knows a key name.
@@ -688,7 +691,7 @@ EDNS DO-bit offset) are confirmed fixed. The findings below concentrate in the
 - Fix: Use `CRYPTO_memcmp()`.
 - Tooling: grep + manual.
 
-### CSA-TIME-003 — DNS cookie compared with non-constant-time memcmp  [Low] [Open]
+### CSA-TIME-003 — DNS cookie compared with non-constant-time memcmp  [Low] [Fixed 2026-06-25]
 - Location: `dns_server.c:5024` (`memcmp(expected, ei->server_cookie, …)`).
 - Reachability: Any query echoing a server cookie (RFC 7873/9018).
 - Issue: Non-constant-time comparison of the server cookie (a keyed anti-spoof
@@ -698,7 +701,7 @@ EDNS DO-bit offset) are confirmed fixed. The findings below concentrate in the
 - Fix: `CRYPTO_memcmp()`.
 - Tooling: grep + manual.
 
-### CSA-TLS-003 — Outbound TLS allows verification-disabled / unpinned modes (rsyslog, XFR)  [Low] [Open]
+### CSA-TLS-003 — Outbound TLS allows verification-disabled / unpinned modes (rsyslog, XFR)  [Low] [Fixed 2026-06-25]
 - Location: `dns_server.c:941` (rsyslog `SSL_VERIFY_NONE` when
   `g_rsyslog_tls_verify` off), `dns_server.c:7300-7308, 7493` (XFR client only
   enables `SSL_VERIFY_PEER` / checks `SSL_get_verify_result` when an XFR CA PEM
@@ -716,7 +719,7 @@ EDNS DO-bit offset) are confirmed fixed. The findings below concentrate in the
   endpoint). Document the no-verify mode as insecure.
 - Tooling: manual.
 
-### CSA-DOS-001 — apid reads the HTTP request with a single recv(); large/slow bodies are truncated  [Low] [Open]
+### CSA-DOS-001 — apid reads the HTTP request with a single recv(); large/slow bodies are truncated  [Low] [Fixed 2026-06-25]
 - Location: `apid.c:945-988` (`handle_api`): one `SSL_read`/`recv` of
   `HTTP_BUF-1`, then `blen = n - (bdy - buf)` for the DoH POST body.
 - Reachability: Any HTTP(S) client.
@@ -731,7 +734,7 @@ EDNS DO-bit offset) are confirmed fixed. The findings below concentrate in the
   bytes (bounded by a max); apply a per-request read deadline.
 - Tooling: manual.
 
-### CSA-WIRE-001 — name_to_wire does not reject labels > 63 octets  [Info] [Open]
+### CSA-WIRE-001 — name_to_wire does not reject labels > 63 octets  [Info] [Fixed 2026-06-25]
 - Location: `dns_wire.c:185-204` (`name_to_wire`).
 - Reachability: Name emission for records sourced from config/zone data.
 - Issue: A label longer than 63 bytes is written with a length octet ≥ 0x40,
@@ -742,7 +745,7 @@ EDNS DO-bit offset) are confirmed fixed. The findings below concentrate in the
 - Fix: Reject (return -1) any label with `ll > 63`.
 - Tooling: manual.
 
-### CSA-RAND-002 — Outbound NOTIFY/query IDs use rand()  [Info] [Open]
+### CSA-RAND-002 — Outbound NOTIFY/query IDs use rand()  [Info] [Fixed 2026-06-25]
 - Location: `dns_server.c:8164` (`h->id = htons((uint16_t) rand())`).
 - Reachability: dnsd's outbound NOTIFY / probe messages to secondaries.
 - Issue: Predictable IDs as in CSA-RAND-001, but for the authoritative server's

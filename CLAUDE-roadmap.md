@@ -121,7 +121,7 @@ merged as PR #19), then start Phase 0 before any new feature spec.
 
 Source: `SECURITY_AUDIT.md`, section 2026-11-15 (@ `b0a6b32`). The 12 Phase-0
 findings were re-verified **Fixed, none regressed**; this run adds **28 new
-findings** (Critical 1 · High 9 · Medium 12 · Low 6), all Open. Per-finding
+findings** (Critical 1 · High 9 · Medium 12 · Low 6), all fixed by 2026-11-16. Per-finding
 status lives in `CLAUDE-index.md` → "Audit fixes — 2026-11-15"; this section
 only orders them. Everything here is behind the security-sensitive change gate.
 
@@ -225,7 +225,7 @@ the deferred `vkc_` repoint of `dns_server.c` rather than patching the copy
 that's slated for removal. PERF-004 (cache signed negatives) depends on step
 3. PERF-003/005/007 (pipelined/in-process zone image, shared TCP Valkey conn,
 serve-stale living in the Valkey it should outlive) are ADR-005 / ADR-007
-inputs. PERF-006 (thread per forwarded query) is standalone.
+inputs; ADR-005 is done (2026-12-29). PERF-006 (thread per forwarded query) is standalone.
 
 **Decision (sequencing):** Phase 0b blocks the remaining Phase 2 items (ENUM
 deployment/ops, ADR-005/006/007, `vkc_` repoint of dnsd/resolverd). Open
@@ -249,7 +249,8 @@ C — hybrid: keep pipe for simple stable scalars, structured encoding for
 complex/extensible values; add a `schema:version` key + an in-repo format
 registry). This is mostly a decision + a registry doc, not much code.
 ADR-005/006/007 (data access/cache, key custody, HA/DR): skim and defer; revisit
-when their trigger arrives.
+when their trigger arrives. *(Since then: ADR-006 done 2026-12-29,
+ADR-005 done 2026-12-29; ADR-007 still open.)*
 
 **DONE (2026-06-26):**
 - **ADR-003 — Accepted (option C), implemented.** `schema:version` key (1.0) +

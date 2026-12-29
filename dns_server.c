@@ -364,6 +364,7 @@
 #include <sys/select.h>
 #include <poll.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <netdb.h>
 #include <arpa/inet.h>
 #include <unistd.h>
@@ -1870,42 +1871,59 @@ static int valkey_ensure(vkc_conn_t *c) {
 }
 
 /* ==========================================================================
- * In-process record cache  (config:record_cache_ttl > 0 to enable)
+ * In-process record cache (ADR-005; config:record_cache_ttl, 0 = off)
  *
- * The baseline profile showed that, after SO_REUSEPORT removed the single-thread
- * serialization, the ceiling moved onto the shared Valkey, which a query hits
- * ~5x (zone select, record, SOA/DNSSEC config, the stale-shadow SET). This caches
- * per-query zone:/ddns: GET results — hits AND misses — in a shared, sharded,
- * direct-mapped table so warm queries skip those round-trips entirely.
+ * Results of the per-query zone:/ddns:/srp: GETs, hits AND misses, and which
+ * types exist at a name (for negative answers), in a sharded set-associative
+ * table shared by all threads. vk_prefetch(), vk_get() and name_types_present()
+ * look here first, so a warm query needs no Valkey round trip.
  *
- * Correctness: entries expire after record_cache_ttl seconds (bounds staleness),
- * AND the keyspace subscriber calls rcache_invalidate() on every zone:/ddns:
- * change (dynamic UPDATE, dashboard/apid edits), so an edit takes effect at once
- * — not only after the TTL. Disabled by default (ttl 0 → vk_get is unchanged);
- * the table is allocated at startup only when enabled. Values larger than
- * RCACHE_VALLEN are simply not cached (fall through to Valkey).
+ * What keeps it correct:
+ *  - rcache_watch_thread has a subscription of its own that does nothing but
+ *    drop changed keys, so a bulk import or a config reload does not delay it.
+ *    dnsd's own writes drop their key before the client gets its answer.
+ *  - The cache is used only while that subscription is up (g_rcache_live), and
+ *    starts empty each time: a change made in between was not notified.
+ *  - A value read before a change but stored after it would survive the change.
+ *    Readers note g_rcache_epoch before they read; every drop moves it, and
+ *    rcache_store() refuses a value from an older epoch.
+ *  - Only queries use it (t_rcache_query); updates and transfers read Valkey.
+ *  - Only what Valkey said is stored, never the result of a failed read.
+ * record_cache_ttl bounds what is left (a connection that died silently).
+ * A key and value longer than an entry's buffer are not cached.
  * ======================================================================= */
 #define RCACHE_KEYLEN 640
 #define RCACHE_VALLEN 512
 #define RCACHE_LOCKS 64
-#define RCACHE_WAYS                                                                                \
-    4 /* set-associative: WAYS entries per bucket so colliding                                     \
-       * keys coexist instead of evicting each other (a query                                      \
-       * caches both ddns: and zone: per name → ~2x entries, which                               \
-       * thrashed a direct-mapped table). */
+#define RCACHE_WAYS 4 /* entries per bucket: keys that collide can coexist */
+#define RCACHE_TTL_DEFAULT 30
+/* One A query looks at about six keys, most of them absent, so what counts is
+ * how many entries fit: key and value share one small buffer. A pair that does
+ * not fit is not cached. */
 typedef struct {
-    char key[RCACHE_KEYLEN];
-    char val[RCACHE_VALLEN];
-    int hit; /* 1 = positive (val valid); 0 = negative (key absent) */
-    int used;
     uint64_t expiry_ms;
+    uint32_t tag;      /* high half of the key's hash */
+    uint8_t used, hit; /* hit: 0 = Valkey has no such key */
+    uint16_t val;      /* where in data the value starts */
+    char data[240];    /* key NUL value NUL */
 } rcache_entry_t;
+_Static_assert(sizeof(rcache_entry_t) == 256, "rcache_entry_t: keep it 4 cache lines");
 static rcache_entry_t *g_rcache = NULL;
-static int g_rcache_cap = 0;      /* total entries (buckets * RCACHE_WAYS) */
-static int g_rcache_buckets = 0;  /* number of sets */
-static int g_rcache_ttl = 0;      /* seconds; 0 = disabled */
-static int g_rcache_size = 16384; /* requested entries when enabled */
+static int g_rcache_buckets = 0;              /* number of sets */
+static int g_rcache_ttl = RCACHE_TTL_DEFAULT; /* seconds; 0 = disabled */
+static int g_rcache_size = 65536;             /* requested entries when enabled */
 static pthread_mutex_t g_rcache_locks[RCACHE_LOCKS];
+static uint64_t g_rcache_hits[RCACHE_LOCKS], g_rcache_misses[RCACHE_LOCKS]; /* under the lock */
+static atomic_int g_rcache_live = 0; /* the invalidation subscription is up */
+static atomic_uint g_rcache_epoch = 0;
+
+/* Set while a query is answered. Everything else (UPDATE and its prerequisites,
+ * SRP, transfers) reads Valkey: a value it is about to change must be current. */
+static __thread int t_rcache_query = 0;
+
+static int rcache_on(void) {
+    return g_rcache && g_rcache_ttl > 0 && atomic_load(&g_rcache_live);
+}
 
 /* RFC 8767 serve-stale copy refresh throttle: copy a successful read into the
  * stale table on ~1/N reads (1 = every read, 0 = never). Per-thread counter. */
@@ -1935,7 +1953,6 @@ static void rcache_init(int cap) {
         dns_log(LOG_WARNING, "[rcache] alloc of %d entries failed — cache disabled\n", total);
         return;
     }
-    g_rcache_cap = total;
     g_rcache_buckets = buckets;
     for (int i = 0; i < RCACHE_LOCKS; i++)
         pthread_mutex_init(&g_rcache_locks[i], NULL);
@@ -1943,60 +1960,80 @@ static void rcache_init(int cap) {
             total, buckets, RCACHE_WAYS, g_rcache_ttl,
             ((size_t) total * sizeof(rcache_entry_t)) >> 20);
 }
+/* The entry of `key` in its bucket, or NULL. *set and *lk are the bucket and its
+ * lock, which is taken: the caller releases it. */
+static rcache_entry_t *rcache_find(const char *key, uint32_t *tag, rcache_entry_t **set,
+                                   pthread_mutex_t **lk, int *stripe) {
+    uint64_t h = rcache_hash(key);
+    int bucket = (int) (h % (uint64_t) g_rcache_buckets);
+    *tag = (uint32_t) (h >> 32);
+    *set = &g_rcache[(size_t) bucket * RCACHE_WAYS];
+    *stripe = bucket % RCACHE_LOCKS;
+    *lk = &g_rcache_locks[*stripe];
+    pthread_mutex_lock(*lk);
+    for (int w = 0; w < RCACHE_WAYS; w++) {
+        rcache_entry_t *e = &(*set)[w];
+        if (e->used && e->tag == *tag && strcmp(e->data, key) == 0)
+            return e;
+    }
+    return NULL;
+}
 /* 1 if a fresh entry was found (sets *hit; copies val for a positive); else 0. */
 static int rcache_lookup(const char *key, char *out, int olen, int *hit) {
-    if (!g_rcache || g_rcache_ttl <= 0)
+    if (!t_rcache_query || !rcache_on())
         return 0;
-    int bucket = (int) (rcache_hash(key) % (uint64_t) g_rcache_buckets);
-    rcache_entry_t *set = &g_rcache[(size_t) bucket * RCACHE_WAYS];
-    pthread_mutex_t *lk = &g_rcache_locks[bucket % RCACHE_LOCKS];
-    int found = 0;
-    pthread_mutex_lock(lk);
-    for (int w = 0; w < RCACHE_WAYS; w++) {
-        rcache_entry_t *e = &set[w];
-        if (e->used && e->expiry_ms > rcache_now_ms() && strcmp(e->key, key) == 0) {
-            *hit = e->hit;
-            if (e->hit)
-                safe_strcpy(out, e->val, olen);
-            found = 1;
-            break;
-        }
+    rcache_entry_t *set;
+    pthread_mutex_t *lk;
+    uint32_t tag;
+    int stripe;
+    uint64_t now = rcache_now_ms();
+    const rcache_entry_t *e = rcache_find(key, &tag, &set, &lk, &stripe);
+    int found = e && e->expiry_ms > now;
+    if (found) {
+        *hit = e->hit;
+        if (e->hit)
+            safe_strcpy(out, e->data + e->val, (size_t) olen);
+        g_rcache_hits[stripe]++;
+    } else {
+        g_rcache_misses[stripe]++;
     }
     pthread_mutex_unlock(lk);
     return found;
 }
-static void rcache_store(const char *key, const char *val, int hit) {
-    if (!g_rcache || g_rcache_ttl <= 0)
+/* `epoch`: g_rcache_epoch from before the value was read. */
+static void rcache_store(const char *key, const char *val, int hit, unsigned epoch) {
+    if (!t_rcache_query || !rcache_on())
         return;
-    if (strlen(key) >= RCACHE_KEYLEN)
+    size_t kl = strlen(key) + 1, vl = hit && val ? strlen(val) + 1 : 1;
+    rcache_entry_t *set;
+    if (kl + vl > sizeof(set->data))
         return;
-    if (hit && val && strlen(val) >= RCACHE_VALLEN)
-        return; /* value too large to cache — fall through to Valkey next time */
-    int bucket = (int) (rcache_hash(key) % (uint64_t) g_rcache_buckets);
-    rcache_entry_t *set = &g_rcache[(size_t) bucket * RCACHE_WAYS];
-    pthread_mutex_t *lk = &g_rcache_locks[bucket % RCACHE_LOCKS];
+    pthread_mutex_t *lk;
+    uint32_t tag;
+    int stripe;
     uint64_t now = rcache_now_ms();
-    pthread_mutex_lock(lk);
-    /* Pick a way: an existing entry for this key, else a free/expired slot, else
-     * the one expiring soonest (approx-LRU eviction within the set). */
-    rcache_entry_t *victim = &set[0];
-    for (int w = 0; w < RCACHE_WAYS; w++) {
-        rcache_entry_t *e = &set[w];
-        if ((e->used && strcmp(e->key, key) == 0) || !e->used || e->expiry_ms <= now) {
-            victim = e;
-            break;
+    rcache_entry_t *e = rcache_find(key, &tag, &set, &lk, &stripe);
+    /* Under the lock: a drop moves the epoch before it takes the lock, so it
+     * either is seen here or removes what is stored here. */
+    if (atomic_load(&g_rcache_epoch) == epoch) {
+        if (!e) { /* a free or expired entry, else the oldest */
+            uint64_t best = UINT64_MAX;
+            for (int w = 0; w < RCACHE_WAYS; w++) {
+                uint64_t age = set[w].used && set[w].expiry_ms > now ? set[w].expiry_ms : 0;
+                if (age < best) {
+                    best = age;
+                    e = &set[w];
+                }
+            }
         }
-        if (e->expiry_ms < victim->expiry_ms)
-            victim = e;
+        memcpy(e->data, key, kl);
+        e->val = (uint16_t) kl;
+        memcpy(e->data + kl, vl > 1 ? val : "", vl);
+        e->tag = tag;
+        e->hit = hit ? 1 : 0;
+        e->used = 1;
+        e->expiry_ms = now + (uint64_t) g_rcache_ttl * 1000;
     }
-    safe_strcpy(victim->key, key, sizeof(victim->key));
-    if (hit && val)
-        safe_strcpy(victim->val, val, sizeof(victim->val));
-    else
-        victim->val[0] = 0;
-    victim->hit = hit ? 1 : 0;
-    victim->used = 1;
-    victim->expiry_ms = now + (uint64_t) g_rcache_ttl * 1000;
     pthread_mutex_unlock(lk);
 }
 /* RFC 8767 serve-stale store (PERF-007). The old shadow copies (stale:<key>,
@@ -2008,8 +2045,14 @@ static void rcache_store(const char *key, const char *val, int hit) {
  * dropped, so an outage never resurrects a deleted record. Same
  * set-associative layout as rcache; config:stale_cache_size entries
  * (default 4096, 0 = off), entries older than STALE_MAX_AGE are not served. */
+typedef struct {
+    char key[RCACHE_KEYLEN];
+    char val[RCACHE_VALLEN];
+    int used;
+    uint64_t stored_ms;
+} stale_entry_t;
 #define STALE_MAX_AGE_MS (7ull * 86400 * 1000)
-static rcache_entry_t *g_stale = NULL;
+static stale_entry_t *g_stale = NULL;
 static int g_stale_buckets = 0;
 static int g_stale_size = 4096;
 static pthread_mutex_t g_stale_locks[RCACHE_LOCKS];
@@ -2023,7 +2066,7 @@ static void stale_init(int cap) {
     if (cap < RCACHE_WAYS)
         return;
     int buckets = cap / RCACHE_WAYS;
-    g_stale = calloc((size_t) buckets * RCACHE_WAYS, sizeof(rcache_entry_t));
+    g_stale = calloc((size_t) buckets * RCACHE_WAYS, sizeof(stale_entry_t));
     if (!g_stale) {
         dns_log(LOG_WARNING, "[stale] alloc failed — serve-stale disabled\n");
         return;
@@ -2033,29 +2076,34 @@ static void stale_init(int cap) {
         pthread_mutex_init(&g_stale_locks[i], NULL);
 }
 
+/* Copy this read? With the record cache on, reads get here only on a miss, so
+ * each is copied: sampling them would leave the busiest names without a copy. */
+static int stale_due(void) {
+    return g_stale_sample > 0 && (rcache_on() || (++t_stale_ctr % (unsigned) g_stale_sample) == 0);
+}
+
 static void stale_store(const char *key, const char *val) {
     if (!g_stale || strlen(key) >= RCACHE_KEYLEN || strlen(val) >= RCACHE_VALLEN)
         return;
     int bucket = (int) (rcache_hash(key) % (uint64_t) g_stale_buckets);
-    rcache_entry_t *set = &g_stale[(size_t) bucket * RCACHE_WAYS];
+    stale_entry_t *set = &g_stale[(size_t) bucket * RCACHE_WAYS];
     pthread_mutex_t *lk = &g_stale_locks[bucket % RCACHE_LOCKS];
     uint64_t now = rcache_now_ms();
     pthread_mutex_lock(lk);
-    rcache_entry_t *victim = &set[0];
+    stale_entry_t *victim = &set[0];
     for (int w = 0; w < RCACHE_WAYS; w++) {
-        rcache_entry_t *e = &set[w];
+        stale_entry_t *e = &set[w];
         if (!e->used || strcmp(e->key, key) == 0) {
             victim = e;
             break;
         }
-        if (e->expiry_ms < victim->expiry_ms)
+        if (e->stored_ms < victim->stored_ms)
             victim = e; /* oldest copy goes */
     }
     safe_strcpy(victim->key, key, sizeof(victim->key));
     safe_strcpy(victim->val, val, sizeof(victim->val));
-    victim->hit = 1;
     victim->used = 1;
-    victim->expiry_ms = now; /* here: time stored */
+    victim->stored_ms = now;
     pthread_mutex_unlock(lk);
 }
 
@@ -2063,14 +2111,14 @@ static int stale_lookup(const char *key, char *out, int olen) {
     if (!g_stale)
         return 0;
     int bucket = (int) (rcache_hash(key) % (uint64_t) g_stale_buckets);
-    rcache_entry_t *set = &g_stale[(size_t) bucket * RCACHE_WAYS];
+    stale_entry_t *set = &g_stale[(size_t) bucket * RCACHE_WAYS];
     pthread_mutex_t *lk = &g_stale_locks[bucket % RCACHE_LOCKS];
     uint64_t now = rcache_now_ms();
     int found = 0;
     pthread_mutex_lock(lk);
     for (int w = 0; w < RCACHE_WAYS; w++) {
-        rcache_entry_t *e = &set[w];
-        if (e->used && now - e->expiry_ms < STALE_MAX_AGE_MS && strcmp(e->key, key) == 0) {
+        stale_entry_t *e = &set[w];
+        if (e->used && now - e->stored_ms < STALE_MAX_AGE_MS && strcmp(e->key, key) == 0) {
             safe_strcpy(out, e->val, olen);
             found = 1;
             break;
@@ -2084,7 +2132,7 @@ static void stale_forget(const char *key) {
     if (!g_stale)
         return;
     int bucket = (int) (rcache_hash(key) % (uint64_t) g_stale_buckets);
-    rcache_entry_t *set = &g_stale[(size_t) bucket * RCACHE_WAYS];
+    stale_entry_t *set = &g_stale[(size_t) bucket * RCACHE_WAYS];
     pthread_mutex_t *lk = &g_stale_locks[bucket % RCACHE_LOCKS];
     pthread_mutex_lock(lk);
     for (int w = 0; w < RCACHE_WAYS; w++) {
@@ -2096,21 +2144,69 @@ static void stale_forget(const char *key) {
     pthread_mutex_unlock(lk);
 }
 
-/* Invalidate one key — called by the keyspace subscriber on zone:/ddns: writes. */
+static void rcache_drop(const char *key) {
+    rcache_entry_t *set;
+    pthread_mutex_t *lk;
+    uint32_t tag;
+    int stripe;
+    rcache_entry_t *e = rcache_find(key, &tag, &set, &lk, &stripe);
+    if (e)
+        e->used = 0;
+    pthread_mutex_unlock(lk);
+}
+
+static int zidx_parse_key(const char *key, char *zone, size_t zc, char *owner, size_t oc);
+
+/* The entry that holds which types exist at a name, and whether anything exists
+ * below it (name_types_present). */
+static void rcache_types_key(char *out, size_t cap, const char *zone, const char *name) {
+    snprintf(out, cap, "types:%.255s:%.255s", zone, name);
+    strlower(out);
+}
+
+/* The entry that holds which keys of an address query's prefetch, of those at the
+ * name itself, are absent (vk_prefetch). */
+static void rcache_absent_key(char *out, size_t cap, const char *zone, const char *type,
+                              const char *name) {
+    snprintf(out, cap, "absent:%.255s:%s:%.255s", zone, type, name);
+    strlower(out);
+}
+
+/* A record key changed: drop it, and what is known about its owner name and the
+ * names above that (they may have become, or stopped being, non-terminals). */
 static void rcache_invalidate(const char *key) {
+    if (!g_rcache || !stale_eligible(key))
+        return;
+    atomic_fetch_add(&g_rcache_epoch, 1);
+    rcache_drop(key);
+    char zone[256], owner[256], tk[RCACHE_KEYLEN];
+    if (!zidx_parse_key(key, zone, sizeof(zone), owner, sizeof(owner)))
+        return;
+    rcache_absent_key(tk, sizeof(tk), zone, "A", owner);
+    rcache_drop(tk);
+    rcache_absent_key(tk, sizeof(tk), zone, "AAAA", owner);
+    rcache_drop(tk);
+    size_t zl = strlen(zone);
+    for (const char *n = owner; n && strlen(n) >= zl; n = strchr(n, '.'), n = n ? n + 1 : NULL) {
+        rcache_types_key(tk, sizeof(tk), zone, n);
+        rcache_drop(tk);
+    }
+}
+
+static void rcache_flush(void) {
     if (!g_rcache)
         return;
-    int bucket = (int) (rcache_hash(key) % (uint64_t) g_rcache_buckets);
-    rcache_entry_t *set = &g_rcache[(size_t) bucket * RCACHE_WAYS];
-    pthread_mutex_t *lk = &g_rcache_locks[bucket % RCACHE_LOCKS];
-    pthread_mutex_lock(lk);
-    for (int w = 0; w < RCACHE_WAYS; w++) {
-        if (set[w].used && strcmp(set[w].key, key) == 0) {
-            set[w].used = 0;
-            break;
-        }
+    atomic_fetch_add(&g_rcache_epoch, 1);
+    for (int l = 0; l < RCACHE_LOCKS; l++) {
+        pthread_mutex_lock(&g_rcache_locks[l]);
+        for (int b = l; b < g_rcache_buckets; b += RCACHE_LOCKS)
+            for (int w = 0; w < RCACHE_WAYS; w++) {
+                rcache_entry_t *e = &g_rcache[(size_t) b * RCACHE_WAYS + (size_t) w];
+                if (e->used) /* untouched pages stay untouched */
+                    e->used = 0;
+            }
+        pthread_mutex_unlock(&g_rcache_locks[l]);
     }
-    pthread_mutex_unlock(lk);
 }
 
 static int vk_set(const char *key, const char *val, uint32_t ttl) {
@@ -2126,22 +2222,30 @@ static int vk_set(const char *key, const char *val, uint32_t ttl) {
         ok = vkc_call_to(&vk, g_valkey_host, g_valkey_port, g_valkey_pass, 1, &r, 3, "SET", key,
                          val);
     pthread_mutex_unlock(&g_vk_mutex);
+    rcache_invalidate(key);
     return ok == 0 && r.type == 0;
 }
 /* Core GET on a specific connection — does NO locking. The caller supplies
  * either the shared `vk` (while holding g_vk_mutex) or a thread-private
  * connection (no lock needed). Behavior is identical to the historical vk_get:
  * GET, RFC 8767 stale-shadow read on Valkey-unreachable, stale-shadow write on
- * hit. */
-static int vk_get_conn(vkc_conn_t *c, const char *key, char *out, int olen) {
+ * hit. *known (may be NULL) = 1 if the result is what Valkey said, 0 if it could
+ * not be asked or refused; an error reply (LOADING, NOPERM) is not an absence. */
+static __thread int t_vk_failed; /* a record read of this request failed */
+static int vk_get_conn(vkc_conn_t *c, const char *key, char *out, int olen, int *known) {
     vkc_reply_t r;
-    if (vkc_call_to(c, g_valkey_host, g_valkey_port, g_valkey_pass, 1, &r, 2, "GET", key) < 0) {
+    int rc = vkc_call_to(c, g_valkey_host, g_valkey_port, g_valkey_pass, 1, &r, 2, "GET", key);
+    if (known)
+        *known = rc == 0 && (r.type == 2 || r.type == 4);
+    if (rc < 0 || r.type == 1) {
         /* Valkey unreachable: RFC 8767 serve-stale from the in-process copy.
          * vkc_connect_to's back-off makes this immediate during an outage. */
         if (stale_eligible(key) && stale_lookup(key, out, olen)) {
             dns_log(LOG_DEBUG, "[RFC8767] Serving stale data for %s\n", key);
             return 1;
         }
+        if (stale_eligible(key))
+            t_vk_failed = 1;
         return 0;
     }
     if (r.type != 2) {
@@ -2150,8 +2254,7 @@ static int vk_get_conn(vkc_conn_t *c, const char *key, char *out, int olen) {
         return 0;
     }
     safe_strcpy(out, r.str, olen);
-    if (g_stale_sample > 0 && stale_eligible(key) &&
-        (++t_stale_ctr % (unsigned) g_stale_sample) == 0)
+    if (stale_eligible(key) && stale_due())
         stale_store(key, out);
     return 1;
 }
@@ -2211,38 +2314,69 @@ typedef struct {
     char key[VK_PF_MAX][RCACHE_KEYLEN];
     char val[VK_PF_MAX][RCACHE_VALLEN];
     signed char state[VK_PF_MAX]; /* 1 present, 0 absent, -1 not usable (too big) */
+    signed char fresh[VK_PF_MAX]; /* 1 = just read from Valkey, 0 = from the record cache */
 } vk_prefetch_t;
 static __thread vk_prefetch_t t_pf;
 
 static void vk_prefetch_clear(void) {
     t_pf.n = 0;
+    t_vk_failed = 0;
 }
 
-/* 1 if `key` was prefetched (sets *hit and, when present, out). */
+/* Slot of `key` + 1 if it was prefetched (sets *hit and, when present, out). */
 static int vk_prefetch_lookup(const char *key, char *out, int olen, int *hit) {
     for (int i = 0; i < t_pf.n; i++) {
         if (t_pf.state[i] >= 0 && strcmp(t_pf.key[i], key) == 0) {
             *hit = t_pf.state[i];
             if (*hit)
                 safe_strcpy(out, t_pf.val[i], olen);
-            return 1;
+            return i + 1;
         }
     }
     return 0;
 }
 
-/* GET every key in one pipeline. On any failure the table stays empty and
- * the ordinary per-key path (with its retry and serve-stale) takes over. */
-static void vk_prefetch(char keys[][RCACHE_KEYLEN], int n) {
+/* Take what the record cache has, then GET the other keys in one pipeline. If
+ * that fails, the ordinary per-key path (with its retry and serve-stale) takes
+ * over for them.
+ * Most keys are absent, and one that is not cached costs the round trip that all
+ * the others saved. So the absent ones among `own` (a bit per key: those at the
+ * query name itself) are cached as one entry, `absent_key`, not one each. */
+static void vk_prefetch(char keys[][RCACHE_KEYLEN], int n, const char *absent_key, unsigned own) {
     t_pf.n = 0;
     if (n <= 0 || n > VK_PF_MAX)
         return;
+    int miss[VK_PF_MAX];
+    int nm = 0;
+    unsigned epoch = atomic_load(&g_rcache_epoch);
+    char av[16];
+    int ahit = 0;
+    unsigned absent = 0;
+    if (own && rcache_lookup(absent_key, av, sizeof(av), &ahit) && ahit)
+        absent = (unsigned) strtoul(av, NULL, 16) & own;
+    for (int i = 0; i < n; i++) {
+        int hit = 0;
+        safe_strcpy(t_pf.key[i], keys[i], sizeof(t_pf.key[i]));
+        if (absent & (1u << i)) {
+            t_pf.state[i] = 0;
+            t_pf.fresh[i] = 0;
+        } else if (rcache_lookup(keys[i], t_pf.val[i], sizeof(t_pf.val[i]), &hit)) {
+            t_pf.state[i] = hit ? 1 : 0;
+            t_pf.fresh[i] = 0;
+        } else {
+            t_pf.state[i] = -1;
+            miss[nm++] = i;
+        }
+    }
+    t_pf.n = n;
+    if (nm == 0)
+        return;
     char cmds[VK_PF_MAX * (RCACHE_KEYLEN + 32)];
     int pos = 0;
-    for (int i = 0; i < n; i++) {
-        int kl = (int) strlen(keys[i]);
+    for (int m = 0; m < nm; m++) {
+        const char *key = keys[miss[m]];
         int w = snprintf(cmds + pos, sizeof(cmds) - (size_t) pos,
-                         "*2\r\n$3\r\nGET\r\n$%d\r\n%s\r\n", kl, keys[i]);
+                         "*2\r\n$3\r\nGET\r\n$%d\r\n%s\r\n", (int) strlen(key), key);
         if (w < 0 || w >= (int) sizeof(cmds) - pos)
             return;
         pos += w;
@@ -2250,60 +2384,61 @@ static void vk_prefetch(char keys[][RCACHE_KEYLEN], int n) {
     int slot;
     vkc_conn_t *c = vk_read_take(&slot);
     int ok = valkey_ensure(c) == 0 && vkc_send(c, cmds, pos) == 0;
-    for (int i = 0; ok && i < n; i++) {
+    for (int m = 0; ok && m < nm; m++) {
+        int i = miss[m];
         vkc_reply_t r;
         if (vkc_parse(c, &r) < 0) {
             ok = 0;
             break;
         }
-        safe_strcpy(t_pf.key[i], keys[i], sizeof(t_pf.key[i]));
+        t_pf.fresh[i] = 1;
         if (r.type == 2 && strlen(r.str) < RCACHE_VALLEN) {
             safe_strcpy(t_pf.val[i], r.str, sizeof(t_pf.val[i]));
             t_pf.state[i] = 1;
         } else if (r.type == 4) {
             t_pf.state[i] = 0;
-        } else {
-            t_pf.state[i] = -1; /* oversized or unexpected: read it the normal way */
-        }
+        } /* else oversized or unexpected: stays -1, read the normal way */
+        /* stored also if the query then does not need it */
+        if (t_pf.state[i] == 0 && (own & (1u << i)))
+            absent |= 1u << i;
+        else if (t_pf.state[i] >= 0)
+            rcache_store(keys[i], t_pf.val[i], t_pf.state[i], epoch);
     }
-    if (ok) {
-        t_pf.n = n;
-    } else {
-        vkc_drop(c);
+    if (!ok)
+        vkc_drop(c); /* the replies that did arrive are good */
+    if (absent) {
+        snprintf(av, sizeof(av), "%x", absent);
+        rcache_store(absent_key, av, 1, epoch);
     }
     vk_read_give(slot);
 }
 
 static int vk_get(const char *key, char *out, int olen) {
-    /* In-process cache for the hot per-query record reads (zone:/ddns:). Config
-     * reads (config:/cert:/dnssec:/acme:) are not cached — they are not on the
-     * hot path and must stay strictly live. */
-    int cacheable = (g_rcache && g_rcache_ttl > 0 &&
-                     (strncmp(key, "zone:", 5) == 0 || strncmp(key, "ddns:", 5) == 0));
-    int pfhit;
-    if (t_pf.n > 0 && vk_prefetch_lookup(key, out, olen, &pfhit)) {
-        if (stale_eligible(key)) {
-            if (!pfhit)
+    /* Records (zone:/ddns:/srp:) go through the record cache. Everything else
+     * (config:/cert:/dnssec:/acme:) is not on the hot path and is read live. */
+    int cacheable = stale_eligible(key) && rcache_on();
+    int hit = 0, pf;
+    if (t_pf.n > 0 && (pf = vk_prefetch_lookup(key, out, olen, &hit)) > 0) {
+        if (t_pf.fresh[pf - 1] && stale_eligible(key)) {
+            if (!hit)
                 stale_forget(key);
-            else if (g_stale_sample > 0 && (++t_stale_ctr % (unsigned) g_stale_sample) == 0)
-                stale_store(key, out);
+            else if (stale_due())
+                stale_store(key, t_pf.val[pf - 1]);
+            t_pf.fresh[pf - 1] = 0; /* asked for again: nothing new to store */
         }
-        if (cacheable)
-            rcache_store(key, pfhit ? out : NULL, pfhit);
-        return pfhit;
+        return hit;
     }
-    if (cacheable) {
-        int hit = 0;
-        if (rcache_lookup(key, out, olen, &hit))
-            return hit;
-    }
+    if (cacheable && rcache_lookup(key, out, olen, &hit))
+        return hit;
+    unsigned epoch = atomic_load(&g_rcache_epoch);
     /* UDP workers use their private connection; other threads a pooled one. */
-    int slot;
+    int slot, known = 0;
     vkc_conn_t *c = vk_read_take(&slot);
-    int rc = vk_get_conn(c, key, out, olen);
+    int rc = vk_get_conn(c, key, out, olen, &known);
     vk_read_give(slot);
-    if (cacheable)
-        rcache_store(key, rc ? out : NULL, rc);
+    /* a value that filled the caller's buffer may be cut short */
+    if (cacheable && known && (!rc || strlen(out) + 1 < (size_t) olen))
+        rcache_store(key, rc ? out : NULL, rc, epoch);
     return rc;
 }
 static int vk_del(const char *key) {
@@ -2311,6 +2446,7 @@ static int vk_del(const char *key) {
     vkc_reply_t r;
     int rc = vkc_call_to(&vk, g_valkey_host, g_valkey_port, g_valkey_pass, 1, &r, 2, "DEL", key);
     pthread_mutex_unlock(&g_vk_mutex);
+    rcache_invalidate(key);
     if (rc < 0)
         return 0;
     return r.type == 3 ? (int) r.integer : 0;
@@ -2597,9 +2733,9 @@ static void config_load_from_valkey(void) {
         if (g_udp_rx_batch != rb)
             g_udp_rx_batch = rb;
     }
-    /* In-process record cache (rcache). TTL/size re-read live; the table is
-     * allocated once at startup (main) when enabled — toggling on requires a
-     * restart, the TTL value itself can change live. */
+    /* In-process record cache (rcache). The TTL applies live, 0 included; the
+     * table is allocated at startup, so its size, and turning on a cache that
+     * was off at startup, need a restart. */
     {
         int ttl = g_rcache_ttl;
         int size = g_rcache_size;
@@ -2996,6 +3132,7 @@ static uint32_t txn_set_and_bump(zone_entry_t *z, const char *key, const char *v
     vkc_reply_t out[2];
     int ok = vkc_txn_commit(&t, out) == 2;
     pthread_mutex_unlock(&g_vk_mutex);
+    rcache_invalidate(key); /* also when it failed: EXEC may have run */
     if (!ok) {
         dns_log(LOG_ERR, "[UPDATE] %s: transaction failed — not applied\n", log_ctx);
         return 0;
@@ -3021,6 +3158,8 @@ static uint32_t txn_del_and_bump(zone_entry_t *z, const char *const *keys, int n
     vkc_reply_t out[9]; /* worst case 4 DELs (TXT/CNAME/MX/SRV via ANY) + 1 INCR */
     int ok = vkc_txn_commit(&t, out) == n + 1;
     pthread_mutex_unlock(&g_vk_mutex);
+    for (int i = 0; i < n; i++)
+        rcache_invalidate(keys[i]);
     if (!ok) {
         dns_log(LOG_ERR, "[UPDATE] %s: transaction failed — not applied\n", log_ctx);
         return 0;
@@ -3407,6 +3546,7 @@ static void zidx_apply_key(const char *key) {
         return;
     snprintf(zk, sizeof(zk), "zidx:%s", zone);
     strlower(zk);
+    int changed = 0;
     pthread_mutex_lock(&g_vk_mutex);
     if (valkey_ensure(&vk) >= 0) {
         vkc_reply_t r;
@@ -3420,9 +3560,12 @@ static void zidx_apply_key(const char *key) {
                 if (vkc_cmd(&vk, &r, 3, "ZREM", zk, member) < 0)
                     vkc_drop(&vk);
             }
+            changed = r.type == 3 && r.integer > 0;
         }
     }
     pthread_mutex_unlock(&g_vk_mutex);
+    if (changed)
+        rcache_invalidate(key); /* the index is part of what is cached */
 }
 
 /* Reconcile zidx:<zone> with the keyspace: index every existing record key,
@@ -3609,17 +3752,13 @@ static void keyspace_apply(const char *key) {
         catalog_scan_all(); /* a new/removed zone_table entry may be a catalog */
         zidx_rebuild_all(); /* a new zone's existing records join the name index */
         dns_log(LOG_INFO, "[Reload] zone table reloaded after %s change\n", key);
-    } else if (strncmp(key, "zone:", 5) == 0 || strncmp(key, "ddns:", 5) == 0) {
-        /* Record cache invalidation: a dynamic UPDATE or dashboard/apid edit to a
-         * record must take effect at once, not only after the cache TTL. Exact-key
-         * eviction (the event carries the precise key). No-op if cache disabled.
-         * Note: "zone_table:" does not match "zone:" (5th char differs). */
-        rcache_invalidate(key);
-        stale_forget(key);
-        zidx_apply_key(key); /* set, del and TTL expiry alike */
-    } else if (strncmp(key, "srp:", 4) == 0) {
+    } else if (stale_eligible(key)) {
+        /* A record changed (set, del and TTL expiry alike). The record cache has
+         * its own subscription, rcache_watch_thread, but a query between that
+         * and the index update below may have cached the old index. */
         stale_forget(key);
         zidx_apply_key(key);
+        rcache_invalidate(key);
     } else if (strncmp(key, "dnssec:", 7) == 0) {
         /* dnssec:<zone>:... — reload that zone's key state live (current set +
          * rollover/next set). Legacy un-prefixed keys (dnssec:zsk) belong to the
@@ -3649,6 +3788,73 @@ static void keyspace_apply(const char *key) {
     }
 }
 
+/* The record cache's own subscription (see "In-process record cache"). */
+static void *rcache_watch_thread(void *arg) {
+    (void) arg;
+    static const char *const prefixes[] = {"zone:*", "ddns:*", "srp:*"};
+    enum { NPREF = sizeof(prefixes) / sizeof(prefixes[0]) };
+    static vkc_conn_t sub;
+    static vkc_reply_t r, el;
+    int backoff = 1;
+    for (;; sleep((unsigned) backoff), backoff = backoff < 30 ? backoff * 2 : backoff) {
+        memset(&sub, 0, sizeof(sub));
+        sub.fd = -1;
+        if (vkc_connect_to(&sub, g_valkey_host, g_valkey_port, g_valkey_pass) < 0)
+            continue;
+        if (vkc_cmd(&sub, &r, 4, "CONFIG", "SET", "notify-keyspace-events", "KEA") < 0 ||
+            r.type == 1) {
+            /* Without notifications a change would show only after the TTL. */
+            dns_log(LOG_WARNING, "[rcache] off: Valkey does not let dnsd turn on keyspace "
+                                 "notifications (CONFIG SET)\n");
+            vkc_drop(&sub);
+            backoff = 30;
+            continue;
+        }
+        /* Events come when they come: no read timeout, but notice a peer that
+         * vanished without closing. */
+        struct timeval no_to = {0};
+        int on = 1, idle = 5, intvl = 5, cnt = 2;
+        setsockopt(sub.fd, SOL_SOCKET, SO_RCVTIMEO, &no_to, sizeof(no_to));
+        setsockopt(sub.fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
+        setsockopt(sub.fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+        setsockopt(sub.fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+        setsockopt(sub.fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+        int ok = 1, acks = 0;
+        for (int i = 0; ok && i < NPREF; i++) {
+            char pat[160];
+            snprintf(pat, sizeof(pat), "__keyspace@%d__:%s", KEYSPACE_DB, prefixes[i]);
+            ok = vkc_send_cmd(&sub, 2, "PSUBSCRIBE", pat) == 0;
+        }
+        /* ["psubscribe", pattern, count] acknowledges; then come
+         * ["pmessage", pattern, "__keyspace@<db>__:<key>", event]. */
+        while (ok && vkc_parse(&sub, &r) == 0 && r.type != 1) {
+            if (r.type != 5)
+                continue;
+            int msg = 0;
+            for (int i = 0; ok && i < r.count; i++) {
+                ok = vkc_parse(&sub, &el) == 0;
+                if (ok && i == 0) {
+                    msg = strcmp(el.str, "pmessage") == 0;
+                    if (strcmp(el.str, "psubscribe") == 0 && ++acks == NPREF) {
+                        rcache_flush();
+                        atomic_store(&g_rcache_live, 1);
+                        backoff = 1;
+                        dns_log(LOG_INFO, "[rcache] subscribed to record changes: in use\n");
+                    }
+                } else if (ok && i == 2 && msg) {
+                    const char *sep = strstr(el.str, "__:");
+                    if (sep)
+                        rcache_invalidate(sep + 3);
+                }
+            }
+        }
+        if (atomic_exchange(&g_rcache_live, 0))
+            dns_log(LOG_WARNING, "[rcache] subscription lost: not in use until it is back\n");
+        vkc_drop(&sub);
+    }
+    return NULL;
+}
+
 static void *keyspace_watch_thread(void *arg) {
     (void) arg;
     static vkc_conn_t sub;
@@ -3676,10 +3882,7 @@ static void *keyspace_watch_thread(void *arg) {
             dns_log(LOG_WARNING, "[Reload] could not enable keyspace notifications "
                                  "(CONFIG SET denied?) — boot/reconnect catch-up only\n");
 
-        /* zone:* / ddns:* are watched only to invalidate the record cache, so
-         * subscribe to them only when it is active (else they add no value). */
-        /* zone:* / ddns:* / srp:* feed the zone name index (zidx, always) and
-         * record-cache invalidation (when the cache is on). */
+        /* zone:* / ddns:* / srp:* feed the zone name index (zidx). */
         static const char *prefixes[] = {"config:*", "cert:current", "zone_table:*", "dnssec:*",
                                          "zone:*",   "ddns:*",       "srp:*",        NULL};
         int subok = 1;
@@ -7190,6 +7393,23 @@ static int name_types_present(const char *name, uint16_t *types, int max, int *e
     }
     const int nk = (int) (sizeof(k_served_types) / sizeof(k_served_types[0]));
     const char *zn = t_zone ? t_zone->name : "";
+    /* "<bit per k_served_types entry, hex>|<1 = something exists at or below>" */
+    _Static_assert(sizeof(k_served_types) / sizeof(k_served_types[0]) <= 32, "mask too small");
+    char tk[RCACHE_KEYLEN], tv[32];
+    int cached = 0;
+    unsigned mask = 0, epoch = atomic_load(&g_rcache_epoch);
+    rcache_types_key(tk, sizeof(tk), zn, name);
+    if (rcache_lookup(tk, tv, sizeof(tv), &cached) && cached) {
+        char *bar = NULL;
+        mask = (unsigned) strtoul(tv, &bar, 16);
+        for (int i = 0; i < nk; i++)
+            if (mask & (1u << i))
+                types_add(types, &n, max, k_served_types[i].type);
+        if (ent && bar && strcmp(bar, "|1") == 0)
+            *ent = 1;
+        return n;
+    }
+    int below = 0;
     char cmds[16384];
     int pos = 0;
     for (int i = 0; i < nk; i++) {
@@ -7240,8 +7460,10 @@ static int name_types_present(const char *name, uint16_t *types, int max, int *e
                 rc = -1; /* error reply: keep reading so the stream stays in sync */
                 continue;
             }
-            if (atol(line + 1) > 0)
+            if (atol(line + 1) > 0) {
                 types_add(types, &n, max, k_served_types[i].type);
+                mask |= 1u << i;
+            }
         }
         if (ent && rc == 0) {
             /* ZRANGEBYLEX reply: "*0" or "*1" + one bulk member. */
@@ -7260,14 +7482,20 @@ static int name_types_present(const char *name, uint16_t *types, int max, int *e
                         rc = -1;
                 }
                 if (rc == 0 && cnt > 0)
-                    *ent = 1;
+                    *ent = below = 1;
             }
         }
     }
     if (rc < 0)
         vkc_drop(c);
     vk_read_give(slot);
-    return rc < 0 ? -1 : n;
+    if (rc < 0)
+        return -1;
+    if (ent) { /* else the names below were not looked for */
+        snprintf(tv, sizeof(tv), "%x|%d", mask, below);
+        rcache_store(tk, tv, 1, epoch);
+    }
+    return n;
 }
 
 static int axfr_ip_allowed(const client_addr_t *cip, const char *allow_list);
@@ -7670,6 +7898,8 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
     if (t_zone) {
         /* PERF-003: fetch what the steps below may read in one round trip. */
         char pk[VK_PF_MAX][RCACHE_KEYLEN];
+        char absent_key[RCACHE_KEYLEN] = "";
+        unsigned own = 0; /* the keys at qname itself */
         int pn = 0;
         size_t zl = strlen(t_zone->name);
         const char *cand = qname;
@@ -7682,6 +7912,8 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
         }
         if (qtype == DNS_TYPE_A || qtype == DNS_TYPE_AAAA) {
             const char *tn = type2str(qtype);
+            rcache_absent_key(absent_key, sizeof(absent_key), t_zone->name, tn, qname);
+            own = (pn > 0 ? 1u : 0u) | (0xfu << pn); /* NS (not at the apex) and these four */
             snprintf(pk[pn++], RCACHE_KEYLEN, "ddns:%s:%s:%s", t_zone->name, tn, qname);
             snprintf(pk[pn++], RCACHE_KEYLEN, "zone:%s:%s:%s", t_zone->name, tn, qname);
             snprintf(pk[pn++], RCACHE_KEYLEN, "srp:%s:%s:%s", t_zone->name, tn, qname);
@@ -7691,7 +7923,7 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
                 snprintf(pk[pn++], RCACHE_KEYLEN, "zone:%s:%s:*.%s", t_zone->name, tn, parent + 1);
         }
         if (pn > 1)
-            vk_prefetch(pk, pn);
+            vk_prefetch(pk, pn, absent_key, own);
         char cut[256], cutval[512];
         int at_cut = zone_delegation_cut(t_zone, qname, cut, sizeof(cut), cutval, sizeof(cutval));
         if (at_cut && qtype == DNS_TYPE_DS && streq_ci(qname, cut)) {
@@ -8341,7 +8573,7 @@ finish_answer:
         uint16_t ptypes[NAME_TYPES_MAX];
         int ent = 0;
         int np = name_types_present(qname, ptypes, NAME_TYPES_MAX, &ent);
-        if (np < 0) {
+        if (np < 0 || t_vk_failed) {
             /* Cannot tell whether the name exists: fail closed. */
             rh->flags = htons(DNS_QR | DNS_RCODE_SERVFAIL);
             ede_code = EDE_NETWORK_ERROR;
@@ -8611,6 +8843,7 @@ static void auto_ptr_apply(const char *fqdn, const char *ipstr, uint32_t ttl, in
     vkc_reply_t out[2];
     int ok = vkc_txn_commit(&t, out) == 2;
     pthread_mutex_unlock(&g_vk_mutex);
+    rcache_invalidate(key);
     if (!ok) {
         dns_log(LOG_ERR, "[auto-PTR] %s: transaction failed — not applied\n", rev);
         return;
@@ -12489,7 +12722,9 @@ static int dns_process_inner(const uint8_t *pkt, int plen, uint8_t *resp, int re
     uint16_t op = ntohs(h->flags) & DNS_OPCODE_MASK;
     if (op == DNS_OPCODE_QUERY) {
         vk_prefetch_clear();
+        t_rcache_query = 1;
         int rc = build_query_resp(pkt, plen, resp, resp_len, is_tcp, cip);
+        t_rcache_query = 0;
         vk_prefetch_clear(); /* PERF-003: prefetched values belong to this request only */
         return rc;
     }
@@ -13047,6 +13282,26 @@ static void handle_metrics(int fd) {
         if (n < 0 || (size_t) n >= sizeof(body) - used)
             break;
         used += (size_t) n;
+    }
+    if (g_rcache) {
+        uint64_t h = 0, m = 0;
+        for (int i = 0; i < RCACHE_LOCKS; i++) {
+            pthread_mutex_lock(&g_rcache_locks[i]);
+            h += g_rcache_hits[i];
+            m += g_rcache_misses[i];
+            pthread_mutex_unlock(&g_rcache_locks[i]);
+        }
+        int n = snprintf(body + used, sizeof(body) - used,
+                         "# HELP dns_record_cache_lookups_total Record cache lookups\n"
+                         "# TYPE dns_record_cache_lookups_total counter\n"
+                         "dns_record_cache_lookups_total{result=\"hit\"} %llu\n"
+                         "dns_record_cache_lookups_total{result=\"miss\"} %llu\n"
+                         "# HELP dns_record_cache_up 1 while the record cache is in use\n"
+                         "# TYPE dns_record_cache_up gauge\n"
+                         "dns_record_cache_up %d\n",
+                         (unsigned long long) h, (unsigned long long) m, rcache_on());
+        if (n > 0 && (size_t) n < sizeof(body) - used)
+            used += (size_t) n;
     }
     pol_live_metrics(body + used, sizeof(body) - used);
     metrics_send(fd, 200, "text/plain; version=0.0.4", body);
@@ -13782,6 +14037,13 @@ int main(int argc, char **argv) {
             pthread_detach(ctid);
         else
             dns_log(LOG_ERR, "[Reload] Failed to start keyspace watcher\n");
+    }
+    if (g_rcache) {
+        pthread_t rcid;
+        if (pthread_create(&rcid, NULL, rcache_watch_thread, NULL) == 0)
+            pthread_detach(rcid);
+        else
+            dns_log(LOG_ERR, "[rcache] off: failed to start its watcher\n");
     }
 
     /* Per-zone ZSK rollover engine (RFC 6781 Pre-Publish). */

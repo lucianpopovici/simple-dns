@@ -25,7 +25,7 @@ reference-only RFCs. Keep this in sync when adding or promoting items.
 | `specs/CLAUDE-loadbalance.md` | dnsd | A/AAAA rotation + health checks — **done**, archived untracked |
 | `specs/CLAUDE-forwarder.md` | dnsd | Out-of-zone forwarding — **done**, archived untracked |
 | `specs/CLAUDE-discovery.md` | dnsd | Automatic FQDN registration — **done**, archived untracked |
-| `CLAUDE-architecture.md` | all | System-level ADRs (schema, atomicity, data access, keys, HA/DR, embedded store/objectdb) |
+| `CLAUDE-architecture.md` | all | System-level ADRs: 003 schema, 004 atomicity, 005 data access and cache, 006 keys — **accepted and built**; 007 HA/DR — proposed (serve-stale exists); 008 embedded store — pilot in resolverd |
 | `specs/CLAUDE-rfc-additions.md` | dnsd | Batch 1–2: Adds 1–5 + doc reconciliations — **done**, archived untracked |
 | `specs/CLAUDE-rfc-additions-batch3.md` | dnsd (+libdnswire) | Batch 3: Adds 7–10 done (Add 8/9471 done 2026-07-06, alongside eppd's dnsd prerequisites); Add 11 (9824) deliberately deferred as a follow-on — archived untracked |
 | `specs/CLAUDE-rfc-additions-batch4.md` | dnsd | Batch 4: Add 12 (2317, Done) + 3258 anycast note (Done) — archived untracked |
@@ -38,9 +38,9 @@ reference-only RFCs. Keep this in sync when adding or promoting items.
 | `specs/CLAUDE-DoQ.md` | doqd | RFC 9250 DNS-over-QUIC sidecar — **done** (Gaps 1–3; Gap 4, resolverd outbound DoQ client, deferred by the plan itself), archived untracked |
 | `CLAUDE-rfc-skipped.md` | (triage) | Exclusion record with reasons |
 | `CLAUDE-roadmap.md` | all | Execution order (Phase 0 security → 1 ADRs → 2 features → 3 encrypted transports + client policy) |
-| `CLAUDE-update-auth.md` | dnsd | Audit fixes: UPDATE fails closed, TSIG time/key/algorithm, transfers require TSIG — **specced 2026-11-15** |
-| `CLAUDE-dnssec-denial.md` | dnsd (+libdnswire, resolverd check) | Audit fixes: KSK key tag, NODATA vs NXDOMAIN, RFC 9824 compact denial (promotes Add 11) — **specced 2026-11-15** |
-| `CLAUDE-tcp-transport.md` | dnsd | Audit fixes: plain TCP vs DoT per listener; stream-listener bounds — **specced 2026-11-15** |
+| `CLAUDE-update-auth.md` | dnsd | Audit fixes: UPDATE fails closed, TSIG time/key/algorithm, transfers require TSIG — **done 2026-11-15** |
+| `CLAUDE-dnssec-denial.md` | dnsd (+libdnswire, resolverd check) | Audit fixes: KSK key tag, NODATA vs NXDOMAIN, RFC 9824 compact denial (promotes Add 11) — **done 2026-11-15** |
+| `CLAUDE-tcp-transport.md` | dnsd | Audit fixes: plain TCP vs DoT per listener; stream-listener bounds — **done 2026-11-15** |
 | `CLAUDE-apid-auth.md` | apid (+libdnswire) | Audit fixes: `/list` + `/zone` mTLS-only, DDNS suffix ACL + key/value hygiene — **done 2026-11-15** |
 | `CLAUDE-resolverd-cache.md` | resolverd | Audit fixes: cache/LRU locking, TSan build + stress target — **done 2026-11-15** |
 | `CLAUDE-client-identity.md` | dnsd, apid, doqd (+libdnswire) | Audit fixes: real v4/v6 client, PROXY v2 from front-ends, RRL keying — **done 2026-11-15** |
@@ -48,11 +48,11 @@ reference-only RFCs. Keep this in sync when adding or promoting items.
 | `CLAUDE-low-fixes.md` | certd, dnsd, resolverd, dashboard, eppd | Audit fixes: Phase 0b step 8, the Low findings — **done 2026-11-16** |
 | `CLAUDE-perf.md` | libdnswire, dnsd, resolverd (+ sidecars' Valkey wrappers) | PERF-001..007 + the `vkc_` repoint of dnsd/resolverd — **done 2026-11-16** (PERF-004 decided against) |
 | `CLAUDE-doq-fixes.md` | doqd (+Makefile, CI) | OpenSSL 4.0 floor, DoQ in CI, IPv6, certificate reload, stream handling, protocol errors — **done** |
-| `CLAUDE-DoH3.md` | doh3d (new), resolverd, libdnswire, libquicsrv + relay_pool (new) | PROXY v2 in resolverd, DoH over HTTP/3 to resolverd, `dohpath`, DDR — **specced 2026-12-27** |
+| `CLAUDE-DoH3.md` | doh3d (new), resolverd, libdnswire, libquicsrv + relay_pool (new) | PROXY v2 in resolverd, DoH over HTTP/3 to resolverd, `dohpath`, DDR — **done 2026-12-28** |
 | `CLAUDE-apid-http2.md` | apid (+dashboard) | HTTP/2 over TLS, HTTP/1.0 cleartext, public DoH port with `doh_backend` — **done** |
-| `CLAUDE-policy.md` | libpolicy (new), dnsd, resolverd, apid, doh3d, dashboard | Answers filtered by network, ASN, location, person or device — **specced 2026-12-27** |
+| `CLAUDE-policy.md` | libpolicy (new), dnsd, resolverd, apid, doh3d, dashboard | Answers filtered by network, ASN, location, person or device — **done 2026-12-28**; not yet run with full-size BGP tables |
 | `CLAUDE-key-custody.md` | libsecret (new), all daemons, tools, dashboard | ADR-006: two key-handling fixes (CSA-KEY-001, CSA-CONC-003), then private keys and shared secrets encrypted in Valkey — **fixes and Adds 1–5 done (2026-12-29); Add 6 (HSM) deferred** |
-| `SECURITY_AUDIT.md` | all | Finding ledger (stable `CSA-*` IDs); latest section 2026-11-15 @ `b0a6b32` |
+| `SECURITY_AUDIT.md` | all | Finding ledger (stable `CSA-*` IDs); last full audit 2026-11-15 @ `b0a6b32`; its 28 findings and all earlier ones are fixed |
 | `CLAUDE-index.md` | (this file) | The map |
 
 ---
@@ -207,11 +207,11 @@ Done: 8555 (ACME DNS-01), 7030 (EST).
 | Add | RFC | Feature | Status |
 |----:|-----|---------|--------|
 | 1 | 9773 | ACME Renewal Information (ARI) | **Done** (`ari_cert_id`/`ari_fetch_window` in certd; falls back to the fixed-threshold check when unavailable; `make check-ari`) |
-| 2 | 8737 | ACME TLS-ALPN-01 | Optional |
-| 3 | 8738 | ACME for IP identifiers | Optional |
+| 2 | 8737 | ACME TLS-ALPN-01 | **Done** 2026-07-06 (`make check-acme-challenges`) |
+| 3 | 8738 | ACME for IP identifiers | **Done** 2026-07-06 (`make check-acme-challenges`) |
 
-Integration: publish TLSA/DANE (6698/7671) for issued certs; honor CAA (8659).
-Roadmap: 8739 (STAR short-term certs).
+Integration, all done: TLSA/DANE (6698/7671) for issued certs (published by dnsd),
+CAA pre-flight (8659), STAR short-term certs (8739).
 
 ---
 
@@ -306,9 +306,9 @@ Full detail: `CLAUDE-policy.md`.
 
 | Phase | RFCs | Status |
 |-------|------|--------|
-| 1 (core) | 5730, 5734, 5731, 5732, 5733 | Specced |
-| 2 (security + lifecycle) | 9154, 3915, 5910 | Specced |
-| 3 (extensions) | 8748, 8543, 8590 | Specced |
+| 1 (core) | 5730, 5734, 5731, 5732, 5733 | **Done** 2026-07-06 |
+| 2 (security + lifecycle) | 9154, 3915, 5910 | **Done** 2026-07-06 |
+| 3 (extensions) | 8748, 8543, 8590 | **Done** 2026-07-06 |
 | Companion | 9082/9083 (RDAP), 8909/9022 (escrow) | Conditional (public TLD) |
 | ENUM | 4114, 5076 | Roadmap |
 
@@ -332,8 +332,6 @@ validation never diverge.
 | resolverd iterative (Option B) | 8109, 8806, 5011 | resolverd |
 | resolverd outbound DoQ client | 9250 | resolverd / doqd |
 | OpenSSL 4.2 LTS for doqd + doh3d (4.0 support ends 2027-05-14) | — | roadmap, Phase 3 |
-| certd STAR certs | 8739 | certd |
-| dnsd compact denial | 9824, 4470 | batch3 (follow-on) |
 | eppd public-registry obligations | 9082/9083, 8909/9022 | eppd |
 | Parked dnsd candidates | 9432, 9276, 8020, 7766, 9250, 7314 | skipped (borderline) |
 

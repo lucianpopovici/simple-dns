@@ -17,7 +17,7 @@ not part of the dnsd "Add" sequence.
 |----:|---------|--------|
 | 1 | CSA-AUTH-001 — unsigned UPDATE accepted by default | **Done** 2026-11-15 (`make check-update-auth`) |
 | 2 | CSA-AUTH-002 — TSIG time window, key name and algorithm not enforced | **Done** 2026-11-15 (`make check-update-auth`) |
-| 3 | CSA-AUTH-005 — transfers do not require TSIG; CIDR parser fails open | Strict CIDR **done** (pulled forward — the new allow-list reuses `ip_list_allowed`); transfer TSIG requirement still open |
+| 3 | CSA-AUTH-005 — transfers do not require TSIG; CIDR parser fails open | **Done** 2026-11-15: strict CIDR here (the new allow-list reuses `ip_list_allowed`), the TSIG requirement in `CLAUDE-medium-fixes.md` 7a |
 
 ## Implementation notes (2026-11-15) — where the code differs from the text below
 

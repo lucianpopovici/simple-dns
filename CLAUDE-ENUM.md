@@ -120,13 +120,14 @@ common cases — have no such requirement and belong in `dnsd`.
 
 ## Action items
 
-1. [ ] Choose **deployment topology**: one instance (→ A1) or two instances (→ A2).
+1. [x] Choose **deployment topology**: one instance (→ A1) or two instances (→ A2).
+   A1 is what is deployed; see the tracked checklist at the end.
    The two are coupled; see Deployment topology.
-2. [ ] Implement Add 6 (below) for the chosen layout.
+2. [x] Implement Add 6 (below) for the chosen layout.
 3. [ ] If two instances: the six isolation prerequisites (Valkey keyspace, boot
    file/portal, bind address, subsystem toggles, resolver routing, identity).
-4. [ ] Provisioning helper in the dashboard / management API.
-5. [ ] Number portability on the roadmap as the Option C trigger (see Roadmap).
+4. [x] Provisioning helper in the management API (`POST /enum/provision`).
+5. [x] Number portability on the roadmap as the Option C trigger (see Roadmap).
 
 ---
 

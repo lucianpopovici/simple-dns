@@ -147,12 +147,12 @@ class Dnsd:
             return self.proc.wait()
 
 
-def until(fn, secs):
+def until(fn, secs, pause=0.1):
     end = time.time() + secs
     while time.time() < end:
         if fn():
             return True
-        time.sleep(0.1)
+        time.sleep(pause)
     return False
 
 

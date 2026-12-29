@@ -76,6 +76,35 @@ two online signatures per answer (P7).
   (missed by CONC-002's write-on-change pass). `check-reload-tsan` reported
   both once queries ran ~5× faster; 0 races in three runs after the fix.
 
+## Record cache (ADR-005, 2026-12-29)
+
+`c6a959f` against the build with the cache, back to back on a 2-core machine that
+also ran Valkey and dnsperf; 2 UDP workers, `bench/run_perf.sh`, 5 s, two runs each.
+Use the ratios, not the absolute numbers.
+
+| Query set | Before (qps) | After (qps) |
+|---|---|---|
+| positive, one name | 24–25k | 142–157k |
+| positive, 10k names | 24–26k | 100–113k |
+| NXDOMAIN, random names | 16k | 16–23k |
+| NXDOMAIN + DO, random names | 5k | 7–8k |
+| mixed, half of it NXDOMAIN | 22k | 36–38k |
+| positive over TCP | 51–54k | 121–124k |
+
+CPU of `dnsd` per query fell from about 22 to 6 µs for one name; Valkey's from about
+15 µs to none. Random names are new every time, so the cache cannot help them; it
+does not slow them down either.
+
+What it took, in order of effect:
+
+- `vk_prefetch` looks in the cache first and pipelines only what is missing.
+- Entries went from 1176 to 256 bytes, so the default is 65536 entries in the same
+  16 MB. A key and value that do not fit are read from Valkey each time.
+- One missing key costs the round trip that the other five saved, so entries per
+  name matter more than the hit rate: the absent keys of a name share one entry.
+
+`/metrics` has `dns_record_cache_lookups_total{result}` and `dns_record_cache_up`.
+
 ## P1 — shared client (`dns_wire.c`)
 
 - `vkc_ensure_to` connects only when there is no connection; it no longer
@@ -137,6 +166,5 @@ RFC 9824 compact denial (CSA-DNSSEC-002) signs a record owned by the query
 name itself, so every random name needs its own signature: there is no
 covering range to cache, and random-name floods cannot be served from a
 cache by construction. Repeated negative names can be cached per
-(name, type, DO, CO); that is what `rcache` misses do today for the Valkey
-reads, and the signing cost is the remainder. Not implemented; RRL bounds the
+(name, type, DO, CO); the record cache does that for the Valkey reads, and the signing cost is the remainder. Not implemented; RRL bounds the
 flood case. Recorded here so it is not re-opened as an oversight.
