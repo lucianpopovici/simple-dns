@@ -11033,7 +11033,7 @@ static int xfr_apply(const char *zone, xfr_rec_t *recs, int n, uint32_t serial) 
     for (int i = 0; i < no; i++)
         free(old[i]);
     free(old);
-    for (int i = 0; i < nn; i++)
+    for (int i = 0; new && i < nn; i++)
         free(new[i]);
     free(new);
     free(written);
