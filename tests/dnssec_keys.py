@@ -29,7 +29,7 @@ import dns.zone
 
 VPORT, PORT, METRICS, DOT = 16390, 18690, 18691, 18692
 A, B = "alpha.test", "beta.test"
-GARBAGE = "enc:v1:k1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+GARBAGE = "not a private key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 KEYS = ("zsk", "zsk_ed25519", "ksk", "ksk_ed25519")
 fails = 0
 running = []
@@ -415,9 +415,10 @@ def reload(exe, secs):
         shutil.rmtree(v.dir, ignore_errors=True)
 
 
-if sys.argv[1] == "safety":
-    safety(sys.argv[2], sys.argv[3])
-else:
-    reload(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 20)
-print("  OK" if not fails else "  %d FAILED" % fails)
-sys.exit(1 if fails else 0)
+if __name__ == "__main__":
+    if sys.argv[1] == "safety":
+        safety(sys.argv[2], sys.argv[3])
+    else:
+        reload(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 20)
+    print("  OK" if not fails else "  %d FAILED" % fails)
+    sys.exit(1 if fails else 0)

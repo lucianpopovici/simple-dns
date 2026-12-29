@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include "dns_wire.h"
+#include "secret_vk.h"
 #include "policy_store.h"
 
 #define UNLOADED_LOG_SECS 60
@@ -258,12 +259,14 @@ static int hex_nibble(char c) {
 
 static void reload_token_key(void) {
     char val[2 * PROXY_ID_KEY_MAX + 2] = "";
-    int got = get_setting("config:policy_token_key", val, sizeof(val));
-    if (got < 0)
+    sec_vk_t v = {&g.conn, NULL, g.cfg.host, g.cfg.port, g.cfg.pass, g.cfg.log};
+    int got = sec_vk_get(&v, "config:policy_token_key", val, sizeof(val), NULL);
+    if (got == SEC_READ_UNKNOWN)
         return;
+    /* SEC_READ_BAD: no key, so tokens are ignored; sec_vk_get has logged why */
     uint8_t key[PROXY_ID_KEY_MAX];
     int len = 0;
-    size_t n = got == 1 ? strlen(val) : 0;
+    size_t n = got == SEC_READ_OK ? strlen(val) : 0;
     if (n >= 2 * PROXY_ID_KEY_MIN && n <= 2 * PROXY_ID_KEY_MAX && n % 2 == 0) {
         for (size_t i = 0; i < n; i += 2) {
             int hi = hex_nibble(val[i]);
@@ -285,6 +288,8 @@ static void reload_token_key(void) {
     memcpy(g.token_key, key, (size_t) len);
     g.token_keylen = len;
     pthread_rwlock_unlock(&g.lock);
+    OPENSSL_cleanse(key, sizeof(key));
+    OPENSSL_cleanse(val, sizeof(val));
 }
 
 int pol_live_token_key(uint8_t *out) {

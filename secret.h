@@ -56,5 +56,7 @@ int sec_seal(const char *vk_key, const char *plain, char *out, size_t outsz);
  * stored value in its place. out must not overlap stored. */
 int sec_open(const char *vk_key, const char *stored, char *out, size_t outsz);
 const char *sec_strerror(int rc);
+/* The key id of a sealed value, for messages. 0 if it has none that is well formed. */
+int sec_kid(const char *stored, char *out, size_t outsz);
 
 #endif

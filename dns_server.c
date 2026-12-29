@@ -387,6 +387,7 @@
 #include <openssl/bn.h>
 #include <openssl/bio.h>
 #include "dns_wire.h"
+#include "secret_vk.h"
 #include "policy_geo.h"
 #include "policy_live.h"
 
@@ -426,6 +427,7 @@ static void notify_send(void);
 static int vk_set(const char *, const char *, uint32_t);
 static int vk_get(const char *, char *, int);
 static int vk_get3(const char *, char *, int);
+static int vk_read_secret(const char *, char *, size_t, int *);
 static int vk_list_keys_strict(const char *, char ***);
 static int vk_list_keys(const char *, char ***);
 static int emit_rr(uint8_t *, int, int, const char *, uint16_t, uint32_t, const uint8_t *, uint16_t,
@@ -795,7 +797,6 @@ static int g_udp_rx_batch = 1;
 #define UDP_BATCH_MAX 64
 static int g_http_port = HTTP_PORT_DEFAULT;
 static int g_https_port = HTTPS_PORT_DEFAULT;
-static char g_ddns_secret[256] = "changeme";
 /* config:ddns_allow_suffix — when non-empty, RFC 2136 UPDATE may only touch
  * names at or under this suffix (e.g. ".dyn.corp.local"). One shared TSIG key
  * otherwise lets any registrant overwrite any name (apex, www, …); the suffix
@@ -2175,6 +2176,13 @@ static int vk_get3(const char *key, char *out, int olen) {
     free(r);
     return rc;
 }
+/* Read a secret, sealed or not (secret_vk.h): 1 found, 0 absent, negative = cannot
+ * be read (-1) or opened (-2), which must never be taken for absent. The values are
+ * those of KEY_*. *sealed (may be NULL): the stored value was sealed. */
+static int vk_read_secret(const char *key, char *out, size_t olen, int *sealed) {
+    sec_vk_t v = {&vk, &g_vk_mutex, g_valkey_host, g_valkey_port, g_valkey_pass, dns_log};
+    return sec_vk_get(&v, key, out, olen, sealed);
+}
 /* SET ... NX: 1 = stored, 0 = the key already exists, -1 = failed. */
 static int vk_setnx(const char *key, const char *val) {
     vkc_reply_t *r = malloc(sizeof(*r));
@@ -2450,7 +2458,6 @@ static void config_load_from_valkey(void) {
         if ((d) != nv_)                                                                            \
             (d) = nv_;                                                                             \
     } while (0)
-    G("ddns_secret", g_ddns_secret);
     GSD("ddns_allow_suffix", g_ddns_allow_suffix, "");
     /* CSA-AUTH-001: unsigned-UPDATE allow-list (empty = closed). Read into a
      * scratch buffer and only rewritten when it changed: config reloads run on
@@ -2501,7 +2508,17 @@ static void config_load_from_valkey(void) {
     GID("primary_tls", g_primary_tls, 0);
     GSD("xfr_ca_pem", g_xfr_ca_pem, "");
     GSD("xfr_client_cert_pem", g_xfr_client_cert_pem, "");
-    GSD("xfr_client_key_pem", g_xfr_client_key_pem, "");
+    {
+        char pem[MAX_PEM];
+        /* negative: keep the one in memory */
+        if (vk_read_secret("config:xfr_client_key_pem", pem, sizeof(pem), NULL) >= 0 &&
+            strcmp(g_xfr_client_key_pem, pem) != 0)
+            safe_strcpy(g_xfr_client_key_pem, pem, sizeof(g_xfr_client_key_pem));
+        if (vk_read_secret("config:tls_key_pem", pem, sizeof(pem), NULL) == 1 &&
+            strcmp(g_tls_key_pem, pem) != 0)
+            safe_strcpy(g_tls_key_pem, pem, sizeof(g_tls_key_pem));
+        OPENSSL_cleanse(pem, sizeof(pem));
+    }
     {
         /* LISTEN_PORT env overrides config:dns_port (per-launch DNS port;
          * documented in CLAUDE.md). Lets the test harness run dnsd off the mDNS
@@ -2698,12 +2715,22 @@ static void config_load_from_valkey(void) {
      * never exposes a half-written secret. An absent key disables TSIG; a key
      * that is present but does not decode must not silently disable
      * authentication (CSA-AUTH-001): flag it so UPDATE and transfers refuse
-     * everything until it is fixed. */
+     * everything until it is fixed. The same if it cannot be opened. If Valkey
+     * cannot be asked, a secret in memory stays in use; without one, refuse. */
     {
         uint8_t sec[sizeof(g_tsig_secret)];
         int slen = 0;
         int invalid = 0;
-        if (vk_get("config:tsig_secret_b64", val, sizeof(val)) && val[0]) {
+        int got = vk_read_secret("config:tsig_secret_b64", val, sizeof(val), NULL);
+        if (got == SEC_READ_UNKNOWN && g_tsig_secret_len > 0 && !g_tsig_secret_invalid) {
+            slen = g_tsig_secret_len;
+            memcpy(sec, g_tsig_secret, (size_t) slen);
+        } else if (got < 0) {
+            if (!g_tsig_secret_invalid)
+                dns_log(LOG_ERR, "[CONFIG] config:tsig_secret_b64 cannot be read — refusing all "
+                                 "UPDATEs and zone transfers until it can\n");
+            invalid = 1;
+        } else if (got && val[0]) {
             slen = b64std_dec(val, sec, sizeof(sec));
             if (slen <= 0) {
                 slen = 0;
@@ -2729,17 +2756,21 @@ static void config_load_from_valkey(void) {
      * ONCE per process — regenerating it on every reload (every serial bump,
      * before CSA-CONC-002) invalidated every client's server cookie. */
     {
-        static int s_cookie_random = 0;
+        static int s_cookie_random = 0, s_cookie_set = 0;
         uint8_t cs[16];
-        if (vk_get("config:cookie_secret", val, sizeof(val)) && val[0] &&
-            hex_dec(val, cs, sizeof(cs)) == (int) sizeof(cs)) {
+        int got = vk_read_secret("config:cookie_secret", val, sizeof(val), NULL);
+        if (got < 0 && s_cookie_set) {
+            ; /* cannot be read or opened: keep the one in use */
+        } else if (got == 1 && val[0] && hex_dec(val, cs, sizeof(cs)) == (int) sizeof(cs)) {
             if (memcmp(cs, g_cookie_secret, sizeof(cs)) != 0)
                 memcpy(g_cookie_secret, cs, sizeof(cs));
             s_cookie_random = 0;
+            s_cookie_set = 1;
         } else if (!s_cookie_random) {
             if (RAND_bytes(cs, (int) sizeof(cs)) == 1) {
                 memcpy(g_cookie_secret, cs, sizeof(cs));
                 s_cookie_random = 1;
+                s_cookie_set = 1;
             } else {
                 dns_log(LOG_ERR, "[CONFIG] cannot generate a cookie secret (RAND_bytes)\n");
             }
@@ -2761,7 +2792,6 @@ static void config_load_from_valkey(void) {
         gethostname(g_nsid, sizeof(g_nsid) - 1);
     /* PEM blobs */
     vk_get("config:tls_cert_pem", g_tls_cert_pem, sizeof(g_tls_cert_pem));
-    vk_get("config:tls_key_pem", g_tls_key_pem, sizeof(g_tls_key_pem));
     vk_get("config:mtls_ca_pem", g_mtls_ca_pem, sizeof(g_mtls_ca_pem));
     GID("dot_require_client_cert", g_dot_require_client_cert, 0);
     GID("dot_ask_client_cert", g_dot_ask_client_cert, 0);
@@ -3170,8 +3200,9 @@ static void cert_publish_tlsa(const char *cert_pem) {
 static char g_cert_last[MAX_PEM];
 static void cert_current_reload(void) {
     static char cur[MAX_PEM], cert[MAX_PEM], key[MAX_PEM];
-    cur[0] = 0;
-    if (!vk_get("cert:current", cur, sizeof(cur)) || !cur[0])
+    /* cur is the opened text: a value sealed again is not a new certificate. If it
+     * cannot be read or opened, the certificate in use stays. */
+    if (vk_read_secret("cert:current", cur, sizeof(cur), NULL) != 1 || !cur[0])
         return;
     if (strcmp(cur, g_cert_last) == 0)
         return;
@@ -4186,9 +4217,11 @@ static EVP_PKEY *dnssec_parse_pem(const char *pem, int alg, int is_ksk, uint16_t
 static int dnssec_load_existing(const char *vk_key, EVP_PKEY **out, uint16_t *tag, int alg,
                                 int is_ksk) {
     char pem[MAX_PEM] = "";
-    int got = vk_get3(vk_key, pem, sizeof(pem));
-    if (got == 0)
+    int got = vk_read_secret(vk_key, pem, sizeof(pem), NULL);
+    if (got == SEC_READ_ABSENT)
         return KEY_ABSENT;
+    if (got == SEC_READ_BAD)
+        return KEY_BAD; /* sealed and cannot be opened: logged by sec_vk_get */
     if (got < 0) {
         dns_log(LOG_ERR, "[DNSSEC] cannot read %s from Valkey\n", vk_key);
         return KEY_UNKNOWN;
@@ -4206,6 +4239,22 @@ static int dnssec_load_existing(const char *vk_key, EVP_PKEY **out, uint16_t *ta
     return KEY_OK;
 }
 
+/* A secret read from one Valkey key is to be stored under another. A sealed value is
+ * bound to its name, so seal it again for the new one; plaintext stays plaintext.
+ * 0, or -1 if it cannot be sealed: then do not store it. */
+static int secret_for_name(const char *vk_key, char *val, size_t valsz, int sealed) {
+    if (!sealed)
+        return 0;
+    char *box = malloc(valsz);
+    int rc = box ? sec_seal(vk_key, val, box, valsz) : SEC_E_CRYPTO;
+    if (rc == SEC_OK)
+        safe_strcpy(val, box, valsz);
+    else
+        dns_log(LOG_ERR, "[secret] cannot seal %s: %s\n", vk_key, sec_strerror(rc));
+    free(box);
+    return rc == SEC_OK ? 0 : -1;
+}
+
 /* Load one of a zone's current keys; make one only if Valkey says there is none.
  * An absent per-zone key first adopts legacy_key (pre-multi-zone layout). */
 static int dnssec_init_key(const char *vk_key, const char *legacy_key, EVP_PKEY **out,
@@ -4214,7 +4263,7 @@ static int dnssec_init_key(const char *vk_key, const char *legacy_key, EVP_PKEY 
     if (rc != KEY_ABSENT)
         return rc;
     char pem[MAX_PEM] = "";
-    int legacy = 0;
+    int legacy = 0, sealed = 0;
     if (legacy_key) {
         rc = dnssec_load_existing(legacy_key, out, tag, alg, is_ksk);
         if (rc < 0)
@@ -4222,8 +4271,11 @@ static int dnssec_init_key(const char *vk_key, const char *legacy_key, EVP_PKEY 
         legacy = rc == KEY_OK;
         EVP_PKEY_free(*out);
         *out = NULL;
-        if (legacy && vk_get3(legacy_key, pem, sizeof(pem)) != 1)
+        if (legacy && (vk_read_secret(legacy_key, pem, sizeof(pem), &sealed) != 1 ||
+                       secret_for_name(vk_key, pem, sizeof(pem), sealed) != 0)) {
+            OPENSSL_cleanse(pem, sizeof(pem));
             return KEY_UNKNOWN;
+        }
     }
     /* A secondary must LOAD keys (replicated from the master out of band) but
      * never GENERATE them: a freshly minted key would publish a DNSKEY/DS that
@@ -4614,16 +4666,23 @@ static void rollover_finish(zone_entry_t *z) {
     char k1[360], k2[360], k3[360], pem1[MAX_PEM] = "", pem2[MAX_PEM] = "";
     snprintf(k1, sizeof(k1), "dnssec:%.255s:zsk_next", z->name);
     snprintf(k2, sizeof(k2), "dnssec:%.255s:zsk_ed25519_next", z->name);
+    char ck1[360], ck2[360];
+    snprintf(ck1, sizeof(ck1), "dnssec:%.255s:zsk", z->name);
+    snprintf(ck2, sizeof(ck2), "dnssec:%.255s:zsk_ed25519", z->name);
     /* Read both incoming keys first. If either is not there and usable, change
      * nothing and try again on the next tick: going on would delete the only copy
      * of the key the zone is moving to (CSA-KEY-001). */
     uint16_t pt1, pt2;
     EVP_PKEY *p1 = NULL, *p2 = NULL;
-    int usable = vk_get3(k1, pem1, sizeof(pem1)) == 1 && vk_get3(k2, pem2, sizeof(pem2)) == 1 &&
+    int s1, s2;
+    int usable = vk_read_secret(k1, pem1, sizeof(pem1), &s1) == 1 &&
+                 vk_read_secret(k2, pem2, sizeof(pem2), &s2) == 1 &&
                  (p1 = dnssec_parse_pem(pem1, DNS_ALG_ECDSAP256SHA256, 0, &pt1)) != NULL &&
                  (p2 = dnssec_parse_pem(pem2, DNS_ALG_ED25519, 0, &pt2)) != NULL;
     EVP_PKEY_free(p1);
     EVP_PKEY_free(p2);
+    usable = usable && secret_for_name(ck1, pem1, sizeof(pem1), s1) == 0 &&
+             secret_for_name(ck2, pem2, sizeof(pem2), s2) == 0;
     if (!usable) {
         OPENSSL_cleanse(pem1, sizeof(pem1));
         OPENSSL_cleanse(pem2, sizeof(pem2));
@@ -4631,9 +4690,6 @@ static void rollover_finish(zone_entry_t *z) {
                 z->name);
         return;
     }
-    char ck1[360], ck2[360];
-    snprintf(ck1, sizeof(ck1), "dnssec:%.255s:zsk", z->name);
-    snprintf(ck2, sizeof(ck2), "dnssec:%.255s:zsk_ed25519", z->name);
     snprintf(k3, sizeof(k3), "dnssec:%.255s:zsk_rollover", z->name);
     char now_s[32], k4[360];
     snprintf(now_s, sizeof(now_s), "%lld", (long long) time(NULL));
@@ -4785,16 +4841,23 @@ static void ksk_rollover_finish(zone_entry_t *z) {
     char k1[360], k2[360], k3[360], pem1[MAX_PEM] = "", pem2[MAX_PEM] = "";
     snprintf(k1, sizeof(k1), "dnssec:%.255s:ksk_next", z->name);
     snprintf(k2, sizeof(k2), "dnssec:%.255s:ksk_ed25519_next", z->name);
+    char ck1[360], ck2[360];
+    snprintf(ck1, sizeof(ck1), "dnssec:%.255s:ksk", z->name);
+    snprintf(ck2, sizeof(ck2), "dnssec:%.255s:ksk_ed25519", z->name);
     /* Read both incoming keys first. If either is not there and usable, change
      * nothing and try again on the next tick: going on would delete the only copy
      * of the key the zone is moving to (CSA-KEY-001). */
     uint16_t pt1, pt2;
     EVP_PKEY *p1 = NULL, *p2 = NULL;
-    int usable = vk_get3(k1, pem1, sizeof(pem1)) == 1 && vk_get3(k2, pem2, sizeof(pem2)) == 1 &&
+    int s1, s2;
+    int usable = vk_read_secret(k1, pem1, sizeof(pem1), &s1) == 1 &&
+                 vk_read_secret(k2, pem2, sizeof(pem2), &s2) == 1 &&
                  (p1 = dnssec_parse_pem(pem1, DNS_ALG_ECDSAP256SHA256, 1, &pt1)) != NULL &&
                  (p2 = dnssec_parse_pem(pem2, DNS_ALG_ED25519, 1, &pt2)) != NULL;
     EVP_PKEY_free(p1);
     EVP_PKEY_free(p2);
+    usable = usable && secret_for_name(ck1, pem1, sizeof(pem1), s1) == 0 &&
+             secret_for_name(ck2, pem2, sizeof(pem2), s2) == 0;
     if (!usable) {
         OPENSSL_cleanse(pem1, sizeof(pem1));
         OPENSSL_cleanse(pem2, sizeof(pem2));
@@ -4802,9 +4865,6 @@ static void ksk_rollover_finish(zone_entry_t *z) {
                 z->name);
         return;
     }
-    char ck1[360], ck2[360];
-    snprintf(ck1, sizeof(ck1), "dnssec:%.255s:ksk", z->name);
-    snprintf(ck2, sizeof(ck2), "dnssec:%.255s:ksk_ed25519", z->name);
     snprintf(k3, sizeof(k3), "dnssec:%.255s:ksk_rollover", z->name);
     char now_s[32], k4[360];
     snprintf(now_s, sizeof(now_s), "%lld", (long long) time(NULL));
@@ -13530,6 +13590,10 @@ int main(int argc, char **argv) {
     SSL_library_init();
     OpenSSL_add_all_algorithms();
     SSL_load_error_strings();
+
+    /* Phase 0: keys for sealed values, before anything reads one */
+    if (sec_startup(dns_log) != 0)
+        return 1;
 
     /* Phase 1: Bootstrap Valkey */
     memset(&vk, 0, sizeof(vk));

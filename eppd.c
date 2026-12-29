@@ -68,6 +68,7 @@
 #include <openssl/sha.h>
 
 #include "dns_wire.h"
+#include "secret_vk.h"
 #include "sandbox.h"
 
 #define EPPD_DEFAULT_PORT 700
@@ -132,6 +133,12 @@ static int vk_get(const char *key, char *out, int olen) {
         return 0;
     safe_strcpy(out, r.str, olen);
     return 1;
+}
+/* Read a secret, sealed or not (secret_vk.h): 1 found, 0 absent, negative = cannot
+ * be read or opened, which must never be taken for absent. */
+static int vk_get_secret(const char *key, char *out, size_t olen) {
+    sec_vk_t v = {&g_vk, &g_vk_mutex, g_valkey_host, g_valkey_port, g_valkey_pass, dns_log};
+    return sec_vk_get(&v, key, out, olen, NULL);
 }
 
 static int vk_set(const char *key, const char *val) {
@@ -201,14 +208,17 @@ static int vk_list_keys(const char *pattern, char out[][256], int maxkeys) {
  * each predate that helper and still carry their own. ──────────────────── */
 static int tls_material_load(void) {
     char blob[VKC_BUF];
-    if (vk_get("cert:current", blob, sizeof(blob)) && blob[0] &&
+    int got = vk_get_secret("cert:current", blob, sizeof(blob));
+    if (got < 0)
+        return 0; /* not a reason to fall back to an older certificate */
+    if (got && blob[0] &&
         cert_current_split(blob, g_tls_cert_pem, sizeof(g_tls_cert_pem), g_tls_key_pem,
                            sizeof(g_tls_key_pem)) == 0) {
         /* fall through to also (re)read the CA below */
     } else {
         char cert[VKC_BUF] = "", key[VKC_BUF] = "";
         int have_cert = vk_get("config:eppd_tls_cert_pem", cert, sizeof(cert)) && cert[0];
-        int have_key = vk_get("config:eppd_tls_key_pem", key, sizeof(key)) && key[0];
+        int have_key = vk_get_secret("config:eppd_tls_key_pem", key, sizeof(key)) == 1 && key[0];
         if (!have_cert || !have_key)
             return 0;
         safe_strcpy(g_tls_cert_pem, cert, sizeof(g_tls_cert_pem));
@@ -235,7 +245,7 @@ static int tls_material_load(void) {
 static void tls_reload(void) {
     if (!tls_material_load()) {
         dns_log(LOG_WARNING,
-                "[TLS] cert/key/CA unavailable — EPP listener stays down until published\n");
+                "[TLS] cert/key/CA unavailable — keeping the previous certificate (if any)\n");
         return;
     }
     SSL_CTX *ctx = tls_server_ctx_from_pem(g_tls_cert_pem, g_tls_key_pem, g_mtls_ca_pem, 1);
@@ -4519,7 +4529,7 @@ int main(int argc, char **argv) {
     OpenSSL_add_all_algorithms();
     SSL_load_error_strings();
     signal(SIGPIPE, SIG_IGN);
-    if (load_config() < 0)
+    if (sec_startup(dns_log) != 0 || load_config() < 0)
         return 1;
     if (schema_gate() != 0)
         return 1;

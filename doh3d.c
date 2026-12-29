@@ -40,6 +40,7 @@
 #include <openssl/x509v3.h>
 
 #include "dns_wire.h"
+#include "secret_vk.h"
 #include "doh3_req.h"
 #include "policy_live.h"
 #include "quic_srv.h"
@@ -108,6 +109,12 @@ static int vk_get(const char *key, char *out, int olen) {
     safe_strcpy(out, r.str, olen);
     return 1;
 }
+/* Read a secret, sealed or not (secret_vk.h): 1 found, 0 absent, negative = cannot
+ * be read or opened, which must never be taken for absent. */
+static int vk_get_secret(const char *key, char *out, size_t olen) {
+    sec_vk_t v = {&vk, &g_vk_mutex, g_valkey_host, g_valkey_port, g_valkey_pass, dns_log};
+    return sec_vk_get(&v, key, out, olen, NULL);
+}
 
 static int config_int(const char *key, int def, int lo, int hi) {
     char v[32];
@@ -142,11 +149,13 @@ static int read_file(const char *path, char *out, size_t cap) {
 /* cert:current, else config:tls_*_pem, as the other daemons. */
 static int cert_from_valkey(char *cert, size_t ccap, char *key, size_t kcap) {
     char blob[MAX_PEM];
-    if (vk_get("cert:current", blob, sizeof(blob)) && blob[0] &&
-        cert_current_split(blob, cert, ccap, key, kcap) == 0)
+    int got = vk_get_secret("cert:current", blob, sizeof(blob));
+    if (got < 0)
+        return 0; /* not a reason to fall back to an older certificate */
+    if (got && blob[0] && cert_current_split(blob, cert, ccap, key, kcap) == 0)
         return 1;
     return vk_get("config:tls_cert_pem", cert, (int) ccap) && cert[0] &&
-           vk_get("config:tls_key_pem", key, (int) kcap) && key[0];
+           vk_get_secret("config:tls_key_pem", key, kcap) == 1 && key[0];
 }
 
 /* Parse, require that the certificate covers the ADN, and only then put it in
@@ -173,7 +182,7 @@ static void cert_reload(void) {
     if (cert_from_valkey(cert, sizeof(cert), key, sizeof(key)))
         cert_load(cert, key);
     else
-        dns_log(LOG_WARNING, "[TLS] no certificate in Valkey — keeping the previous one\n");
+        dns_log(LOG_WARNING, "[TLS] no usable certificate in Valkey — keeping the previous one\n");
     OPENSSL_cleanse(key, sizeof(key));
 }
 
@@ -954,7 +963,7 @@ static SSL *listener_new(SSL_CTX *ctx, int fd) {
 
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
-    if (startup_config() < 0)
+    if (sec_startup(dns_log) != 0 || startup_config() < 0)
         return 1;
     /* Certificate files are read now: the sandbox may hide them. */
     const char *cf = getenv("DOH3D_CERT_PEM");

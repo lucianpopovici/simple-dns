@@ -53,6 +53,15 @@ RECORDS = {
 }
 
 
+def token_key():
+    """The token key as stored: sealed when the test runs with SEALED=1."""
+    if os.environ.get("SEALED") != "1":
+        return KEY.hex()
+    from sealing import key_file, seal
+    os.environ["DNS_SECRETS_FILE"] = key_file(tempfile.mkdtemp(prefix="seal-"), "token")
+    return seal("config:policy_token_key", KEY.hex())
+
+
 def sha(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
@@ -275,7 +284,7 @@ def main():
             vk("set", k, v)
         if GEO:
             vk("set", "config:policy_geo_country_db", "/nonexistent/country.mmdb")
-        for k, v in {"policy_enabled": "1", "policy_token_key": KEY.hex(),
+        for k, v in {"policy_enabled": "1", "policy_token_key": token_key(),
                      "policy_log_identity": "1", "policy_log": "all", "dns_port": str(DNSD),
                      "dot_port": str(DOT), "dot_ask_client_cert": "1", "http_port": str(H2C), "http1_port": "0",
                      "https_port": str(TLS), "doh_tls_port": str(DOH),

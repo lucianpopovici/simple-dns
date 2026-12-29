@@ -733,10 +733,12 @@ The Valkey bus is a **versioned contract**, not an ad-hoc set of strings
   reloads live (no longer restart-flagged). Covered by `make check-dnssec`
   (`tests/test_rollover.c`: per-phase no-validation-gap KAT + negative).
 
-- **Secrets at rest** (`secret.{c,h}`, `CLAUDE-key-custody.md` Add 1): sealed-value
-  format and key file; not wired into any daemon yet. `sec_class_of()` is the only
-  list of secrets: a new Valkey key that holds one must be added there. Covered by
-  `make check-secret` and `make fuzz-secret`.
+- **Secrets at rest** (`secret.{c,h}`, `secret_vk.{c,h}`, `CLAUDE-key-custody.md`
+  Adds 1 and 2): every daemon reads secrets with `sec_vk_get()`, sealed or not; never
+  with `vk_get()`. A negative result is not "absent": keep what is in memory or refuse.
+  `sec_class_of()` is the only list of secrets: a new Valkey key that holds one must be
+  added there. Nothing writes sealed values yet (Add 3). Covered by `make check-secret`,
+  `fuzz-secret` and `check-secret-live`.
 
 - **Zone keys in memory** (`CLAUDE-key-custody.md` Fixes 1 and 2): `zone_keys_t` is
   immutable once published and reference-counted. Request code selects a zone only

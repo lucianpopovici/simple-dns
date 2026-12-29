@@ -648,6 +648,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: make check-dnssec-key-safety CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
+      - name: Sealed secrets in every daemon
+        if: ${{ !cancelled() }}
+        run: make check-secret-live CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
       - name: Key reload and rollover vs. query threads (CSA-CONC-003)
         if: ${{ !cancelled() }}
         run: make check-dnssec-reload-race CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB

@@ -580,7 +580,7 @@ change gate.
 | 1 | **Done** — Never replace a key that cannot be read (CSA-KEY-001) | Fix 1 | — |
 | 2 | **Done** — Key reload must not free keys in use (CSA-CONC-003) | Fix 2 | — |
 | 3 | **Done** — Sealed format, key file, `secret.{c,h}` | Add 1 | — |
-| 4 | Readers in every daemon | Add 2 | 1, 3 |
+| 4 | **Done** — Readers in every daemon | Add 2 | 1, 3 |
 | 5 | Writers, schema 2.x switch | Add 3 | 2, 4 |
 | 6 | `tools/dns-secret` | Add 4 | 3, 5 |
 | 7 | Dashboard | Add 5 | 6 |

@@ -367,6 +367,18 @@ static int b64_strict(const char *in, size_t inlen, uint8_t *out, char *tmp) {
     return n;
 }
 
+int sec_kid(const char *stored, char *out, size_t outsz) {
+    size_t head = strlen(SEC_PREFIX);
+    if (strncmp(stored, SEC_PREFIX, head) != 0)
+        return 0;
+    const char *id = stored + head, *end = strchr(id, ':');
+    if (!end || !kid_valid(id, (size_t) (end - id)) || (size_t) (end - id) >= outsz)
+        return 0;
+    memcpy(out, id, (size_t) (end - id));
+    out[end - id] = 0;
+    return 1;
+}
+
 int sec_open(const char *vk_key, const char *stored, char *out, size_t outsz) {
     if (outsz == 0)
         return SEC_E_SPACE;
@@ -386,13 +398,10 @@ int sec_open(const char *vk_key, const char *stored, char *out, size_t outsz) {
     }
     if (strncmp(stored, SEC_PREFIX, strlen(SEC_PREFIX)) != 0 || len > SEC_SEALED_MAX)
         return SEC_E_FORMAT;
-    const char *id = stored + strlen(SEC_PREFIX), *b64 = strchr(id, ':');
-    if (!b64 || !kid_valid(id, (size_t) (b64 - id)))
-        return SEC_E_FORMAT;
     char kid[SEC_KID_MAX + 1], aad[SEC_AAD_MAX];
-    memcpy(kid, id, (size_t) (b64 - id));
-    kid[b64 - id] = 0;
-    b64++;
+    if (!sec_kid(stored, kid, sizeof(kid)))
+        return SEC_E_FORMAT;
+    const char *b64 = stored + strlen(SEC_PREFIX) + strlen(kid) + 1;
     const sec_key_t *k = ring_find(c, kid);
     if (!k)
         return SEC_E_NOKEY;

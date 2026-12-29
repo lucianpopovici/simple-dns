@@ -69,6 +69,7 @@
 #include "apid_h2.h"
 #include "apid_req.h"
 #include "dns_wire.h"
+#include "secret_vk.h"
 #include "policy_store.h"
 #include "relay_pool.h"
 #include "policy_live.h"
@@ -177,6 +178,12 @@ static int vk_get(const char *key, char *out, int olen) {
         return 0;
     safe_strcpy(out, r.str, olen);
     return 1;
+}
+/* Read a secret, sealed or not (secret_vk.h): 1 found, 0 absent, negative = cannot
+ * be read or opened, which must never be taken for absent. */
+static int vk_get_secret(const char *key, char *out, size_t olen) {
+    sec_vk_t v = {&vk, &g_vk_mutex, g_valkey_host, g_valkey_port, g_valkey_pass, dns_log};
+    return sec_vk_get(&v, key, out, olen, NULL);
 }
 static int vk_del(const char *key) {
     pthread_mutex_lock(&g_vk_mutex);
@@ -416,9 +423,12 @@ static void tls_reload(void) {
 /* Load TLS material: cert:current preferred, config:tls_*_pem fallback. */
 static int tls_material_load(void) {
     static char blob[MAX_PEM], cert[MAX_PEM], key[MAX_PEM];
-    blob[0] = 0;
-    if (vk_get("cert:current", blob, sizeof(blob)) && blob[0] &&
-        cert_current_split(blob, cert, sizeof(cert), key, sizeof(key)) == 0) {
+    int got = vk_get_secret("cert:current", blob, sizeof(blob));
+    if (got < 0) { /* not a reason to fall back to an older one */
+        dns_log(LOG_ERR, "[TLS] cert:current cannot be read — keeping the current certificate\n");
+        return 0;
+    }
+    if (got && blob[0] && cert_current_split(blob, cert, sizeof(cert), key, sizeof(key)) == 0) {
         if (strcmp(cert, g_tls_cert_pem) || strcmp(key, g_tls_key_pem)) {
             safe_strcpy(g_tls_cert_pem, cert, sizeof(g_tls_cert_pem));
             safe_strcpy(g_tls_key_pem, key, sizeof(g_tls_key_pem));
@@ -428,7 +438,7 @@ static int tls_material_load(void) {
     }
     char c2[MAX_PEM] = "", k2[MAX_PEM] = "";
     vk_get("config:tls_cert_pem", c2, sizeof(c2));
-    vk_get("config:tls_key_pem", k2, sizeof(k2));
+    vk_get_secret("config:tls_key_pem", k2, sizeof(k2)); /* empty if it cannot be read */
     if (c2[0] && k2[0] && (strcmp(c2, g_tls_cert_pem) || strcmp(k2, g_tls_key_pem))) {
         safe_strcpy(g_tls_cert_pem, c2, sizeof(g_tls_cert_pem));
         safe_strcpy(g_tls_key_pem, k2, sizeof(g_tls_key_pem));
@@ -847,7 +857,8 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
     qs_get(qs, "key", akey, sizeof(akey));
     if (!is_mgmt) {
         char secret[256] = "";
-        vk_get("config:ddns_secret", secret, sizeof(secret));
+        /* empty, so 403, if it cannot be read or opened */
+        vk_get_secret("config:ddns_secret", secret, sizeof(secret));
         /* Constant-time compare (CSA-TIME-001): strcmp short-circuits on the
          * first differing byte, leaking a timing oracle on the DDNS secret. */
         size_t la = strlen(akey);
@@ -1924,7 +1935,7 @@ int main(int argc, char **argv) {
     OpenSSL_add_all_algorithms();
     SSL_load_error_strings();
     signal(SIGPIPE, SIG_IGN);
-    if (load_config() != 0 || schema_gate() != 0)
+    if (sec_startup(dns_log) != 0 || load_config() != 0 || schema_gate() != 0)
         return 1;
     tls_reload();
     int ports[LISTEN_COUNT];
