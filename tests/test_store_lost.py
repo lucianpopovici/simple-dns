@@ -239,7 +239,11 @@ def others(v, exe, lg, certs):
     check(zone() == 503, "apid: 503")
     check(v("DBSIZE") == "0", "nothing is written", v("KEYS", "*"))
     load(v, data)
-    got = (domain("info"), zone())
+    # apid reloads its TLS material as the keys come back: until the client CA is in
+    # again it does not know the client, and says 403
+    st = []
+    until(lambda: st.append(zone()) or st[-1] != 403, 10)
+    got = (domain("info"), st[-1])
     check(got == (2303, 201), "restored: they work, the session too", got)
     for p in ps:
         p.terminate()
