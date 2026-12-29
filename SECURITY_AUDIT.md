@@ -883,3 +883,26 @@ now keeps the secret in memory, and refuses everything if it has none.
 `mdnsd` did not ignore SIGPIPE. One TLS connection to `config:dso_port`, closed right
 after the handshake, terminated it; no login is needed. Reproduced @ 88b9a18 with the
 production build. Only with `config:dso_enabled`. `doqd` lacked the same line.
+
+#### CSA-PROTO-003 — Signed zone transfers work with no other DNS software  [High] [Fixed 2026-12-29]
+
+Found while testing sealed TSIG secrets; reproduced @ 383f3b1 with dig 9.18,
+dnspython 2.9, BIND 9.18, Knot 3.3 and NSD 4.8. With `config:tsig_secret_b64` set,
+none of them could transfer a zone from `dnsd`, and `dnsd` could not pull one from
+BIND or Knot. An operator's way out was to remove the key, which leaves transfers
+protected by the IP list alone. The causes:
+
+- Later signatures covered all the TSIG variables instead of only the timers, and an
+  unsigned message was turned into a MAC of its own (RFC 8945 §5.3.1). Both halves of
+  `dnsd`, and the stub master, made the same mistake, so the tests passed.
+- Only the first and last message were signed, one record each: a zone of about 100
+  records exceeded the 99 that may go unsigned, even between two `dnsd`.
+- The reply to a signed query was not signed. BIND and others send a signed SOA query
+  before they transfer.
+- Transfers and NOTIFYs were signed with a fudge of 5 s, so 6 s of clock difference
+  was enough to refuse them. It is now 300 s, as elsewhere.
+- A key name with upper-case letters gave wrong signatures everywhere (§4.3.3).
+
+Also fixed: a key name longer than about 130 octets could be written past the end of
+a nearly full reply buffer (needs that name in the configuration), and the
+"up to date" IXFR reply had no question section. `make check-xfr-tsig-interop`.

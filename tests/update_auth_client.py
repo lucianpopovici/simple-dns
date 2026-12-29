@@ -97,6 +97,9 @@ def main():
     if key is None:
         print(f"RCODE {rcode}")
         return 0
+    if struct.unpack("!H", data[10:12])[0] == 0:  # recent dnspython raises for this
+        print(f"RCODE {rcode}")
+        return 0
     try:
         dns.message.from_wire(
             data, keyring={dns.name.from_text(key.name.to_text()): key}, request_mac=upd.mac
@@ -116,8 +119,7 @@ def main():
     except dns.exception.DNSException as e:
         print(f"RCODE {rcode} TSIG invalid ({type(e).__name__})")
         return 0
-    has_tsig = struct.unpack("!H", data[10:12])[0] > 0
-    print(f"RCODE {rcode} TSIGOK" if has_tsig else f"RCODE {rcode}")
+    print(f"RCODE {rcode} TSIGOK")
     return 0
 
 

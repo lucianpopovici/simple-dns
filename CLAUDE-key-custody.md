@@ -421,8 +421,6 @@ log at debug level.
   - `certd` took an unreadable `cert:current` for no certificate and ordered one.
   - `mdnsd` and `doqd` did not ignore SIGPIPE: a client that hung up on the Push
     port ended `mdnsd` (CSA-DOS-010).
-- **Not fixed, needs its own change:** `dnsd`'s signature on TSIG zone transfers it
-  serves does not verify in `dig` or dnspython; both reject the transfer.
 
 ---
 
