@@ -2780,14 +2780,15 @@ static void config_load_from_valkey(void) {
                                      "fixed\n");
             }
         }
-        if (invalid)
+        /* The flag is read by every query: write it only when it changes. */
+        if (invalid && !g_tsig_secret_invalid)
             g_tsig_secret_invalid = 1;
         if (slen > 0 &&
             (slen != g_tsig_secret_len || memcmp(g_tsig_secret, sec, (size_t) slen) != 0))
             memcpy(g_tsig_secret, sec, (size_t) slen);
         if (g_tsig_secret_len != slen)
             g_tsig_secret_len = slen;
-        if (!invalid)
+        if (!invalid && g_tsig_secret_invalid)
             g_tsig_secret_invalid = 0;
         OPENSSL_cleanse(sec, sizeof(sec));
     }
