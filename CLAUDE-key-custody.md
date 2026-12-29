@@ -11,7 +11,7 @@ and D6 decided by the owner the same day. D2 and D5 are the spec's own defaults.
 | Fix 2 | Key reload must not free keys in use (CSA-CONC-003) | dnsd | **Done** 2026-12-28 (`make check-dnssec-reload-race`) |
 | Add 1 | Sealed-value format, key file, `secret.{c,h}` | libsecret (new) | **Done** 2026-12-28 (`make check-secret`, `fuzz-secret`); read by every daemon since Add 2 |
 | Add 2 | Every reader opens sealed values | all daemons | **Done** 2026-12-28 (`make check-secret-live`) |
-| Add 3 | Every writer seals; schema 2.x switches it on | dnsd, certd, libdnswire | Specced |
+| Add 3 | Every writer seals; schema 2.x switches it on | dnsd, certd, apid, libdnswire | **Done** 2026-12-29 (`make check-secret-write`); off until Add 4 |
 | Add 4 | `tools/dns-secret` | tools | Specced |
 | Add 5 | Dashboard | dashboard | Specced |
 | Add 6 | KSK in an HSM | dnsd | Deferred (D6) |
@@ -408,10 +408,8 @@ log at debug level.
 - `sec_startup` comes first in every `main()`: a `DNS_SECRETS_FILE` that cannot be
   used stops the daemon.
 - A sealed key that changes its name (rollover finish, legacy adoption) is sealed
-  again for the new one: `secret_for_name` in `dns_server.c`. Add 3 item 4 is
-  therefore done for values that are already sealed; new keys are still written in
-  plaintext. **Until Add 3, do not use `require`:** `dnsd` could not read a key it has
-  just made.
+  again for the new one: `secret_to_store` in `dns_server.c`. Add 3 item 4 is
+  therefore done for values that are already sealed.
 - `cert:current` that cannot be read is no reason to fall back to `config:tls_*`:
   that pair may be long out of date.
 - Found on the way, all fixed:
@@ -456,6 +454,28 @@ log at debug level.
 - Schema 2.x: full ZSK and KSK rollovers with no `BEGIN` in any `dnssec:*` value
   at any step, and answers that validate throughout (`check-dnssec-validate`).
 - A daemon built from `55f93e2` refuses to start on schema 2.x.
+
+### Notes from the implementation
+
+- `vk_set_secret` is `sec_vk_set` in `secret_vk.c`; writers that need NX or a
+  transaction call `sec_vk_prepare` first and store its result. Both read
+  `schema:version` for each write: secrets are written rarely, and `enable` then takes
+  effect without a restart. If it cannot be read, nothing is stored.
+- **`apid` is a writer too**, which items 1–6 missed: `POST /config` accepts any
+  `config:` key. It now seals secrets, and answers 409 if one may not be stored (503
+  if Valkey does not take it).
+- On 2.x without a key for the class, the value is stored in plaintext with a warning.
+  Only `require` forbids that. `require` while still on 1.x: nothing is stored, and the
+  log says why, so run `enable` first, also on an empty Valkey.
+- `certd` asks whether the result could be stored before it orders a certificate, does
+  not use an account key that it could not store, and cancels a recurring order whose
+  key it could not store. It ignored these failures before.
+- An empty value means "not set" and is never sealed.
+- **For Add 4:** a writer that read 1.x just before `enable` can still store plaintext
+  just after it. `enable` must go over all secrets a second time. If `schema:version` is
+  deleted, `dnsd` seeds 1.x again: `status` should report sealed values on 1.x.
+- A Valkey ACL that denies `CLIENT SETNAME` makes a current daemon look like an old one
+  to `enable`.
 
 ---
 

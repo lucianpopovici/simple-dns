@@ -668,6 +668,7 @@ int cert_current_split(const char *blob, char *cert_out, size_t cert_sz, char *k
  * cert:current chain read through its own vk_get. The shared version uses
  * the larger size for every caller. */
 #define VKC_BUF 65536
+#define VKC_CLIENT_NAME "simple-dns.sec1" /* CLIENT SETNAME: reads sealed secrets */
 
 typedef struct {
     int fd;
@@ -820,6 +821,10 @@ void *keyspace_watch_loop(void *arg);
 #define SCHEMA_VERSION_MAJOR 1
 #define SCHEMA_VERSION_MINOR 2 /* 1.1: zidx:<zone>; 1.2: policy:* (both additive) */
 #define SCHEMA_VERSION_STR "1.2"
+/* Major 2 is major 1 with secrets that may be sealed (secret.h). It exists to stop
+ * daemons that cannot open them; the minors are shared. Only an operator switches
+ * to it (CLAUDE-key-custody.md, Add 3). */
+#define SCHEMA_MAJOR_SEALED 2
 
 enum {
     SCHEMA_OK = 0,          /* stored == compiled */

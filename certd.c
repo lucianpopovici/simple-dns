@@ -255,6 +255,17 @@ static int vk_get_secret(const char *key, char *out, size_t olen) {
     sec_vk_t v = {&vk, &g_vk_mutex, g_valkey_host, g_valkey_port, g_valkey_pass, dns_log};
     return sec_vk_get(&v, key, out, olen, NULL);
 }
+static int vk_set_secret(const char *key, const char *plain) {
+    sec_vk_t v = {&vk, &g_vk_mutex, g_valkey_host, g_valkey_port, g_valkey_pass, dns_log};
+    return sec_vk_set(&v, key, plain) == SEC_READ_OK;
+}
+/* Could a secret be stored under this name now? Asked before a certificate is ordered:
+ * one that cannot be stored is lost, and counts against the CA's rate limit. */
+static int secret_storable(const char *key) {
+    sec_vk_t v = {&vk, &g_vk_mutex, g_valkey_host, g_valkey_port, g_valkey_pass, dns_log};
+    char probe[256];
+    return sec_vk_prepare(&v, key, "x", 0, probe, sizeof(probe)) == SEC_READ_OK;
+}
 static int vk_del(const char *key) {
     pthread_mutex_lock(&g_vk_mutex);
     if (vkc_ensure_to(&vk, g_valkey_host, g_valkey_port, g_valkey_pass) < 0) {
@@ -343,7 +354,9 @@ static void cert_post_issue(const char *domain, const char *cert_pem, const char
     static char blob[2 * MAX_PEM];
     snprintf(blob, sizeof(blob), "%s%s%s", cert_pem,
              cert_pem[strlen(cert_pem) - 1] == '\n' ? "" : "\n", key_pem);
-    if (!vk_set("cert:current", blob, 0)) {
+    int stored = vk_set_secret("cert:current", blob);
+    OPENSSL_cleanse(blob, sizeof(blob));
+    if (!stored) {
         dns_log(LOG_ERR, "[PKI] Failed to write cert:current\n");
         return;
     }
@@ -680,6 +693,7 @@ static int acme_account_key_ensure(void) {
     }
     EVP_PKEY_CTX_free(kctx);
     BIO *b = BIO_new(BIO_s_mem());
+    int stored = 0;
     if (b && PEM_write_bio_PrivateKey(b, g_acme_key, NULL, NULL, 0, NULL, NULL) == 1) {
         char *pp;
         long pl = BIO_get_mem_data(b, &pp);
@@ -687,10 +701,16 @@ static int acme_account_key_ensure(void) {
         int nn = (int) (pl < MAX_PEM - 1 ? pl : MAX_PEM - 1);
         memcpy(p2, pp, nn);
         p2[nn] = 0;
-        vk_set("acme:account_key", p2, 0);
+        stored = vk_set_secret("acme:account_key", p2);
         OPENSSL_cleanse(p2, sizeof(p2));
     }
     BIO_free(b);
+    if (!stored) { /* used now, it would leave an account that nobody has the key of */
+        EVP_PKEY_free(g_acme_key);
+        g_acme_key = NULL;
+        dns_log(LOG_ERR, "[ACME] cannot store a new account key — not using it\n");
+        return -1;
+    }
     return 0;
 }
 
@@ -1492,13 +1512,18 @@ static int acme_issue(void) {
          * reused for every future star-certificate fetch (acme_star_tick).
          * Persist state, then do the first fetch to populate cert:current
          * right away rather than waiting for the next renewal tick. */
+        if (!vk_set_secret("acme:star_key_pem", key_pem)) {
+            dns_log(LOG_ERR, "[ACME-STAR] cannot store the order's key — canceling the order\n");
+            OPENSSL_cleanse(key_pem, sizeof(key_pem));
+            acme_star_cancel(order_url);
+            return -1;
+        }
         vk_set("acme:star_order_url", order_url, 0);
         vk_set("acme:star_cert_url", star_cert_url, 0);
         char end_s[32];
         snprintf(end_s, sizeof(end_s), "%lld", (long long) star_end_epoch);
         vk_set("acme:star_end_epoch", end_s, 0);
         vk_set("acme:star_allow_get", g_acme_star_ca_allow_get ? "1" : "0", 0);
-        vk_set("acme:star_key_pem", key_pem, 0);
         dns_log(LOG_NOTICE, "[ACME-STAR] recurrent order established for %s: %s\n", g_acme_domain,
                 star_cert_url);
         int code2 = 0;
@@ -1586,6 +1611,10 @@ static int acme_star_tick(void) {
     if (!order_url[0] || !cert_url[0] || end_epoch <= now) {
         dns_log(LOG_NOTICE, "[ACME-STAR] establishing a new recurrent order for %s\n",
                 g_acme_domain);
+        if (!secret_storable("cert:current") || !secret_storable("acme:star_key_pem")) {
+            dns_log(LOG_ERR, "[PKI] a new certificate could not be stored — not ordering one\n");
+            return -1;
+        }
         return acme_issue();
     }
     if (!acme_star_needs_refresh())
@@ -2049,6 +2078,10 @@ static int renewal_check(void) {
     if (!est_needs_renewal() && !acme_needs_renewal())
         return 0;
     dns_log(LOG_WARNING, "[PKI] Certificate renewal needed\n");
+    if (!secret_storable("cert:current")) {
+        dns_log(LOG_ERR, "[PKI] a new certificate could not be stored — not ordering one\n");
+        return -1;
+    }
     int ok = -1;
     if (g_est_server[0]) {
         dns_log(LOG_NOTICE, "[PKI] Trying EST renewal\n");

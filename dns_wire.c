@@ -2729,7 +2729,10 @@ static int vkc_connect_once(vkc_conn_t *c, const char *host, int port, const cha
         }
     }
     vkc_cmd(c, &r, 2, "SELECT", "0");
-    return 0;
+    /* Marks a client that can read sealed secrets: `dns-secret enable` looks for
+     * others in CLIENT LIST. A refusal (ACL) does no harm. */
+    vkc_cmd(c, &r, 3, "CLIENT", "SETNAME", VKC_CLIENT_NAME);
+    return c->fd >= 0 ? 0 : -1;
 }
 
 int vkc_ensure_to(vkc_conn_t *c, const char *host, int port, const char *pass) {
@@ -2906,7 +2909,7 @@ int schema_version_check(const char *stored) {
         return SCHEMA_MALFORMED;
     if (major < 0 || minor < 0)
         return SCHEMA_MALFORMED;
-    if (major != SCHEMA_VERSION_MAJOR)
+    if (major != SCHEMA_VERSION_MAJOR && major != SCHEMA_MAJOR_SEALED)
         return SCHEMA_MAJOR_DIFF;
     if (minor != SCHEMA_VERSION_MINOR)
         return SCHEMA_MINOR_DIFF;

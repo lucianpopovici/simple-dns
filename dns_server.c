@@ -4279,20 +4279,22 @@ static int dnssec_load_existing(const char *vk_key, EVP_PKEY **out, uint16_t *ta
     return KEY_OK;
 }
 
-/* A secret read from one Valkey key is to be stored under another. A sealed value is
- * bound to its name, so seal it again for the new one; plaintext stays plaintext.
- * 0, or -1 if it cannot be sealed: then do not store it. */
-static int secret_for_name(const char *vk_key, char *val, size_t valsz, int sealed) {
-    if (!sealed)
-        return 0;
+/* Bring a secret into the form it is stored in under vk_key, in place: sealed for that
+ * name on schema 2.x, or when it was read sealed. 1, or a SEC_READ_* failure: then do
+ * not store it. Not inside a transaction: this reads Valkey. */
+static int secret_to_store(const char *vk_key, char *val, size_t valsz, int was_sealed) {
+    sec_vk_t v = {&vk, &g_vk_mutex, g_valkey_host, g_valkey_port, g_valkey_pass, dns_log};
     char *box = malloc(valsz);
-    int rc = box ? sec_seal(vk_key, val, box, valsz) : SEC_E_CRYPTO;
-    if (rc == SEC_OK)
+    if (!box)
+        return SEC_READ_UNKNOWN;
+    int rc = sec_vk_prepare(&v, vk_key, val, was_sealed, box, valsz);
+    OPENSSL_cleanse(val, strlen(val));
+    if (rc == SEC_READ_OK) {
         safe_strcpy(val, box, valsz);
-    else
-        dns_log(LOG_ERR, "[secret] cannot seal %s: %s\n", vk_key, sec_strerror(rc));
+        OPENSSL_cleanse(box, strlen(box));
+    }
     free(box);
-    return rc == SEC_OK ? 0 : -1;
+    return rc;
 }
 
 /* Load one of a zone's current keys; make one only if Valkey says there is none.
@@ -4311,11 +4313,8 @@ static int dnssec_init_key(const char *vk_key, const char *legacy_key, EVP_PKEY 
         legacy = rc == KEY_OK;
         EVP_PKEY_free(*out);
         *out = NULL;
-        if (legacy && (vk_read_secret(legacy_key, pem, sizeof(pem), &sealed) != 1 ||
-                       secret_for_name(vk_key, pem, sizeof(pem), sealed) != 0)) {
-            OPENSSL_cleanse(pem, sizeof(pem));
+        if (legacy && vk_read_secret(legacy_key, pem, sizeof(pem), &sealed) != 1)
             return KEY_UNKNOWN;
-        }
     }
     /* A secondary must LOAD keys (replicated from the master out of band) but
      * never GENERATE them: a freshly minted key would publish a DNSKEY/DS that
@@ -4335,6 +4334,9 @@ static int dnssec_init_key(const char *vk_key, const char *legacy_key, EVP_PKEY 
             return KEY_UNKNOWN;
         }
     }
+    rc = secret_to_store(vk_key, pem, sizeof(pem), sealed);
+    if (rc != SEC_READ_OK)
+        return rc == SEC_READ_BAD ? KEY_BAD : KEY_UNKNOWN;
     /* NX: another dnsd on the same Valkey may have just done the same */
     int set = vk_setnx(vk_key, pem);
     OPENSSL_cleanse(pem, sizeof(pem));
@@ -4634,6 +4636,13 @@ static void rollover_start(zone_entry_t *z) {
     snprintf(k3, sizeof(k3), "dnssec:%.255s:zsk_rollover", z->name);
     char st[64];
     snprintf(st, sizeof(st), "publish|%lld", (long long) time(NULL));
+    if (secret_to_store(k1, pem1, sizeof(pem1), 0) != SEC_READ_OK ||
+        secret_to_store(k2, pem2, sizeof(pem2), 0) != SEC_READ_OK) {
+        OPENSSL_cleanse(pem1, sizeof(pem1));
+        OPENSSL_cleanse(pem2, sizeof(pem2));
+        dns_log(LOG_ERR, "[Rollover] %s: cannot store a new ZSK — not started\n", z->name);
+        return;
+    }
     /* ADR-004: both next-keys, the phase marker, and the serial bump commit
      * as one atomic unit — no reader ever sees a phase change without the
      * keys it refers to (or vice versa). The read-back below (zone_dnssec_
@@ -4721,12 +4730,13 @@ static void rollover_finish(zone_entry_t *z) {
                  (p2 = dnssec_parse_pem(pem2, DNS_ALG_ED25519, 0, &pt2)) != NULL;
     EVP_PKEY_free(p1);
     EVP_PKEY_free(p2);
-    usable = usable && secret_for_name(ck1, pem1, sizeof(pem1), s1) == 0 &&
-             secret_for_name(ck2, pem2, sizeof(pem2), s2) == 0;
+    usable = usable && secret_to_store(ck1, pem1, sizeof(pem1), s1) == SEC_READ_OK &&
+             secret_to_store(ck2, pem2, sizeof(pem2), s2) == SEC_READ_OK;
     if (!usable) {
         OPENSSL_cleanse(pem1, sizeof(pem1));
         OPENSSL_cleanse(pem2, sizeof(pem2));
-        dns_log(LOG_ERR, "[Rollover] %s: incoming ZSK cannot be read — not finished, will retry\n",
+        dns_log(LOG_ERR,
+                "[Rollover] %s: incoming ZSK cannot be read or stored — not finished, will retry\n",
                 z->name);
         return;
     }
@@ -4807,6 +4817,13 @@ static void ksk_rollover_start(zone_entry_t *z) {
     snprintf(k3, sizeof(k3), "dnssec:%.255s:ksk_rollover", z->name);
     char st[64];
     snprintf(st, sizeof(st), "double|%lld", (long long) time(NULL));
+    if (secret_to_store(k1, pem1, sizeof(pem1), 0) != SEC_READ_OK ||
+        secret_to_store(k2, pem2, sizeof(pem2), 0) != SEC_READ_OK) {
+        OPENSSL_cleanse(pem1, sizeof(pem1));
+        OPENSSL_cleanse(pem2, sizeof(pem2));
+        dns_log(LOG_ERR, "[Rollover] %s: cannot store a new KSK — not started\n", z->name);
+        return;
+    }
     pthread_mutex_lock(&g_vk_mutex);
     if (valkey_ensure(&vk) < 0) {
         pthread_mutex_unlock(&g_vk_mutex);
@@ -4896,12 +4913,13 @@ static void ksk_rollover_finish(zone_entry_t *z) {
                  (p2 = dnssec_parse_pem(pem2, DNS_ALG_ED25519, 1, &pt2)) != NULL;
     EVP_PKEY_free(p1);
     EVP_PKEY_free(p2);
-    usable = usable && secret_for_name(ck1, pem1, sizeof(pem1), s1) == 0 &&
-             secret_for_name(ck2, pem2, sizeof(pem2), s2) == 0;
+    usable = usable && secret_to_store(ck1, pem1, sizeof(pem1), s1) == SEC_READ_OK &&
+             secret_to_store(ck2, pem2, sizeof(pem2), s2) == SEC_READ_OK;
     if (!usable) {
         OPENSSL_cleanse(pem1, sizeof(pem1));
         OPENSSL_cleanse(pem2, sizeof(pem2));
-        dns_log(LOG_ERR, "[Rollover] %s: incoming KSK cannot be read — not finished, will retry\n",
+        dns_log(LOG_ERR,
+                "[Rollover] %s: incoming KSK cannot be read or stored — not finished, will retry\n",
                 z->name);
         return;
     }
@@ -13430,14 +13448,15 @@ static int schema_gate(void) {
             /* As the seeder, dnsd raises an OLDER minor to its own: minors are
              * additive (1.1 adds zidx:*, which dnsd itself builds), so every
              * other daemon can then stop warning. A NEWER stored minor is left
-             * alone — another component knows something this dnsd does not. */
+             * alone — another component knows something this dnsd does not. The
+             * major stays: 2 says that secrets are sealed. */
             int smaj = 0;
             int smin = 0;
-            if (sscanf(sv, "%d.%d", &smaj, &smin) == 2 && smaj == SCHEMA_VERSION_MAJOR &&
-                smin < SCHEMA_VERSION_MINOR) {
-                vk_set("schema:version", SCHEMA_VERSION_STR, 0);
-                dns_log(LOG_INFO, "[Schema] upgraded schema:version %s -> %s (additive)\n", sv,
-                        SCHEMA_VERSION_STR);
+            if (sscanf(sv, "%d.%d", &smaj, &smin) == 2 && smin < SCHEMA_VERSION_MINOR) {
+                char nv[32];
+                snprintf(nv, sizeof(nv), "%d.%d", smaj, SCHEMA_VERSION_MINOR);
+                vk_set("schema:version", nv, 0);
+                dns_log(LOG_INFO, "[Schema] upgraded schema:version %s -> %s (additive)\n", sv, nv);
                 return 0;
             }
             dns_log(LOG_WARNING,

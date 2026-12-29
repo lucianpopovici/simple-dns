@@ -185,6 +185,10 @@ static int vk_get_secret(const char *key, char *out, size_t olen) {
     sec_vk_t v = {&vk, &g_vk_mutex, g_valkey_host, g_valkey_port, g_valkey_pass, dns_log};
     return sec_vk_get(&v, key, out, olen, NULL);
 }
+static int vk_set_secret(const char *key, const char *plain) {
+    sec_vk_t v = {&vk, &g_vk_mutex, g_valkey_host, g_valkey_port, g_valkey_pass, dns_log};
+    return sec_vk_set(&v, key, plain);
+}
 static int vk_del(const char *key) {
     pthread_mutex_lock(&g_vk_mutex);
     if (vkc_ensure_to(&vk, g_valkey_host, g_valkey_port, g_valkey_pass) < 0) {
@@ -1092,7 +1096,16 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
         }
         char fullkey[160];
         snprintf(fullkey, sizeof(fullkey), "config:%s", cfgkey);
-        vk_set(fullkey, cfgval, 0);
+        if (sec_class_of(fullkey) != SEC_NONE) {
+            int rc = vk_set_secret(fullkey, cfgval);
+            OPENSSL_cleanse(cfgval, sizeof(cfgval));
+            if (rc != SEC_READ_OK) {
+                api_send(rs, rc == SEC_READ_BAD ? 409 : 503,
+                         "secret not stored: see the log of apid\n");
+                return;
+            }
+        } else
+            vk_set(fullkey, cfgval, 0);
         char rb[320];
         /* apid's own ports are bound before it drops privileges */
         int restart = !strcmp(cfgkey, "http_port") || !strcmp(cfgkey, "https_port") ||
