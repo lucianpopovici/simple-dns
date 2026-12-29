@@ -427,6 +427,9 @@ static void notify_send(void);
 static int vk_set(const char *, const char *, uint32_t);
 static int vk_get(const char *, char *, int);
 static int vk_get3(const char *, char *, int);
+static int vk_setnx(const char *, const char *);
+static uint32_t xfr_get_serial(const char *);
+static void xfr_note_serial(const char *, uint32_t);
 static int vk_read_secret(const char *, char *, size_t, int *);
 static int vk_list_keys_strict(const char *, char ***);
 static int vk_list_keys(const char *, char ***);
@@ -2325,7 +2328,45 @@ static long vk_ttl(const char *key) {
 /* Load all zone_table:* keys from Valkey into the zone table.
  * Uses vk_list_keys (SCAN cursor loop, ADR-004 — never blocks on a large
  * keyspace the way a single KEYS call would). */
+/* The key of a zone's serial counter. */
+static void zone_serial_key(const char *zone, char *out, size_t outsz) {
+    if (strcasecmp(zone, g_zone_name) == 0)
+        safe_strcpy(out, "config:zone_serial", outsz);
+    else
+        snprintf(out, outsz, "config:zone:%.255s:serial", zone);
+}
+
+/* A zone's serial: its counter, which is created from `initial` when there is
+ * none. Every writer (dnsd, apid, eppd) bumps the counter with INCR, and INCR
+ * on a missing key starts again at 1: the first change to a zone then left its
+ * serial unchanged or moved it backwards, and secondaries ignored the change. A
+ * secondary creates nothing: its serial comes from the master. */
+static uint32_t zone_serial_load(const char *zone, uint32_t initial) {
+    char key[600], v[64] = "", init[16];
+    zone_serial_key(zone, key, sizeof(key));
+    int rc = vk_get3(key, v, sizeof(v));
+    if (rc == 0 && !g_zone_secondary) {
+        snprintf(init, sizeof(init), "%u", initial);
+        if (vk_setnx(key, init) == 0) /* a writer was faster */
+            rc = vk_get3(key, v, sizeof(v));
+    }
+    if (rc < 0) { /* unknown: keep what is being served */
+        uint32_t cur = xfr_get_serial(zone);
+        return cur ? cur : initial;
+    }
+    if (rc == 0 || !v[0])
+        return initial;
+    uint32_t serial = (uint32_t) strtoul(v, NULL, 10);
+    if (!g_zone_secondary && (int32_t) (serial - initial) < 0)
+        dns_log(LOG_WARNING,
+                "[Zones] %s: serial %u is behind the %u of its zone_table entry — secondaries that "
+                "hold a higher one ignore changes; set %s above it\n",
+                zone, serial, initial, key);
+    return serial;
+}
+
 static void zones_load_from_valkey(void) {
+    int primary_listed = 0;
     char **zkeys;
     int total = vk_list_keys("zone_table:*", &zkeys);
     int nk = total > MAX_ZONES ? MAX_ZONES : total;
@@ -2357,19 +2398,15 @@ static void zones_load_from_valkey(void) {
             *n = 0;
             p = n + 1;
         }
-        /* The live serial is the persisted counter config:zone:<z>:serial
-         * (bumped by UPDATE/apid/eppd/XFR); zone_table's field is only the
-         * initial value. Reading zone_table alone reset the in-memory serial
-         * on every zone_table:* change and every subscriber catch-up — a
-         * secondary served serial 1 after transferring serial 100
-         * (check-ixfr-client). The catalog member path already did this. */
-        uint32_t zserial = f[2] ? (uint32_t) atoi(f[2]) : 1;
-        {
-            char sk[600];
-            char sv[64] = "";
-            snprintf(sk, sizeof(sk), "config:zone:%.255s:serial", zname);
-            if (strcasecmp(zname, g_zone_name) != 0 && vk_get(sk, sv, sizeof(sv)) && sv[0])
-                zserial = (uint32_t) strtoul(sv, NULL, 10);
+        /* zone_table's serial is only the initial value; the live one is the
+         * counter. Reading zone_table alone reset the in-memory serial on every
+         * zone_table:* change and every subscriber catch-up (check-ixfr-client). */
+        uint32_t zserial = zone_serial_load(zname, f[2] ? (uint32_t) strtoul(f[2], NULL, 10) : 1);
+        if (strcasecmp(zname, g_zone_name) == 0) {
+            primary_listed = 1;
+            pthread_mutex_lock(&g_soa_mutex);
+            g_soa_serial = zserial;
+            pthread_mutex_unlock(&g_soa_mutex);
         }
         zone_upsert(zname, f[0] ? f[0] : "", f[1] ? f[1] : "", zserial,
                     f[3] ? (uint32_t) atoi(f[3]) : 3600, f[4] ? (uint32_t) atoi(f[4]) : 900,
@@ -2378,6 +2415,8 @@ static void zones_load_from_valkey(void) {
         free(zkeys[i]);
     }
     free(zkeys);
+    if (g_zone_name[0] && !primary_listed)
+        xfr_note_serial(g_zone_name, zone_serial_load(g_zone_name, g_soa_serial));
 }
 /* Atomically increment and return new integer value */
 static long vk_incr(const char *key) {
@@ -5192,11 +5231,7 @@ static int catalog_provision_member(const char *cat, const char *member,
     char mname[300], rname[300];
     snprintf(mname, sizeof(mname), "ns1.%.255s", member);
     snprintf(rname, sizeof(rname), "hostmaster.%.255s", member);
-    uint32_t serial = 1;
-    char sk[600], sv[64] = "";
-    snprintf(sk, sizeof(sk), "config:zone:%.255s:serial", member);
-    if (vk_get(sk, sv, sizeof(sv)) && sv[0])
-        serial = (uint32_t) strtoul(sv, NULL, 10);
+    uint32_t serial = zone_serial_load(member, 1);
     idx = zone_upsert(member, mname, rname, serial, tmpl->refresh, tmpl->retry, tmpl->expire,
                       tmpl->minimum, tmpl->soa_ttl, tmpl->axfr_allow, tmpl->notify_targets);
     if (idx < 0) {
@@ -10574,21 +10609,13 @@ static int xfr_rdata_to_store(const uint8_t *pkt, int plen, uint16_t type, int r
     }
 }
 
-/* Persist `zone`'s SOA serial to the master's value (never generated locally on
- * a secondary — the master's serial is authoritative). */
-static void xfr_set_serial(const char *zone, uint32_t serial) {
-    char ikey[320], buf[32];
-    int primary = (strcasecmp(zone, g_zone_name) == 0);
-    if (primary)
-        safe_strcpy(ikey, "config:zone_serial", sizeof(ikey));
-    else
-        snprintf(ikey, sizeof(ikey), "config:zone:%.255s:serial", zone);
-    snprintf(buf, sizeof(buf), "%u", serial);
-    vk_set(ikey, buf, 0);
-    pthread_mutex_lock(&g_soa_mutex);
-    if (primary)
+/* Take `serial` as the one `zone` is served with. */
+static void xfr_note_serial(const char *zone, uint32_t serial) {
+    if (strcasecmp(zone, g_zone_name) == 0) {
+        pthread_mutex_lock(&g_soa_mutex);
         g_soa_serial = serial;
-    pthread_mutex_unlock(&g_soa_mutex);
+        pthread_mutex_unlock(&g_soa_mutex);
+    }
     pthread_mutex_lock(&g_zones_mutex);
     for (int i = 0; i < g_zone_count; i++)
         if (strcasecmp(g_zones[i].name, zone) == 0)
@@ -10596,14 +10623,48 @@ static void xfr_set_serial(const char *zone, uint32_t serial) {
     pthread_mutex_unlock(&g_zones_mutex);
 }
 
+/* xfr:<zone>:serial records which serial the last transfer left complete in the
+ * store ("partial" while one is being written). The SOA serial cannot tell: a
+ * zone that was never loaded has one too, from its configuration. */
+static int xfr_mark(const char *zone, const char *val) {
+    char key[300];
+    snprintf(key, sizeof(key), "xfr:%.255s:serial", zone);
+    return vk_set(key, val, 0);
+}
+
+/* 1 if the store holds exactly what the master had at `serial`. */
+static int xfr_holds(const char *zone, uint32_t serial) {
+    char key[300], v[32] = "", want[16];
+    snprintf(key, sizeof(key), "xfr:%.255s:serial", zone);
+    snprintf(want, sizeof(want), "%u", serial);
+    return vk_get3(key, v, sizeof(v)) == 1 && strcmp(v, want) == 0;
+}
+
+/* The transfer is stored: adopt the master's serial (never one of our own). */
+static int xfr_commit(const char *zone, uint32_t serial) {
+    char key[600], buf[16];
+    zone_serial_key(zone, key, sizeof(key));
+    snprintf(buf, sizeof(buf), "%u", serial);
+    if (!vk_set(key, buf, 0) || !xfr_mark(zone, buf))
+        return 0;
+    xfr_note_serial(zone, serial);
+    return 1;
+}
+
 /* Replace zone:<zone>:* with the transferred RRset (delete-then-write, grouping
  * A/AAAA by owner), then adopt the master's serial. Called only on a complete
- * transfer. */
-static void xfr_apply(const char *zone, xfr_rec_t *recs, int n, uint32_t serial) {
+ * transfer. Returns 0 if Valkey failed: the next pull is then a full one. */
+static int xfr_apply(const char *zone, xfr_rec_t *recs, int n, uint32_t serial) {
     char pat[768];
     snprintf(pat, sizeof(pat), "zone:%.255s:*", zone);
     char **old = NULL;
-    int no = vk_list_keys(pat, &old);
+    int no = vk_list_keys_strict(pat, &old);
+    if (no < 0 || !xfr_mark(zone, "partial")) {
+        for (int i = 0; i < no; i++)
+            free(old[i]);
+        free(old);
+        return 0;
+    }
     for (int i = 0; i < no; i++)
         vk_del(old[i]);
     for (int i = 0; i < no; i++)
@@ -10611,7 +10672,8 @@ static void xfr_apply(const char *zone, xfr_rec_t *recs, int n, uint32_t serial)
     free(old);
     char *written = calloc((size_t) (n > 0 ? n : 1), 1);
     if (!written)
-        return;
+        return 0;
+    int ok = 1;
     for (int i = 0; i < n; i++) {
         if (written[i])
             continue;
@@ -10633,10 +10695,10 @@ static void xfr_apply(const char *zone, xfr_rec_t *recs, int n, uint32_t serial)
             snprintf(val, sizeof(val), "%u|%s", recs[i].ttl, recs[i].val);
             written[i] = 1;
         }
-        vk_set(key, val, 0);
+        ok &= vk_set(key, val, 0);
     }
     free(written);
-    xfr_set_serial(zone, serial);
+    return ok && xfr_commit(zone, serial);
 }
 
 /* Read the local SOA serial for `zone` (0 if unknown / first ever pull). */
@@ -10657,25 +10719,25 @@ static uint32_t xfr_get_serial(const char *zone) {
  * the value (if not already present), a delete removes it (deleting the key
  * when the last value goes). Other types: add overwrites, delete removes the
  * key. */
-static void xfr_apply_one_diff(const char *zone, char op, const char *name, uint16_t type,
-                               uint32_t ttl, const char *val) {
+static int xfr_apply_one_diff(const char *zone, char op, const char *name, uint16_t type,
+                              uint32_t ttl, const char *val) {
     char key[900];
     snprintf(key, sizeof(key), "zone:%.255s:%.16s:%.255s", zone, type2str(type), name);
     if (type != DNS_TYPE_A && type != DNS_TYPE_AAAA && type != DNS_TYPE_NS) {
         if (op == 'A') {
             char v[1024];
             snprintf(v, sizeof(v), "%u|%s", ttl, val);
-            vk_set(key, v, 0);
-        } else {
-            vk_del(key);
+            return vk_set(key, v, 0);
         }
-        return;
+        vk_del(key);
+        return 1;
     }
     /* A/AAAA/NS: rebuild the grouped "ttl|val|val…" value. NS names can be up
      * to 255 bytes, wider than an IPv6 text address, so size the slot for the
      * larger of the two rather than adding a second parallel array. */
     char cur[1024] = "";
-    vk_get(key, cur, sizeof(cur));
+    if (vk_get3(key, cur, sizeof(cur)) < 0)
+        return 0;
     uint32_t out_ttl = ttl ? ttl : DEFAULT_TTL;
     char vals[64][256];
     int nv = 0;
@@ -10706,20 +10768,22 @@ static void xfr_apply_one_diff(const char *zone, char op, const char *name, uint
     }
     if (nv == 0) {
         vk_del(key);
-        return;
+        return 1;
     }
     char v[1024];
     int off = snprintf(v, sizeof(v), "%u", out_ttl);
     for (int i = 0; i < nv && off < (int) sizeof(v) - 1; i++)
         off += snprintf(v + off, sizeof(v) - off, "|%s", vals[i]);
-    vk_set(key, v, 0);
+    return vk_set(key, v, 0);
 }
 
-/* Apply an ordered list of incremental changes, then adopt the master serial. */
-static void xfr_apply_diffs(const char *zone, xfr_diff_t *d, int n, uint32_t serial) {
-    for (int i = 0; i < n; i++)
-        xfr_apply_one_diff(zone, d[i].op, d[i].name, d[i].type, d[i].ttl, d[i].val);
-    xfr_set_serial(zone, serial);
+/* Apply an ordered list of incremental changes, then adopt the master serial.
+ * Returns 0 if Valkey failed: the next pull is then a full one. */
+static int xfr_apply_diffs(const char *zone, xfr_diff_t *d, int n, uint32_t serial) {
+    int ok = xfr_mark(zone, "partial");
+    for (int i = 0; ok && i < n; i++)
+        ok = xfr_apply_one_diff(zone, d[i].op, d[i].name, d[i].type, d[i].ttl, d[i].val);
+    return ok && xfr_commit(zone, serial);
 }
 
 /* Build a TLS client context for the transfer (server-cert verify against
@@ -10899,12 +10963,13 @@ static int xfr_pull(const char *zone) {
         }
     }
     /* Build + send the transfer query (id 0x5858 "XX"). Request IXFR (RFC 1995)
-     * when we already hold a serial — carrying it as an SOA in the authority
-     * section — so the master can answer with just the diff; the master may
-     * still reply with a full AXFR-style transfer, which we detect below and
-     * apply as a full replace. The very first pull (serial 0) asks for AXFR. */
+     * when a transfer has already loaded the zone — carrying its serial as an
+     * SOA in the authority section — so the master can answer with just the
+     * diff; the master may still reply with a full AXFR-style transfer, which we
+     * detect below and apply as a full replace. Otherwise ask for AXFR: a diff
+     * would leave a zone that was never loaded incomplete. */
     uint32_t local_serial = xfr_get_serial(zone);
-    int want_ixfr = (local_serial > 0);
+    int want_ixfr = local_serial > 0 && xfr_holds(zone, local_serial);
     uint8_t q[600];
     memset(q, 0, 12);
     dns_hdr_t *qh = (dns_hdr_t *) q;
@@ -10984,7 +11049,7 @@ static int xfr_pull(const char *zone) {
      * serial equals the target), an odd count begins an addition section. */
     xfr_rec_t *recs = malloc(sizeof(xfr_rec_t) * XFR_MAX_RECORDS);
     xfr_diff_t *diffs = malloc(sizeof(xfr_diff_t) * XFR_MAX_DIFFS);
-    int nrec = 0, ndiff = 0, ok = 0, overflow = 0;
+    int nrec = 0, ndiff = 0, ok = 0, overflow = 0, up_to_date = 0;
     int soa_count = 0;   /* total SOAs seen */
     int mode = 0;        /* 0 unknown, 1 AXFR-style full, 2 incremental */
     int in_add = 0;      /* current incremental section: 1 = additions, 0 = deletions */
@@ -11097,7 +11162,7 @@ static int xfr_pull(const char *zone) {
         int tsig_ok = (!tsig || (!tsig_fail && last_signed));
         /* A single opening SOA whose serial matches ours (no closing SOA needed)
          * is the "already up to date" reply — success, nothing to apply. */
-        int up_to_date = (!done && soa_count == 1 && target == local_serial && tsig_ok);
+        up_to_date = want_ixfr && !done && soa_count == 1 && target == local_serial && tsig_ok;
         if (up_to_date)
             done = 1;
         ok = up_to_date || (done && !overflow && tsig_ok);
@@ -11109,21 +11174,24 @@ static int xfr_pull(const char *zone) {
         SSL_CTX_free(cctx);
     }
     close(fd);
-    if (ok && mode == 2) {
-        xfr_apply_diffs(zone, diffs, ndiff, target);
-        dns_log(LOG_NOTICE, "[XFR] %s: IXFR from %s:%d complete — %d changes, serial %u\n", zone,
-                g_primary_host, g_primary_port, ndiff, target);
-    } else if (ok && soa_count == 1 && target == local_serial) {
-        dns_log(LOG_NOTICE, "[XFR] %s: already current at serial %u (%s:%d)\n", zone, target,
-                g_primary_host, g_primary_port);
-    } else if (ok) {
-        xfr_apply(zone, recs, nrec, target);
-        dns_log(LOG_NOTICE, "[XFR] %s: AXFR from %s:%d complete — %d records, serial %u\n", zone,
-                g_primary_host, g_primary_port, nrec, target);
-    } else {
+    if (!ok) {
         dns_log(LOG_WARNING,
                 "[XFR] %s: transfer from %s:%d failed (incomplete) — store unchanged\n", zone,
                 g_primary_host, g_primary_port);
+    } else if (up_to_date) {
+        dns_log(LOG_NOTICE, "[XFR] %s: already current at serial %u (%s:%d)\n", zone, target,
+                g_primary_host, g_primary_port);
+    } else {
+        int inc = mode == 2;
+        ok =
+            inc ? xfr_apply_diffs(zone, diffs, ndiff, target) : xfr_apply(zone, recs, nrec, target);
+        if (ok)
+            dns_log(LOG_NOTICE, "[XFR] %s: %s from %s:%d complete — %d %s, serial %u\n", zone,
+                    inc ? "IXFR" : "AXFR", g_primary_host, g_primary_port, inc ? ndiff : nrec,
+                    inc ? "changes" : "records", target);
+        else
+            dns_log(LOG_ERR, "[XFR] %s: cannot store the transfer — will pull all of it again\n",
+                    zone);
     }
     free(recs);
     free(diffs);
