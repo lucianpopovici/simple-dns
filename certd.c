@@ -1212,6 +1212,22 @@ static void challenge_txt_remove(const char *key) {
         dns_log(LOG_WARNING, "[ACME] could not delete %s: delete it by hand\n", key);
 }
 
+/* One CAA record "flags|tag|value": 1 = an "issue" that names ca_host, 0 = an "issue" for
+ * another CA, -1 = another tag. Flags are not looked at: only "issue" is ever checked, so
+ * an unknown critical tag changes nothing. */
+static int caa_issue_ok(char *rec, const char *ca_host) {
+    char *sp = NULL;
+    strtok_r(rec, "|", &sp);
+    char *tag = strtok_r(NULL, "|", &sp);
+    char *caaval = strtok_r(NULL, "|", &sp);
+    if (!tag || strcasecmp(tag, "issue") != 0)
+        return -1;
+    size_t hl = strlen(ca_host), vl = caaval ? strlen(caaval) : 0;
+    return vl > 0 &&
+           (strcasecmp(ca_host, caaval) == 0 ||
+            (hl > vl && ca_host[hl - vl - 1] == '.' && strcasecmp(ca_host + hl - vl, caaval) == 0));
+}
+
 /* RFC 8659 §5.3 tree-climbing: starting at `name`, walk up one label at a
  * time (stopping at the zone apex) until a CAA RRset is found or the apex
  * is reached with none. Returns 1 if `ca_host` (the configured ACME
@@ -1230,24 +1246,33 @@ static int caa_authorizes(const char *name, const char *ca_host) {
     char cur[256];
     safe_strcpy(cur, name, sizeof(cur));
     for (;;) {
-        char key[560], val[512];
+        char key[560], val[8300];
         snprintf(key, sizeof(key), "zone:%s:CAA:%s", zone, cur);
         if (vk_get(key, val, sizeof(val)) && val[0]) {
+            char *rec = strchr(val, '|'); /* ttl — unused here */
+            int raw = rec && strncmp(rec + 1, STORED_RAW, strlen(STORED_RAW)) == 0;
+            if (!rec)
+                return 0;
+            if (!raw)
+                return caa_issue_ok(rec + 1, ca_host) == 1;
+            /* several records, or one that the text form cannot hold */
+            int issue = 0;
             char *sp = NULL;
-            strtok_r(val, "|", &sp);  /* ttl — unused here */
-            strtok_r(NULL, "|", &sp); /* flags — unused: we only ever check the
-                                       * "issue" tag, so an unrecognized
-                                       * critical tag doesn't change anything */
-            char *tag = strtok_r(NULL, "|", &sp);
-            char *caaval = strtok_r(NULL, "|", &sp);
-            if (tag && caaval && !strcasecmp(tag, "issue")) {
-                size_t hl = strlen(ca_host), vl = strlen(caaval);
-                if (vl > 0 && (strcasecmp(ca_host, caaval) == 0 ||
-                               (hl > vl && ca_host[hl - vl - 1] == '.' &&
-                                strcasecmp(ca_host + hl - vl, caaval) == 0)))
+            for (char *e = strtok_r(rec + 1 + strlen(STORED_RAW), "|", &sp); e;
+                 e = strtok_r(NULL, "|", &sp)) {
+                uint8_t rd[512];
+                char text[600];
+                int n = hex_dec(e, rd, sizeof(rd));
+                if (n < 2 || 2 + rd[1] > n)
+                    return 0;
+                snprintf(text, sizeof(text), "%u|%.*s|%.*s", rd[0], rd[1], (char *) rd + 2,
+                         n - 2 - rd[1], (char *) rd + 2 + rd[1]);
+                int ok = caa_issue_ok(text, ca_host);
+                if (ok == 1)
                     return 1;
+                issue |= ok == 0;
             }
-            return 0; /* a CAA RRset exists here and does not authorize ca_host */
+            return !issue; /* iodef and the like alone restrict nothing (RFC 8659 §4.2) */
         }
         if (!strcasecmp(cur, zone))
             break; /* reached the apex with nothing found */

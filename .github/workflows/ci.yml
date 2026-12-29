@@ -679,6 +679,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: make check-store-lost CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
+      - name: Every record type reaches a secondary (CSA-PROTO-007)
+        if: ${{ !cancelled() }}
+        run: make check-xfr-types CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
       - name: dns-secret — encrypt, rotate, go back
         if: ${{ !cancelled() }}
         run: make check-dns-secret CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB

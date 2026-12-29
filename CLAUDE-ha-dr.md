@@ -8,7 +8,7 @@ Fixes 1–3 do not depend on them.**
 |-----:|---------|-----------|--------|
 | Fix 1 | A write that failed is reported as failed (CSA-DATA-001) | dnsd, apid, eppd, certd | **Done** 2026-12-29 (`make check-write-failure`) |
 | Fix 2 | An emptied Valkey is not an empty zone, nor a reason for new keys (CSA-KEY-002) | dnsd, libdnswire, certd, eppd, apid | **Done** 2026-12-29 (`make check-store-lost`) |
-| Fix 3 | A secondary gets every record, whole (CSA-PROTO-007) | dnsd | Specced |
+| Fix 3 | A secondary gets every record, whole (CSA-PROTO-007) | dnsd, certd | **Done** 2026-12-29 (`make check-xfr-types`) |
 | Add 1 | Valkey configuration for durability, and a check of it | docs, dashboard, dnsd | Specced |
 | Add 2 | `tools/dns-backup`: take, check, restore | tools | Specced |
 | Add 3 | A zone serial never goes back | dnsd | Specced |
@@ -261,7 +261,25 @@ signed delegation look unsigned; a dropped TLSA breaks DANE; a cut DKIM key fail
 
 **Acceptance** — `make check-xfr-types`: loops over `k_served_types`, so a type added
 later without a converter fails it. Each answer of the secondary equals the primary's,
-over AXFR and IXFR; TXT of 255, 256 and 4000 bytes; a BIND primary as well.
+over AXFR and IXFR; TXT of 255, 256 and 3700 bytes; a BIND primary as well.
+
+**As implemented:**
+
+- No wire → TLV converters. A value has a **raw form** for any type, `ttl|\#|<hex>|<hex>…`.
+  After converting, the secondary reads its value back; if that is not exactly what was
+  received, it stores the raw form. So several MX, TXT, SRV or CAA records at one name,
+  TXT of several short strings and unknown SvcParams are kept as well.
+- `stored_each()` is the one reader of values, for answers, transfers and ZONEMD.
+  `zone_each_rr()` lists a zone for both AXFR and ZONEMD, which had drifted apart: the
+  digest left out NS, DS and CSYNC, the transfer left out `srp:*`.
+- The primary was at fault too: values were cut at 511 bytes, a PTR or SRP change was
+  missing from an IXFR (it now falls back to AXFR), and a transfer during which Valkey
+  failed looked complete (it is now broken off).
+- ZONEMD is not copied: it covers the DNSKEYs, and those are the secondary's own (Add 4).
+- One record can have 4096 bytes of rdata, an RRset about 4 KB (8 KB of hex). An answer
+  still has to fit in 4096 bytes, so a signed TXT ends at about 3800. An RRset that is too
+  long is left out, logged and counted; the rest of the zone is transferred.
+- `certd` reads the raw form of a CAA record.
 
 ---
 

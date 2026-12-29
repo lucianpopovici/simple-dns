@@ -969,11 +969,16 @@ SERVFAIL, writes nothing and makes no keys; `eppd` answers 2400, `apid` 503, and
 does not renew. A daemon that is *started* can only tell if `DNS_STORE_ID` is set.
 `make check-store-lost`.
 
-#### CSA-PROTO-007 — A secondary drops record types and cuts long TXT records  [High] [Open]
+#### CSA-PROTO-007 — A secondary drops record types and cuts long TXT records  [High] [Fixed 2026-12-29]
 
-A `dnsd` secondary stores A, AAAA, NS, CNAME, DNAME, MX, TXT and SRV and drops the rest
-without a log line: CAA, PTR, TLSA and SSHFP were denied in the test. Of a TXT record it
-keeps the first 255 bytes. `CLAUDE-ha-dr.md` Fix 3.
+A `dnsd` secondary stored A, AAAA, NS, CNAME, DNAME, MX, TXT and SRV and dropped the rest
+without a log line: CAA, PTR, TLSA and SSHFP were denied. Of a TXT record it kept the
+first 255 bytes, of several MX, TXT or SRV records at one name only the last. As a
+primary, `dnsd` cut any value at 511 bytes, left SRP registrations out of an AXFR and PTR
+and SRP changes out of an IXFR, and sent a transfer as complete when Valkey failed in the
+middle of it. Its ZONEMD did not cover NS, DS and CSYNC, so it did not verify. All
+records are now sent and stored whole; what cannot be stored is logged and counted
+(`dns_xfr_skipped_records`). `make check-xfr-types`.
 
 #### CSA-WEB-003 — The dashboard shows private keys and secrets, and can turn a serial back  [Medium] [Fixed 2026-12-29]
 

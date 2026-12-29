@@ -772,6 +772,11 @@ __attribute__((warn_unused_result)) int
 vkc_batch_commit(vkc_batch_t *b, vkc_conn_t *c, const char *host, int port, const char *pass);
 void vkc_batch_free(vkc_batch_t *b);
 
+/* "ttl|\#|<hex>|<hex>..." holds any records of any type, as rdata in hex. A secondary
+ * uses it for what the format of the type cannot express: a second MX, a TXT of several
+ * short strings, an SvcParam that this version does not know (CSA-PROTO-007). */
+#define STORED_RAW "\\#|"
+
 /* store:id (CSA-KEY-002): random, written once by dnsd, the same for as long as the data
  * is the same. A Valkey that came back empty, or is another one, is recognised by it. */
 #define VKC_STORE_KEY "store:id"
@@ -859,7 +864,8 @@ void *keyspace_watch_loop(void *arg);
  * major.minor: a major bump is a breaking change (incompatible — fail closed); a
  * minor bump is additive (compatible — warn). */
 #define SCHEMA_VERSION_MAJOR 1
-#define SCHEMA_VERSION_MINOR 3 /* 1.1: zidx:<zone>; 1.2: policy:*; 1.3: store:id (additive) */
+#define SCHEMA_VERSION_MINOR                                                                       \
+    3 /* 1.1: zidx:<zone>; 1.2: policy:*; 1.3: store:id, raw values (additive) */
 #define SCHEMA_VERSION_STR "1.3"
 /* Major 2 is major 1 with secrets that may be sealed (secret.h). It exists to stop
  * daemons that cannot open them; the minors are shared. Only an operator switches

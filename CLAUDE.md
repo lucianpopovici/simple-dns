@@ -677,6 +677,11 @@ The Valkey bus is a **versioned contract**, not an ad-hoc set of strings
   | Simple, stable scalars | **pipe** `a\|b\|c` (unchanged) | `config:*`, `ddns:A`/`AAAA` (`ttl\|ip`), SOA timers, `zone_table:*` scalars |
   | Complex / extensible | **versioned TLV** (`tlv_*`, see `dns_wire.h`) | SVCB/HTTPS SvcParams, NAPTR, ZONEMD, ENUM rules, EPP objects — everything ADR-003 keeps off the fragile `\|` delimiter |
 
+  **Raw form, any type:** `ttl|\#|<hex rdata>|<hex rdata>…` (`STORED_RAW`). `dnsd` writes
+  it on a secondary when the form of the type cannot hold exactly what was transferred: a
+  second MX, a TXT of several short strings, an unknown SvcParam. Who reads a `zone:*`
+  value must accept it; in `dnsd`, `stored_each()` is the one reader.
+
   TLV layout: `version(1) { tag(1) len(2,BE) value(len) }*` — bounds-checked,
   fail-closed, readers skip unknown tags. **New complex record types (Phase 2)
   land on TLV, not pipe.** Pipe stays only where a field can never contain `|`

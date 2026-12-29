@@ -52,8 +52,8 @@ reference-only RFCs. Keep this in sync when adding or promoting items.
 | `CLAUDE-apid-http2.md` | apid (+dashboard) | HTTP/2 over TLS, HTTP/1.0 cleartext, public DoH port with `doh_backend` — **done** |
 | `CLAUDE-policy.md` | libpolicy (new), dnsd, resolverd, apid, doh3d, dashboard | Answers filtered by network, ASN, location, person or device — **done 2026-12-28**; not yet run with full-size BGP tables |
 | `CLAUDE-key-custody.md` | libsecret (new), all daemons, tools, dashboard | ADR-006: two key-handling fixes (CSA-KEY-001, CSA-CONC-003), then private keys and shared secrets encrypted in Valkey — **fixes and Adds 1–5 done (2026-12-29); Add 6 (HSM) deferred** |
-| `CLAUDE-ha-dr.md` | dnsd, libdnswire, eppd, apid, certd, tools | ADR-007: three fixes (CSA-DATA-001, CSA-KEY-002, CSA-PROTO-007), then durability, backup and restore, key sync, Sentinel — **specced 2026-12-29**; D1–D6 await the owner |
-| `SECURITY_AUDIT.md` | all | Finding ledger (stable `CSA-*` IDs); last full audit 2026-11-15 @ `b0a6b32`; its 28 findings and all earlier ones are fixed. Open: CSA-DATA-001, CSA-KEY-002, CSA-PROTO-007 (2026-12-29) |
+| `CLAUDE-ha-dr.md` | dnsd, libdnswire, eppd, apid, certd, tools | ADR-007: three fixes (CSA-DATA-001, CSA-KEY-002, CSA-PROTO-007), **done 2026-12-29**, then durability, backup and restore, key sync, Sentinel — Adds 1–6 specced; D1–D6 await the owner |
+| `SECURITY_AUDIT.md` | all | Finding ledger (stable `CSA-*` IDs); last full audit 2026-11-15 @ `b0a6b32`; all findings are fixed, the last ones 2026-12-29 |
 | `CLAUDE-index.md` | (this file) | The map |
 
 ---

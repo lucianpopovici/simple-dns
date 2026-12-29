@@ -456,6 +456,7 @@ typedef struct {
  * Value:      mname|rname|serial|refresh|retry|expire|minimum|axfr_allow|notify_targets[|soa_ttl]
  * ======================================================================= */
 #define MAX_ZONES 16
+#define XFR_SKIP_TYPES 8 /* record types counted that a transfer leaves out */
 
 /* One zone's DNSSEC keys (dnssec:<name>:*) and rollover state, as loaded in one
  * go. Never modified once published in zone_entry_t.keys: a reload builds a new
@@ -516,6 +517,8 @@ typedef struct {
     time_t xfr_next_check;
     /* 1 = the store holds a whole copy of the zone, possibly an old one. Until
      * then a secondary has no answers for it, and must not say so with NXDOMAIN. */
+    uint16_t xfr_skip_type[XFR_SKIP_TYPES]; /* transferred, but not stored */
+    int xfr_skip_n[XFR_SKIP_TYPES];
     atomic_int xfr_loaded;
     char axfr_allow[1024];
     char notify_targets[1024];
@@ -835,7 +838,7 @@ static int g_ddns_auto_ptr = 0;
  * dead workload's name until some unrelated change advanced the serial. The
  * sweeper detects vanished leases and emits the missing replication events
  * (CLAUDE-discovery.md Gap 2). 0 disables it. */
-static int g_ddns_sweep_secs = 30;
+static atomic_int g_ddns_sweep_secs = 30;
 /* RFC 9665 SRP (Service Registration Protocol) — device self-registration via
  * a SIG(0)-authenticated, delete-all-then-add profiled UPDATE. Opt-in
  * (config:srp_enabled), matching the project's "never on by accident"
@@ -854,7 +857,7 @@ static uint32_t g_srp_max_lease = 86400;
 static uint32_t g_srp_max_key_lease = 2592000;
 /* config:srp_sweep_secs — interval of the SRP lease-expiry sweeper (primary
  * only, same silent-Valkey-TTL-expiry problem ddns_sweep_secs solves). */
-static int g_srp_sweep_secs = 60;
+static atomic_int g_srp_sweep_secs = 60;
 /* config:zone_role — "primary" (default) or "secondary". A secondary is a
  * read-only replica: it pulls the zone from a master and must refuse all local
  * writes (UPDATE → NOTAUTH) and never mint its own DNSSEC keys (it would publish
@@ -897,6 +900,8 @@ static _Atomic uint32_t g_lb_counter = 0;
  * buffers silently dropped every address past ~7 (A) / ~17 (AAAA) and could
  * cut the last one in half. */
 #define LB_VAL_MAX (LB_MAX_ADDRS * 40 + 32)
+#define RDATA_MAX 4096                /* longest rdata of one record that is stored or sent */
+#define ZVAL_MAX (2 * RDATA_MAX + 64) /* a zone:* value: at most hex of that, and its TTL */
 
 /* Load-balancing health checks (CLAUDE-loadbalance.md Gap 2). When enabled, a
  * background thread TCP-probes the addresses behind configured names and the
@@ -3312,13 +3317,12 @@ static int upd_commit(upd_t *u, const char *who) {
 /* ADR-004: a compact reply drain for bulk (potentially large-N) transactions
  * like AXFR's per-type GET batch — vkc_reply_t's str[MAX_PEM] (64KB) makes
  * an array of N of them impractical once N reaches the thousands, so this
- * copies each reply into a small fixed LB_VAL_MAX buffer (the same size AXFR's
- * own per-record value buffer already uses) instead. Mirrors
- * vkc_txn_commit's success/failure contract. */
+ * keeps a copy of each string only. Mirrors vkc_txn_commit's success/failure
+ * contract. The caller frees out[i].str, also after a failure. */
 typedef struct {
     int type; /* vkc_reply_t.type: 2=bulk-string, 3=integer, 4=nil, ... */
     long integer;
-    char str[LB_VAL_MAX]; /* a full A/AAAA RRset value (LB_VAL_MAX) */
+    char *str; /* malloc'd, never cut; NULL if not a string */
 } axfr_reply_t;
 
 static int resp_txn_commit_compact(vkc_txn_t *t, axfr_reply_t *out, int n) {
@@ -3344,10 +3348,10 @@ static int resp_txn_commit_compact(vkc_txn_t *t, axfr_reply_t *out, int n) {
         }
         out[i].type = item.type;
         out[i].integer = item.integer;
-        if (item.type == 2)
-            safe_strcpy(out[i].str, item.str, sizeof(out[i].str));
-        else
-            out[i].str[0] = 0;
+        if (item.type == 2 && !(out[i].str = strdup(item.str))) {
+            vkc_drop(t->c); /* the rest of the reply is unread */
+            return 0;
+        }
     }
     return 1;
 }
@@ -6684,7 +6688,7 @@ static int add_compact_denial(uint8_t *resp, int off, int resp_len, const char *
  * header. Previously every member of a multi-RR RRset (multi-address A/AAAA,
  * multi-value NS, two-key DS/CDS, ...) got its own RRSIG, none of which a
  * validator accepts. */
-#define PEND_RD_MAX 600
+#define PEND_RD_MAX 32768 /* all rdata of one RRset; more than a response can hold */
 typedef struct {
     int active;
     char name[256];
@@ -6693,7 +6697,9 @@ typedef struct {
     int *counter;
     int n;
     uint16_t len[RRSET_SIGN_MAX];
-    uint8_t rd[RRSET_SIGN_MAX][PEND_RD_MAX];
+    int at[RRSET_SIGN_MAX]; /* offset in rd */
+    int used;
+    uint8_t rd[PEND_RD_MAX];
 } pending_rrset_t;
 static __thread pending_rrset_t t_pend;
 
@@ -6708,7 +6714,7 @@ static int rrset_flush(uint8_t *resp, int off, int resp_len) {
     int use_next = (t_keys->roll_phase == ROLL_COMMIT && t_keys->zsk_next);
     const uint8_t *rds[RRSET_SIGN_MAX];
     for (int i = 0; i < t_pend.n; i++)
-        rds[i] = t_pend.rd[i];
+        rds[i] = t_pend.rd + t_pend.at[i];
     STAT_INC(g_stat_signed);
     for (int k = 0; k < 2; k++) { /* ECDSA P-256 (alg 13), then Ed25519 (alg 15) */
         EVP_PKEY *zsk;
@@ -6749,9 +6755,9 @@ static int emit_rr(uint8_t *resp, int off, int resp_len, const char *name, uint1
         return off;
     int sign = dnssec_ok && t_zone && t_keys->zsk;
     /* Close the pending RRset unless this RR belongs to it. */
-    if (t_pend.active &&
-        (!sign || t_pend.counter != answers || t_pend.type != type ||
-         !streq_ci(t_pend.name, name) || t_pend.n >= RRSET_SIGN_MAX || rdlen > PEND_RD_MAX))
+    if (t_pend.active && (!sign || t_pend.counter != answers || t_pend.type != type ||
+                          !streq_ci(t_pend.name, name) || t_pend.n >= RRSET_SIGN_MAX ||
+                          t_pend.used + rdlen > PEND_RD_MAX))
         off = rrset_flush(resp, off, resp_len);
     int noff = append_rr(resp, off, resp_len, name, type, DNS_CLASS_IN, ttl, rdata, rdlen);
     if (noff < 0)
@@ -6761,8 +6767,7 @@ static int emit_rr(uint8_t *resp, int off, int resp_len, const char *name, uint1
     if (!sign)
         return off;
     if (rdlen > PEND_RD_MAX) {
-        /* Unreachable today: every rdata buffer the query path passes here
-         * is <= 512 octets. Logged loudly if that ever changes. */
+        /* Unreachable: rdata is at most RDATA_MAX. Logged loudly if that ever changes. */
         dns_log(LOG_WARNING, "[DNSSEC] %u-octet rdata exceeds the RRset buffer — not signed\n",
                 rdlen);
         return off;
@@ -6774,8 +6779,11 @@ static int emit_rr(uint8_t *resp, int off, int resp_len, const char *name, uint1
         t_pend.ttl = ttl;
         t_pend.counter = answers;
         t_pend.n = 0;
+        t_pend.used = 0;
     }
-    memcpy(t_pend.rd[t_pend.n], rdata, rdlen);
+    memcpy(t_pend.rd + t_pend.used, rdata, rdlen);
+    t_pend.at[t_pend.n] = t_pend.used;
+    t_pend.used += rdlen;
     t_pend.len[t_pend.n] = rdlen;
     t_pend.n++;
     return off;
@@ -6785,7 +6793,7 @@ static int emit_rr(uint8_t *resp, int off, int resp_len, const char *name, uint1
  * wire rdata for `type`. `pipe` is mutated (tokenised in place). Returns the
  * rdata length, or -1 if `type` is not value-encoded here or on a conversion
  * error. Shared by the live query path (build_query_resp) and AXFR
- * (axfr_send_runtime) so the per-type encodings can never diverge. A/AAAA are
+ * (zone_each_rr) so the per-type encodings can never diverge. A/AAAA are
  * NOT handled here — they are multi-address and parsed by their callers. */
 static int stored_rdata(uint16_t type, char *pipe, uint8_t *rd, int rdcap) {
     switch (type) {
@@ -6846,7 +6854,7 @@ static int stored_rdata(uint16_t type, char *pipe, uint8_t *rd, int rdcap) {
         }
         case DNS_TYPE_CAA: { /* flags|tag|value */
             uint8_t flags = 0;
-            char tag[64] = "", caaval[256] = "";
+            char tag[64] = "", caaval[RDATA_MAX - 80] = "";
             char *sp15 = NULL;
             char *tok = strtok_r(pipe, "|", &sp15);
             if (tok)
@@ -6858,6 +6866,8 @@ static int stored_rdata(uint16_t type, char *pipe, uint8_t *rd, int rdcap) {
             if (tok)
                 safe_strcpy(caaval, tok, sizeof(caaval));
             int tl = (int) strlen(tag);
+            if (2 + tl + (int) strlen(caaval) > rdcap)
+                return -1;
             rd[0] = flags;
             rd[1] = (uint8_t) tl;
             memcpy(rd + 2, tag, tl);
@@ -6878,6 +6888,8 @@ static int stored_rdata(uint16_t type, char *pipe, uint8_t *rd, int rdcap) {
             tok = strtok_r(NULL, "|", &sp16);
             if (tok)
                 fplen = hex_dec(tok, fp, sizeof(fp));
+            if (fplen < 0)
+                return -1;
             rd[0] = alg;
             rd[1] = fptype;
             memcpy(rd + 2, fp, fplen);
@@ -6885,7 +6897,7 @@ static int stored_rdata(uint16_t type, char *pipe, uint8_t *rd, int rdcap) {
         }
         case DNS_TYPE_TLSA: { /* usage|selector|mtype|data_hex */
             uint8_t usage = 0, sel = 0, mtype = 0;
-            uint8_t data[512] = {0};
+            uint8_t data[RDATA_MAX - 3];
             int dlen = 0;
             char *sp17 = NULL;
             char *tok = strtok_r(pipe, "|", &sp17);
@@ -6900,6 +6912,8 @@ static int stored_rdata(uint16_t type, char *pipe, uint8_t *rd, int rdcap) {
             tok = strtok_r(NULL, "|", &sp17);
             if (tok)
                 dlen = hex_dec(tok, data, sizeof(data));
+            if (dlen < 0 || 3 + dlen > rdcap)
+                return -1;
             rd[0] = usage;
             rd[1] = sel;
             rd[2] = mtype;
@@ -6923,8 +6937,8 @@ static int stored_rdata(uint16_t type, char *pipe, uint8_t *rd, int rdcap) {
                 tok = "";
             /* RFC 7553: priority(2)+weight(2)+target(variable, no length prefix) */
             int tlen = (int) strlen(tok);
-            if (tlen > 255)
-                tlen = 255;
+            if (4 + tlen > rdcap)
+                return -1;
             rd[0] = prio >> 8;
             rd[1] = prio & 0xFF;
             rd[2] = weight >> 8;
@@ -6996,7 +7010,7 @@ static int stored_rdata(uint16_t type, char *pipe, uint8_t *rd, int rdcap) {
         case DNS_TYPE_HTTPS: {
             /* Stored value is hex(TLV) — the ADR-003 structured SvcParams
              * encoding. Decode to the TLV blob, then emit RFC 9460 wire. */
-            uint8_t tlv[512];
+            uint8_t tlv[RDATA_MAX];
             int tl = hex_dec(pipe, tlv, sizeof(tlv));
             if (tl < 0)
                 return -1;
@@ -7031,6 +7045,79 @@ static int stored_rdata(uint16_t type, char *pipe, uint8_t *rd, int rdcap) {
         default:
             return -1;
     }
+}
+
+/* One record of a zone. */
+typedef void (*rr_fn_t)(void *arg, const char *name, uint16_t type, uint32_t ttl, const uint8_t *rd,
+                        uint16_t rdlen);
+
+static int ds_rdata(const char *ent, uint8_t *rd, int rdcap) {
+    int keytag = 0, alg = 0, digtype = 0;
+    char hex[257];
+    if (sscanf(ent, "%d,%d,%d,%256[0-9a-fA-F]", &keytag, &alg, &digtype, hex) != 4 || keytag < 0 ||
+        keytag > 0xFFFF || alg < 0 || alg > 0xFF || digtype < 0 || digtype > 0xFF)
+        return -1;
+    int dl = hex_dec(hex, rd + 4, rdcap - 4);
+    if (dl <= 0)
+        return -1;
+    put16(rd, 0, (uint16_t) keytag);
+    rd[2] = (uint8_t) alg;
+    rd[3] = (uint8_t) digtype;
+    return 4 + dl;
+}
+
+/* Call `fn` for every record in the value `val` of <ns>:<zone>:<type>:<name>, where ns
+ * is "zone", "ddns" or "srp"; a lease gets DDNS_ZONE_TTL. The one place that knows how
+ * many records a value holds, for answers, transfers and ZONEMD alike. `val` is
+ * tokenised in place. Returns the number of records. */
+static int stored_each(const char *ns, uint16_t type, const char *name, char *val, rr_fn_t fn,
+                       void *arg) {
+    uint8_t rd[RDATA_MAX];
+    int n = 0, rl;
+    int lease = !strcmp(ns, "ddns");
+    uint32_t ttl = lease ? DDNS_ZONE_TTL : DEFAULT_TTL;
+    char *v = val, *bar = lease ? NULL : strchr(val, '|');
+    if (bar) {
+        ttl = (uint32_t) strtoul(val, NULL, 10);
+        v = bar + 1;
+    }
+    int raw = strncmp(v, STORED_RAW, sizeof(STORED_RAW) - 1) == 0;
+    int many = raw || type == DNS_TYPE_A || type == DNS_TYPE_AAAA || type == DNS_TYPE_NS ||
+               type == DNS_TYPE_DS;
+    if (raw)
+        v += sizeof(STORED_RAW) - 1;
+    char *sp = NULL;
+    for (char *e = many ? strtok_r(v, "|", &sp) : v; e;
+         e = many ? strtok_r(NULL, "|", &sp) : NULL) {
+        if (raw || (type == DNS_TYPE_TXT && !strcmp(ns, "srp")))
+            rl = hex_dec(e, rd, sizeof(rd));
+        else if (type == DNS_TYPE_A)
+            rl = inet_pton(AF_INET, e, rd) == 1 ? 4 : -1;
+        else if (type == DNS_TYPE_AAAA)
+            rl = inet_pton(AF_INET6, e, rd) == 1 ? 16 : -1;
+        else if (type == DNS_TYPE_NS)
+            rl = name_to_wire(e, rd, sizeof(rd));
+        else if (type == DNS_TYPE_DS)
+            rl = ds_rdata(e, rd, sizeof(rd));
+        else
+            rl = stored_rdata(type, e, rd, sizeof(rd));
+        if (rl <= 0)
+            continue;
+        fn(arg, name, type, ttl, rd, (uint16_t) rl);
+        n++;
+    }
+    return n;
+}
+
+typedef struct {
+    uint8_t *resp;
+    int off, resp_len, dnssec_ok, *count;
+} emit_ctx_t;
+static void emit_stored_cb(void *arg, const char *name, uint16_t type, uint32_t ttl,
+                           const uint8_t *rd, uint16_t rdlen) {
+    emit_ctx_t *c = arg;
+    c->off =
+        emit_rr(c->resp, c->off, c->resp_len, name, type, ttl, rd, rdlen, c->dnssec_ok, c->count);
 }
 
 /* Health-table lookup (CLAUDE-loadbalance.md Gap 2). Returns 1 if `ip` is up
@@ -7132,23 +7219,9 @@ static int emit_addr_rrset(uint8_t *resp, int off, int resp_len, const char *nam
  * apex (an ordinary, signed NS RRset). */
 static int emit_ns_rrset(uint8_t *resp, int off, int resp_len, const char *name, char *val,
                          int dnssec_ok, int *count) {
-    uint32_t ttl = DEFAULT_TTL;
-    char *pipe = strchr(val, '|');
-    if (pipe) {
-        ttl = (uint32_t) atoi(val);
-        pipe++;
-    } else {
-        pipe = val;
-    }
-    char *sp = NULL;
-    for (char *ns = strtok_r(pipe, "|", &sp); ns; ns = strtok_r(NULL, "|", &sp)) {
-        uint8_t rd[300];
-        int rl = name_to_wire(ns, rd, sizeof(rd));
-        if (rl > 0)
-            off = emit_rr(resp, off, resp_len, name, DNS_TYPE_NS, ttl, rd, (uint16_t) rl, dnssec_ok,
-                          count);
-    }
-    return off;
+    emit_ctx_t c = {resp, off, resp_len, dnssec_ok, count};
+    stored_each("zone", DNS_TYPE_NS, name, val, emit_stored_cb, &c);
+    return c.off;
 }
 
 /* Emit a DS RRset for a delegation-cut owner name from a stored
@@ -7165,36 +7238,9 @@ static int emit_ns_rrset(uint8_t *resp, int off, int resp_len, const char *name,
  * other entries may still be valid. */
 static int emit_ds_rrset(uint8_t *resp, int off, int resp_len, const char *name, char *val,
                          int dnssec_ok, int *count) {
-    uint32_t ttl = DEFAULT_TTL;
-    char *pipe = strchr(val, '|');
-    if (pipe) {
-        ttl = (uint32_t) atoi(val);
-        pipe++;
-    } else {
-        pipe = val;
-    }
-    char *sp = NULL;
-    for (char *ent = strtok_r(pipe, "|", &sp); ent; ent = strtok_r(NULL, "|", &sp)) {
-        int keytag = 0, alg = 0, digtype = 0;
-        char hexdigest[257];
-        if (sscanf(ent, "%d,%d,%d,%256[0-9a-fA-F]", &keytag, &alg, &digtype, hexdigest) != 4)
-            continue;
-        if (keytag < 0 || keytag > 0xFFFF || alg < 0 || alg > 0xFF || digtype < 0 || digtype > 0xFF)
-            continue;
-        uint8_t digest[128];
-        int dlen = hex_dec(hexdigest, digest, sizeof(digest));
-        if (dlen <= 0)
-            continue;
-        uint8_t rd[4 + 128];
-        rd[0] = (uint8_t) (keytag >> 8);
-        rd[1] = (uint8_t) (keytag & 0xFF);
-        rd[2] = (uint8_t) alg;
-        rd[3] = (uint8_t) digtype;
-        memcpy(rd + 4, digest, (size_t) dlen);
-        off = emit_rr(resp, off, resp_len, name, DNS_TYPE_DS, ttl, rd, (uint16_t) (4 + dlen),
-                      dnssec_ok, count);
-    }
-    return off;
+    emit_ctx_t c = {resp, off, resp_len, dnssec_ok, count};
+    stored_each("zone", DNS_TYPE_DS, name, val, emit_stored_cb, &c);
+    return c.off;
 }
 
 /* Add SOA to authority section (RFC 2308 negative caching) */
@@ -8138,7 +8184,7 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
         }
         if (pn > 1)
             vk_prefetch(pk, pn, absent_key, own);
-        char cut[256], cutval[512];
+        char cut[256], cutval[ZVAL_MAX];
         int at_cut = zone_delegation_cut(t_zone, qname, cut, sizeof(cut), cutval, sizeof(cutval));
         if (at_cut && qtype == DNS_TYPE_DS && streq_ci(qname, cut)) {
             char dsval[900], dk[900];
@@ -8159,7 +8205,7 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
             /* emit_ns_rrset tokenises its `val` argument in place (strtok_r),
              * so it must run on a disposable copy — cutval is read again
              * below for the glue loop and must survive intact. */
-            char ns_emit_buf[512];
+            char ns_emit_buf[sizeof(cutval)];
             safe_strcpy(ns_emit_buf, cutval, sizeof(ns_emit_buf));
             off = emit_ns_rrset(resp, off, resp_len, cut, ns_emit_buf, 0 /* unsigned at a cut */,
                                 &auth_count);
@@ -8169,7 +8215,7 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
              * can itself answer for — the only glue eppd's publish pipeline
              * can ever have written, since it only owns zone:<parent>:*. */
             int glue_count = 0;
-            char nslist[512];
+            char nslist[sizeof(cutval)];
             safe_strcpy(nslist, cutval, sizeof(nslist));
             char *gpipe = strchr(nslist, '|');
             char *sp = NULL;
@@ -8396,7 +8442,7 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
      * RRset; below the apex it is a delegation cut, handled non-authoritatively
      * by the referral check earlier in this function (RFC 9471). */
     if (qtype == DNS_TYPE_NS || qtype == DNS_TYPE_ANY) {
-        char val[512], k[768];
+        char val[ZVAL_MAX], k[768];
         zkey(k, sizeof(k), "NS", qname);
         if (vk_get(k, val, sizeof(val))) {
             found = 1;
@@ -8466,7 +8512,7 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
      * (zone:<zone>:PTR:*, "ttl|<target>"). The owning in-addr.arpa / ip6.arpa
      * zone is picked by the same longest-suffix match as any other zone. */
     if (qtype == DNS_TYPE_PTR || qtype == DNS_TYPE_ANY) {
-        char val[512], k[768];
+        char val[ZVAL_MAX], k[768];
         dkey(k, sizeof(k), "PTR", qname);
         if (vk_get(k, val, sizeof(val)) && val[0]) {
             found = 1;
@@ -8483,19 +8529,9 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
         zkey(k, sizeof(k), "PTR", qname);
         if (vk_get(k, val, sizeof(val)) && val[0]) {
             found = 1;
-            uint32_t ttl = DEFAULT_TTL;
-            char *pipe = strchr(val, '|');
-            if (pipe) {
-                ttl = (uint32_t) atoi(val);
-                pipe++;
-            } else {
-                pipe = val;
-            }
-            uint8_t rd[300];
-            int rl = name_to_wire(pipe, rd, sizeof(rd));
-            if (rl > 0)
-                off = emit_rr(resp, off, resp_len, qname, DNS_TYPE_PTR, ttl, rd, (uint16_t) rl,
-                              dnssec_ok, &answers);
+            emit_ctx_t c = {resp, off, resp_len, dnssec_ok, &answers};
+            stored_each("zone", DNS_TYPE_PTR, qname, val, emit_stored_cb, &c);
+            off = c.off;
         }
         /* RFC 9665 SRP Service Discovery: srp:<zone>:PTR:<browse>:<instance> —
          * one key per instance (a shared browse name can have many), unlike
@@ -8584,23 +8620,13 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
                 continue;
             char k[768];
             zkey(k, sizeof(k), type2str(pt), qname);
-            char val[512];
+            char val[ZVAL_MAX];
             if (!vk_get(k, val, sizeof(val)))
                 continue;
             found = 1;
-            uint32_t ttl = DEFAULT_TTL;
-            char *pipe = strchr(val, '|');
-            if (pipe) {
-                ttl = (uint32_t) atoi(val);
-                pipe++;
-            } else
-                pipe = val;
-            uint8_t rd[512];
-            int rl = stored_rdata(pt, pipe, rd, (int) sizeof(rd));
-            if (rl < 0)
-                continue;
-            uint16_t rdlen = (uint16_t) rl;
-            off = emit_rr(resp, off, resp_len, qname, pt, ttl, rd, rdlen, dnssec_ok, &answers);
+            emit_ctx_t c = {resp, off, resp_len, dnssec_ok, &answers};
+            stored_each("zone", pt, qname, val, emit_stored_cb, &c);
+            off = c.off;
             if (any_minimal && answers > 0)
                 goto finish_answer;
         }
@@ -10382,7 +10408,7 @@ static int vk_list_keys_strict(const char *pattern, char ***out) {
 static void axfr_emit_one(int fd, SSL *ssl, uint16_t qid, const char *name, uint16_t type,
                           uint32_t ttl, const uint8_t *rd, uint16_t rdlen, uint8_t mac[64],
                           int *maclen) {
-    uint8_t mb[BUF_SIZE];
+    uint8_t mb[RDATA_MAX + 1024];
     compress_reset();
     memset(mb, 0, 12);
     dns_hdr_t *mh = (dns_hdr_t *) mb;
@@ -10390,8 +10416,11 @@ static void axfr_emit_one(int fd, SSL *ssl, uint16_t qid, const char *name, uint
     mh->flags = htons(DNS_QR | DNS_AA);
     mh->ancount = htons(1);
     int mo = append_rr(mb, 12, sizeof(mb), name, type, DNS_CLASS_IN, ttl, rd, rdlen);
-    if (mo < 0)
+    if (mo < 0) {
+        dns_log(LOG_ERR, "[AXFR] %s %s does not fit in a message and is left out\n", name,
+                type2str(type));
         return;
+    }
     mo = tsig_xfr_sign(mb, mo, sizeof(mb), qid, mac, maclen);
     tcp_send_msg(fd, ssl, mb, mo);
 }
@@ -10422,6 +10451,7 @@ typedef struct {
 } zmd_rr_t;
 
 #define ZMD_MAX_RR 200000
+#define ZMD_CANON_MAX (RDATA_MAX + 256)
 
 /* Canonicalize one RR and append it to the growable collection. Returns 0 on
  * success, -1 on error (encoding failure / overflow / OOM). */
@@ -10429,7 +10459,7 @@ static int zmd_add(zmd_rr_t **arr, int *n, int *cap, const char *owner, uint16_t
                    const uint8_t *rdata, int rdlen) {
     if (*n >= ZMD_MAX_RR)
         return -1;
-    uint8_t canon[CANON_RR_MAX];
+    uint8_t canon[ZMD_CANON_MAX];
     int clen = canon_rdata(rdata, rdlen, 0, rdlen, type, canon, (int) sizeof(canon));
     if (clen < 0)
         return -1;
@@ -10496,18 +10526,79 @@ static int zmd_cmp(const void *pa, const void *pb) {
     return a->rdatalen - b->rdatalen;
 }
 
-/* Enumerate one ddns/zone A or AAAA stored value (ttl|ip|ip… or a bare ip) into
- * per-address RRs. Mirrors axfr_send_runtime's A/AAAA handling. */
-static void zmd_add_addr(zmd_rr_t **arr, int *n, int *cap, const char *owner, uint16_t type,
-                         uint32_t ttl, char *iplist) {
-    const int af = (type == DNS_TYPE_AAAA) ? AF_INET6 : AF_INET;
-    const int alen = (type == DNS_TYPE_AAAA) ? 16 : 4;
-    char *sp = NULL;
-    for (char *ip = strtok_r(iplist, "|", &sp); ip; ip = strtok_r(NULL, "|", &sp)) {
-        uint8_t rd[16];
-        if (inet_pton(af, ip, rd) == 1)
-            zmd_add(arr, n, cap, owner, type, ttl, rd, alen);
+/* Call `fn` for every record of `zname` in Valkey: zone:*, the ddns:* leases and the
+ * srp:* registrations, all with TTLs that do not change from one call to the next.
+ * Transfers and ZONEMD both use it, so that the digest covers what is sent. Returns 0,
+ * or -1 if Valkey failed: then records are missing. */
+static int zone_each_rr(const char *zname, rr_fn_t fn, void *arg) {
+    const int nt = (int) (sizeof(k_served_types) / sizeof(k_served_types[0]));
+    int rc = 0;
+    for (int ti = 0; ti <= nt && rc == 0; ti++) {
+        /* one more than the table: service enumeration, srp:<zone>:PTR:<name>:<instance> */
+        const char *ns = ti < nt ? k_served_types[ti].ns : "srp";
+        const uint16_t type = ti < nt ? k_served_types[ti].type : DNS_TYPE_PTR;
+        char prefix[768], pat[800];
+        int pl = snprintf(prefix, sizeof(prefix), "%s:%s:%s:", ns, zname, type2str(type));
+        snprintf(pat, sizeof(pat), "%s*", prefix);
+        char **keys = NULL;
+        int nk = vk_list_keys_strict(pat, &keys);
+        if (nk < 0) {
+            rc = -1;
+            break;
+        }
+        /* ADR-004: the values of one type come from one transaction, so that a
+         * concurrent UPDATE cannot make them straddle two states of the zone. */
+        axfr_reply_t *replies = calloc(nk > 0 ? (size_t) nk : 1, sizeof(*replies));
+        int fetched = nk == 0;
+        if (replies && nk > 0) {
+            pthread_mutex_lock(&g_vk_mutex);
+            if (valkey_ensure(&vk) >= 0) {
+                vkc_txn_t t;
+                vkc_txn_begin(&t, &vk);
+                for (int i = 0; i < nk; i++)
+                    vkc_txn_queue(&t, 2, "GET", keys[i]);
+                fetched = resp_txn_commit_compact(&t, replies, nk);
+            }
+            pthread_mutex_unlock(&g_vk_mutex);
+        }
+        if (!replies || !fetched)
+            rc = -1;
+        for (int i = 0; i < nk; i++) {
+            char *name = keys[i] + pl; /* strip "ns:zname:TYPE:" */
+            char *val = replies ? replies[i].str : NULL;
+            if (rc == 0 && val && val[0]) {
+                char *inst = ti == nt ? strchr(name, ':') : NULL;
+                uint8_t rd[300];
+                int rl;
+                if (ti < nt) {
+                    stored_each(ns, type, name, val, fn, arg);
+                } else if (inst) {
+                    *inst = 0;
+                    if ((rl = name_to_wire(inst + 1, rd, sizeof(rd))) > 0)
+                        fn(arg, name, type, DDNS_ZONE_TTL, rd, (uint16_t) rl);
+                }
+            }
+            free(val);
+            free(keys[i]);
+        }
+        free(replies);
+        free(keys);
     }
+    if (rc < 0)
+        dns_log(LOG_WARNING, "[Zone] %s: cannot read all of it from Valkey\n", zname);
+    return rc;
+}
+
+typedef struct {
+    zmd_rr_t *arr;
+    int n, cap, failed;
+} zmd_ctx_t;
+static void zmd_cb(void *arg, const char *name, uint16_t type, uint32_t ttl, const uint8_t *rd,
+                   uint16_t rdlen) {
+    zmd_ctx_t *c = arg;
+    if (type != DNS_TYPE_ZONEMD && /* not part of its own digest (RFC 8976 §3.3.2) */
+        zmd_add(&c->arr, &c->n, &c->cap, name, type, ttl, rd, rdlen) < 0)
+        c->failed = 1;
 }
 
 /* Compute the SIMPLE/SHA-384 digest of zone `z` at `serial`. Returns the digest
@@ -10577,70 +10668,14 @@ static int zonemd_compute(zone_entry_t *z, uint32_t serial, uint8_t *out_digest)
         }
         zmd_add(&arr, &n, &cap, r->name, r->type, r->ttl, rd, rdlen);
     }
-    /* Provisioned + dynamic records (zone:<z>:* and ddns:<z>:A/AAAA/PTR),
-     * mirroring axfr_send_runtime — but the apex ZONEMD RRset is EXCLUDED from
-     * its own digest (RFC 8976 §3.3.2), so it is omitted from ztypes here. */
-    static const uint16_t ztypes[] = {
-        DNS_TYPE_A,   DNS_TYPE_AAAA,  DNS_TYPE_CNAME, DNS_TYPE_MX,   DNS_TYPE_TXT,   DNS_TYPE_NS,
-        DNS_TYPE_SRV, DNS_TYPE_CAA,   DNS_TYPE_SSHFP, DNS_TYPE_TLSA, DNS_TYPE_DNAME, DNS_TYPE_LOC,
-        DNS_TYPE_URI, DNS_TYPE_NAPTR, DNS_TYPE_PTR,   DNS_TYPE_SVCB, DNS_TYPE_HTTPS,
-    };
-    static const uint16_t dtypes[] = {DNS_TYPE_A, DNS_TYPE_AAAA, DNS_TYPE_PTR};
-    for (int pass = 0; pass < 2; pass++) {
-        const char *ns = (pass == 0) ? "zone" : "ddns";
-        const uint16_t *tt = (pass == 0) ? ztypes : dtypes;
-        int ntypes = (pass == 0) ? (int) (sizeof(ztypes) / sizeof(ztypes[0]))
-                                 : (int) (sizeof(dtypes) / sizeof(dtypes[0]));
-        for (int ti = 0; ti < ntypes; ti++) {
-            uint16_t T = tt[ti];
-            char prefix[768], pat[800];
-            int pl = snprintf(prefix, sizeof(prefix), "%s:%s:%s:", ns, zname, type2str(T));
-            snprintf(pat, sizeof(pat), "%s*", prefix);
-            char **keys = NULL;
-            int nk = vk_list_keys(pat, &keys);
-            for (int i = 0; i < nk; i++) {
-                const char *name = keys[i] + pl;
-                char val[LB_VAL_MAX];
-                if (!vk_get(keys[i], val, sizeof(val)) || !val[0])
-                    continue;
-                if (T == DNS_TYPE_A || T == DNS_TYPE_AAAA) {
-                    if (pass == 1) { /* ddns: bare IP, stable zone TTL */
-                        zmd_add_addr(&arr, &n, &cap, name, T, DDNS_ZONE_TTL, val);
-                    } else { /* zone: ttl|ip|ip|... */
-                        uint32_t ttl = DEFAULT_TTL;
-                        char *pipe = strchr(val, '|');
-                        if (pipe) {
-                            ttl = (uint32_t) atoi(val);
-                            pipe++;
-                        } else {
-                            pipe = val;
-                        }
-                        zmd_add_addr(&arr, &n, &cap, name, T, ttl, pipe);
-                    }
-                } else if (pass == 1) { /* ddns PTR lease: bare target, stable zone TTL */
-                    uint8_t rd[300];
-                    int rl = name_to_wire(val, rd, sizeof(rd));
-                    if (rl > 0)
-                        zmd_add(&arr, &n, &cap, name, T, DDNS_ZONE_TTL, rd, rl);
-                } else { /* rich provisioned types via the shared encoder */
-                    uint32_t ttl = DEFAULT_TTL;
-                    char *pipe = strchr(val, '|');
-                    if (pipe) {
-                        ttl = (uint32_t) atoi(val);
-                        pipe++;
-                    } else {
-                        pipe = val;
-                    }
-                    uint8_t rd[512];
-                    int rl = stored_rdata(T, pipe, rd, (int) sizeof(rd));
-                    if (rl > 0)
-                        zmd_add(&arr, &n, &cap, name, T, ttl, rd, (uint16_t) rl);
-                }
-            }
-            for (int i = 0; i < nk; i++)
-                free(keys[i]);
-            free(keys);
-        }
+    zmd_ctx_t zc = {arr, n, cap, 0};
+    int all = zone_each_rr(zname, zmd_cb, &zc);
+    arr = zc.arr;
+    n = zc.n;
+    cap = zc.cap;
+    if (all < 0 || zc.failed) { /* a digest of a part would be wrong */
+        rc = -1;
+        goto cleanup;
     }
     /* ZSK DNSKEY RRset (ECDSA + Ed25519), TTL 3600 — matches the AXFR. */
     if (z) {
@@ -10744,193 +10779,17 @@ static void zonemd_seed_if_stale(zone_entry_t *z) {
     zonemd_update(z, cur);
 }
 
-/* Append every runtime record of `zname` to an in-progress AXFR: the
- * zone:<zname>:* records (every provisioned type) and the ddns:<zname>:A/AAAA
- * dynamic leases (TTL = DDNS_ZONE_TTL, the same value IXFR and ZONEMD use). These are served
- * locally but were historically omitted from transfers, leaving a secondary with a near-empty zone
- * (CLAUDE-discovery.md Gap 1). Reuses stored_rdata() so the wire encoding matches the live query
- * path exactly. */
-static void axfr_send_runtime(int fd, SSL *ssl, uint16_t qid, const char *zname, uint8_t mac[64],
-                              int *maclen) {
-    typedef struct {
-        const char *ts;
-        uint16_t t;
-    } xtype_t;
-    static const xtype_t ztypes[] = {
-        {"A", DNS_TYPE_A},         {"AAAA", DNS_TYPE_AAAA},   {"CNAME", DNS_TYPE_CNAME},
-        {"MX", DNS_TYPE_MX},       {"TXT", DNS_TYPE_TXT},     {"NS", DNS_TYPE_NS},
-        {"SRV", DNS_TYPE_SRV},     {"CAA", DNS_TYPE_CAA},     {"SSHFP", DNS_TYPE_SSHFP},
-        {"TLSA", DNS_TYPE_TLSA},   {"DNAME", DNS_TYPE_DNAME}, {"LOC", DNS_TYPE_LOC},
-        {"URI", DNS_TYPE_URI},     {"NAPTR", DNS_TYPE_NAPTR}, {"PTR", DNS_TYPE_PTR},
-        {"SVCB", DNS_TYPE_SVCB},   {"HTTPS", DNS_TYPE_HTTPS}, {"ZONEMD", DNS_TYPE_ZONEMD},
-        {"CSYNC", DNS_TYPE_CSYNC}, {"DS", DNS_TYPE_DS},
-    };
-    /* ddns:* leases that transfer: A/AAAA plus auto-PTR reverse records. */
-    static const xtype_t dtypes[] = {
-        {"A", DNS_TYPE_A},
-        {"AAAA", DNS_TYPE_AAAA},
-        {"PTR", DNS_TYPE_PTR},
-    };
-    const int nz = (int) (sizeof(ztypes) / sizeof(ztypes[0]));
-    const int nd = (int) (sizeof(dtypes) / sizeof(dtypes[0]));
-    for (int pass = 0; pass < 2; pass++) {
-        const char *ns = (pass == 0) ? "zone" : "ddns";
-        const xtype_t *tt = (pass == 0) ? ztypes : dtypes;
-        const int ntypes = (pass == 0) ? nz : nd;
-        for (int ti = 0; ti < ntypes; ti++) {
-            char prefix[768], pat[800];
-            int pl = snprintf(prefix, sizeof(prefix), "%s:%s:%s:", ns, zname, tt[ti].ts);
-            snprintf(pat, sizeof(pat), "%s*", prefix);
-            char **keys = NULL;
-            int nk = vk_list_keys(pat, &keys); /* SCAN discovery — racy, matches today */
-            if (nk <= 0) {
-                free(keys);
-                continue;
-            }
-            /* ADR-004: fetch this type's values inside ONE MULTI/EXEC
-             * transaction, so every key
-             * of this type reflects one consistent Valkey instant — a
-             * concurrent UPDATE can no longer make this type's transfer
-             * straddle two different zone states. Compact reply buffers
-             * (axfr_reply_t, 768B) rather than an array of full vkc_reply_t
-             * (64KB each) — this type can have thousands of keys. */
-            int per_key = 1; /* GET only: ddns leases carry DDNS_ZONE_TTL */
-            axfr_reply_t *replies = calloc((size_t) nk * (size_t) per_key, sizeof(*replies));
-            int fetched = 0;
-            if (replies) {
-                pthread_mutex_lock(&g_vk_mutex);
-                if (valkey_ensure(&vk) >= 0) {
-                    vkc_txn_t t;
-                    vkc_txn_begin(&t, &vk);
-                    for (int i = 0; i < nk; i++) {
-                        vkc_txn_queue(&t, 2, "GET", keys[i]);
-                    }
-                    fetched = resp_txn_commit_compact(&t, replies, nk * per_key);
-                }
-                pthread_mutex_unlock(&g_vk_mutex);
-            }
-            if (!fetched) {
-                dns_log(LOG_WARNING,
-                        "[AXFR] %s: %s:%s fetch transaction failed — skipping this type\n", zname,
-                        ns, tt[ti].ts);
-                free(replies);
-                for (int i = 0; i < nk; i++)
-                    free(keys[i]);
-                free(keys);
-                continue;
-            }
-            for (int i = 0; i < nk; i++) {
-                const char *name = keys[i] + pl; /* strip "ns:zname:TYPE:" */
-                axfr_reply_t *vr = &replies[i * per_key];
-                if (vr->type != 2 || !vr->str[0])
-                    continue;
-                char val[LB_VAL_MAX];
-                safe_strcpy(val, vr->str, sizeof(val));
-                uint16_t T = tt[ti].t;
-                if (T == DNS_TYPE_A || T == DNS_TYPE_AAAA) {
-                    const int af = (T == DNS_TYPE_AAAA) ? AF_INET6 : AF_INET;
-                    const uint16_t alen = (T == DNS_TYPE_AAAA) ? 16 : 4;
-                    if (pass == 1) { /* ddns: bare IP, stable zone TTL (as IXFR) */
-                        uint8_t rd[16];
-                        if (inet_pton(af, val, rd) == 1)
-                            axfr_emit_one(fd, ssl, qid, name, T, DDNS_ZONE_TTL, rd, alen, mac,
-                                          maclen);
-                    } else { /* zone: ttl|ip|ip|... */
-                        uint32_t ttl = DEFAULT_TTL;
-                        char *pipe = strchr(val, '|');
-                        if (pipe) {
-                            ttl = (uint32_t) atoi(val);
-                            pipe++;
-                        } else {
-                            pipe = val;
-                        }
-                        char *sp = NULL;
-                        for (char *ip = strtok_r(pipe, "|", &sp); ip;
-                             ip = strtok_r(NULL, "|", &sp)) {
-                            uint8_t rd[16];
-                            if (inet_pton(af, ip, rd) == 1)
-                                axfr_emit_one(fd, ssl, qid, name, T, ttl, rd, alen, mac, maclen);
-                        }
-                    }
-                } else if (pass == 1) { /* ddns PTR lease: bare target, stable zone TTL */
-                    uint8_t rd[300];
-                    int rl = name_to_wire(val, rd, sizeof(rd));
-                    if (rl > 0)
-                        axfr_emit_one(fd, ssl, qid, name, T, DDNS_ZONE_TTL, rd, (uint16_t) rl, mac,
-                                      maclen);
-                } else if (T == DNS_TYPE_NS) { /* zone: ttl|ns1|ns2|... (P0b: multi-value) */
-                    uint32_t ttl = DEFAULT_TTL;
-                    char *pipe = strchr(val, '|');
-                    if (pipe) {
-                        ttl = (uint32_t) atoi(val);
-                        pipe++;
-                    } else {
-                        pipe = val;
-                    }
-                    char *sp = NULL;
-                    for (char *nsname = strtok_r(pipe, "|", &sp); nsname;
-                         nsname = strtok_r(NULL, "|", &sp)) {
-                        uint8_t rd[300];
-                        int rl = name_to_wire(nsname, rd, sizeof(rd));
-                        if (rl > 0)
-                            axfr_emit_one(fd, ssl, qid, name, T, ttl, rd, (uint16_t) rl, mac,
-                                          maclen);
-                    }
-                } else if (T == DNS_TYPE_DS) { /* zone: ttl|keytag,alg,digtype,hex|... (RFC 5910,
-                                                   eppd-written child delegation DS) */
-                    uint32_t ttl = DEFAULT_TTL;
-                    char *pipe = strchr(val, '|');
-                    if (pipe) {
-                        ttl = (uint32_t) atoi(val);
-                        pipe++;
-                    } else {
-                        pipe = val;
-                    }
-                    char *sp = NULL;
-                    for (char *ent = strtok_r(pipe, "|", &sp); ent;
-                         ent = strtok_r(NULL, "|", &sp)) {
-                        int keytag = 0, alg = 0, digtype = 0;
-                        char hexdigest[257];
-                        if (sscanf(ent, "%d,%d,%d,%256[0-9a-fA-F]", &keytag, &alg, &digtype,
-                                   hexdigest) != 4)
-                            continue;
-                        if (keytag < 0 || keytag > 0xFFFF || alg < 0 || alg > 0xFF || digtype < 0 ||
-                            digtype > 0xFF)
-                            continue;
-                        uint8_t digest[128];
-                        int dlen = hex_dec(hexdigest, digest, sizeof(digest));
-                        if (dlen <= 0)
-                            continue;
-                        uint8_t rd[4 + 128];
-                        rd[0] = (uint8_t) (keytag >> 8);
-                        rd[1] = (uint8_t) (keytag & 0xFF);
-                        rd[2] = (uint8_t) alg;
-                        rd[3] = (uint8_t) digtype;
-                        memcpy(rd + 4, digest, (size_t) dlen);
-                        axfr_emit_one(fd, ssl, qid, name, T, ttl, rd, (uint16_t) (4 + dlen), mac,
-                                      maclen);
-                    }
-                } else { /* rich provisioned types via the shared encoder */
-                    uint32_t ttl = DEFAULT_TTL;
-                    char *pipe = strchr(val, '|');
-                    if (pipe) {
-                        ttl = (uint32_t) atoi(val);
-                        pipe++;
-                    } else {
-                        pipe = val;
-                    }
-                    uint8_t rd[512];
-                    int rl = stored_rdata(T, pipe, rd, (int) sizeof(rd));
-                    if (rl > 0)
-                        axfr_emit_one(fd, ssl, qid, name, T, ttl, rd, (uint16_t) rl, mac, maclen);
-                }
-            }
-            free(replies);
-            for (int i = 0; i < nk; i++)
-                free(keys[i]);
-            free(keys);
-        }
-    }
+typedef struct {
+    int fd;
+    SSL *ssl;
+    uint16_t qid;
+    uint8_t *mac;
+    int *maclen;
+} axfr_ctx_t;
+static void axfr_emit_cb(void *arg, const char *name, uint16_t type, uint32_t ttl,
+                         const uint8_t *rd, uint16_t rdlen) {
+    axfr_ctx_t *c = arg;
+    axfr_emit_one(c->fd, c->ssl, c->qid, name, type, ttl, rd, rdlen, c->mac, c->maclen);
 }
 
 /* ==========================================================================
@@ -10946,21 +10805,16 @@ static void axfr_send_runtime(int fd, SSL *ssl, uint16_t qid, const char *zname,
 #define XFR_MAX_RECORDS 50000
 #define XFR_MAX_DIFFS 8192 /* cap on incremental (IXFR) changes applied in one pull */
 
-typedef struct {
-    char name[256];
-    uint16_t type;
-    uint32_t ttl;
-    char val[600]; /* store value; for A/AAAA the bare address (grouped on apply) */
-} xfr_rec_t;
-
-/* One change from an incremental (IXFR) response: op 'A' = add, 'D' = delete. */
+/* One received record, or one change of an incremental response: op 'A' = add, 'D' =
+ * delete. rd is malloc'd, uncompressed, with names in lower case (canon_rdata). */
 typedef struct {
     char op;
     char name[256];
     uint16_t type;
     uint32_t ttl;
-    char val[600];
-} xfr_diff_t;
+    uint16_t rdlen;
+    uint8_t *rd;
+} xfr_rec_t;
 
 /* Read exactly n bytes from a plain fd or an SSL conn. 0 on success, -1 else. */
 static int xfr_read_full(int fd, SSL *ssl, uint8_t *buf, int n) {
@@ -10975,62 +10829,220 @@ static int xfr_read_full(int fd, SSL *ssl, uint8_t *buf, int n) {
     return 0;
 }
 
-/* Convert a received RR's wire rdata to its store-string for `type`. Returns 0
- * (val filled) on success, -1 if the type is not replicated into zone:* (skip).
- * For A/AAAA, val is the bare address; apply groups them into ttl|ip|ip. */
-static int xfr_rdata_to_store(const uint8_t *pkt, int plen, uint16_t type, int rdoff, int rdlen,
-                              char *val, int valcap) {
+/* Is a transferred record of this type kept? Every zone:* type that is served is, except
+ * ZONEMD: it covers the DNSKEYs, and a secondary signs with its own, so it computes its
+ * own digest too (config:zonemd). */
+static int xfr_type_kept(uint16_t type) {
+    for (size_t i = 0; i < sizeof(k_served_types) / sizeof(k_served_types[0]); i++)
+        if (k_served_types[i].type == type && !strcmp(k_served_types[i].ns, "zone"))
+            return type != DNS_TYPE_ZONEMD;
+    return 0;
+}
+/* Is it no loss if it is not kept? This server makes these itself. */
+static int xfr_type_own(uint16_t type) {
+    return type == DNS_TYPE_SOA || type == DNS_TYPE_RRSIG || type == DNS_TYPE_NSEC ||
+           type == DNS_TYPE_NSEC3 || type == DNS_TYPE_NSEC3PARAM || type == DNS_TYPE_DNSKEY ||
+           type == DNS_TYPE_CDS || type == DNS_TYPE_CDNSKEY || type == DNS_TYPE_ZONEMD;
+}
+
+/* The records of one RRset. */
+typedef struct {
+    uint32_t ttl;
+    int n, cap, failed;
+    struct {
+        uint8_t *rd;
+        uint16_t len;
+    } *r;
+} xfr_set_t;
+
+static int xfr_set_find(const xfr_set_t *t, const uint8_t *rd, uint16_t len) {
+    for (int i = 0; i < t->n; i++)
+        if (t->r[i].len == len && memcmp(t->r[i].rd, rd, len) == 0)
+            return i;
+    return -1;
+}
+static void xfr_set_add(xfr_set_t *t, const uint8_t *rd, uint16_t len) {
+    if (xfr_set_find(t, rd, len) >= 0)
+        return;
+    if (!t->r || t->n == t->cap) {
+        int nc = t->cap ? t->cap * 2 : 4;
+        void *p = realloc(t->r, (size_t) nc * sizeof(*t->r));
+        if (!p) {
+            t->failed = 1;
+            return;
+        }
+        t->r = p;
+        t->cap = nc;
+    }
+    uint8_t *c = malloc(len ? len : 1);
+    if (!c) {
+        t->failed = 1;
+        return;
+    }
+    memcpy(c, rd, len);
+    t->r[t->n].rd = c;
+    t->r[t->n++].len = len;
+}
+static void xfr_set_del(xfr_set_t *t, const uint8_t *rd, uint16_t len) {
+    int i = xfr_set_find(t, rd, len);
+    if (i < 0 || !t->r)
+        return;
+    free(t->r[i].rd);
+    t->n--;
+    memmove(&t->r[i], &t->r[i + 1], (size_t) (t->n - i) * sizeof(*t->r));
+}
+static void xfr_set_free(xfr_set_t *t) {
+    for (int i = 0; i < t->n; i++)
+        free(t->r[i].rd);
+    free(t->r);
+    memset(t, 0, sizeof(*t));
+}
+/* stored_each(): add what a stored value holds, in the form of xfr_rec_t.rd. */
+static void xfr_set_cb(void *arg, const char *name, uint16_t type, uint32_t ttl, const uint8_t *rd,
+                       uint16_t rdlen) {
+    (void) name;
+    xfr_set_t *t = arg;
+    uint8_t c[RDATA_MAX];
+    int cl = canon_rdata(rd, rdlen, 0, rdlen, type, c, sizeof(c));
+    t->ttl = ttl;
+    if (cl >= 0)
+        xfr_set_add(t, c, (uint16_t) cl);
+}
+
+/* One record in the text form of its type (see stored_rdata), or -1. It may come out
+ * wrong for odd values: the caller reads it back. */
+static int xfr_rdata_text(uint16_t type, const uint8_t *rd, int len, char *out, size_t cap) {
+    char nm[256];
+    int n = -1;
     switch (type) {
         case DNS_TYPE_A:
-            if (rdlen != 4)
-                return -1;
-            snprintf(val, valcap, "%u.%u.%u.%u", pkt[rdoff], pkt[rdoff + 1], pkt[rdoff + 2],
-                     pkt[rdoff + 3]);
-            return 0;
-        case DNS_TYPE_AAAA: {
-            char b[INET6_ADDRSTRLEN];
-            if (rdlen != 16 || !inet_ntop(AF_INET6, pkt + rdoff, b, sizeof(b)))
-                return -1;
-            safe_strcpy(val, b, valcap);
-            return 0;
-        }
+        case DNS_TYPE_AAAA:
+            if (len == (type == DNS_TYPE_A ? 4 : 16) &&
+                inet_ntop(type == DNS_TYPE_A ? AF_INET : AF_INET6, rd, out, (socklen_t) cap))
+                n = (int) strlen(out);
+            break;
         case DNS_TYPE_NS:
         case DNS_TYPE_CNAME:
-        case DNS_TYPE_DNAME: {
-            char tgt[256];
-            if (name_from_wire(pkt, plen, rdoff, tgt, sizeof(tgt)) < 0)
-                return -1;
-            safe_strcpy(val, tgt, valcap);
-            return 0;
-        }
-        case DNS_TYPE_MX: {
-            char tgt[256];
-            if (rdlen < 3 || name_from_wire(pkt, plen, rdoff + 2, tgt, sizeof(tgt)) < 0)
-                return -1;
-            snprintf(val, valcap, "%u|%s", get16(pkt, rdoff), tgt);
-            return 0;
-        }
+        case DNS_TYPE_DNAME:
+        case DNS_TYPE_PTR:
+            if (name_from_wire(rd, len, 0, nm, sizeof(nm)) >= 0)
+                n = snprintf(out, cap, "%s", nm);
+            break;
+        case DNS_TYPE_MX:
+            if (len > 2 && name_from_wire(rd, len, 2, nm, sizeof(nm)) >= 0)
+                n = snprintf(out, cap, "%u|%s", get16(rd, 0), nm);
+            break;
+        case DNS_TYPE_SRV:
+            if (len > 6 && name_from_wire(rd, len, 6, nm, sizeof(nm)) >= 0)
+                n = snprintf(out, cap, "%u|%u|%u|%s", get16(rd, 0), get16(rd, 2), get16(rd, 4), nm);
+            break;
         case DNS_TYPE_TXT: {
-            int sl = (rdlen >= 1) ? pkt[rdoff] : -1;
-            if (sl < 0 || sl > rdlen - 1)
-                return -1;
-            if (sl >= valcap)
-                sl = valcap - 1;
-            memcpy(val, pkt + rdoff + 1, (size_t) sl);
-            val[sl] = 0;
-            return 0;
+            size_t o = 0;
+            for (int p = 0; p < len; p += 1 + rd[p]) {
+                if (p + 1 + rd[p] > len || o + rd[p] >= cap)
+                    return -1;
+                memcpy(out + o, rd + p + 1, rd[p]);
+                o += rd[p];
+            }
+            out[o] = 0;
+            n = (int) o;
+            break;
         }
-        case DNS_TYPE_SRV: {
-            char tgt[256];
-            if (rdlen < 7 || name_from_wire(pkt, plen, rdoff + 6, tgt, sizeof(tgt)) < 0)
+        case DNS_TYPE_CAA:
+            if (len >= 2 && 2 + rd[1] <= len)
+                n = snprintf(out, cap, "%u|%.*s|%.*s", rd[0], rd[1], (const char *) rd + 2,
+                             len - 2 - rd[1], (const char *) rd + 2 + rd[1]);
+            break;
+        case DNS_TYPE_URI:
+            if (len >= 4)
+                n = snprintf(out, cap, "%u|%u|%.*s", get16(rd, 0), get16(rd, 2), len - 4,
+                             (const char *) rd + 4);
+            break;
+        case DNS_TYPE_SSHFP:
+        case DNS_TYPE_TLSA:
+        case DNS_TYPE_DS:
+        case DNS_TYPE_LOC: {
+            int fix = type == DNS_TYPE_LOC     ? 0
+                      : type == DNS_TYPE_SSHFP ? 2
+                      : type == DNS_TYPE_DS    ? 4
+                                               : 3;
+            if (len < fix)
+                break;
+            n = type == DNS_TYPE_SSHFP  ? snprintf(out, cap, "%u|%u|", rd[0], rd[1])
+                : type == DNS_TYPE_TLSA ? snprintf(out, cap, "%u|%u|%u|", rd[0], rd[1], rd[2])
+                : type == DNS_TYPE_DS ? snprintf(out, cap, "%u,%u,%u,", get16(rd, 0), rd[2], rd[3])
+                                      : 0;
+            if ((size_t) n + 2 * (size_t) (len - fix) >= cap)
                 return -1;
-            snprintf(val, valcap, "%u|%u|%u|%s", get16(pkt, rdoff), get16(pkt, rdoff + 2),
-                     get16(pkt, rdoff + 4), tgt);
-            return 0;
+            hex_enc(rd + fix, len - fix, out + n);
+            n += 2 * (len - fix);
+            break;
         }
-        default:
-            return -1; /* SOA/DNSKEY/RRSIG/NSEC/… not replicated into zone:* */
+        case DNS_TYPE_NAPTR: {
+            const char *f[3];
+            int l[3], p = 4;
+            for (int i = 0; i < 3; i++) {
+                if (p >= len || p + 1 + rd[p] > len)
+                    return -1;
+                l[i] = rd[p];
+                f[i] = (const char *) rd + p + 1;
+                p += 1 + rd[p];
+            }
+            if (name_from_wire(rd, len, p, nm, sizeof(nm)) >= 0)
+                n = snprintf(out, cap, "%u|%u|%.*s|%.*s|%.*s|%s", get16(rd, 0), get16(rd, 2), l[0],
+                             f[0], l[1], f[1], l[2], f[2], nm[0] ? nm : ".");
+            break;
+        }
+        default: /* SVCB, HTTPS, CSYNC: raw */
+            break;
     }
+    return n >= 0 && (size_t) n < cap ? n : -1;
+}
+
+/* The value to store for an RRset, malloc'd: the text form if exactly these records can
+ * be read back from it, else the raw one. NULL if it is too long (or out of memory). */
+static char *xfr_set_value(uint16_t type, const xfr_set_t *t) {
+    char *v = malloc(ZVAL_MAX), *copy = NULL;
+    if (!v)
+        return NULL;
+    int many =
+        type == DNS_TYPE_A || type == DNS_TYPE_AAAA || type == DNS_TYPE_NS || type == DNS_TYPE_DS;
+    int o = snprintf(v, ZVAL_MAX, "%u", t->ttl), ok = many || t->n == 1;
+    for (int i = 0; ok && i < t->n; i++) {
+        if (o + 2 >= ZVAL_MAX) {
+            ok = 0;
+            break;
+        }
+        v[o++] = '|';
+        int n = xfr_rdata_text(type, t->r[i].rd, t->r[i].len, v + o, (size_t) (ZVAL_MAX - o));
+        ok = n >= 0;
+        o += n;
+    }
+    if (ok) {
+        xfr_set_t back = {0};
+        copy = strdup(v);
+        if (copy)
+            stored_each("zone", type, "", copy, xfr_set_cb, &back);
+        ok = copy && !back.failed && back.n == t->n && back.ttl == t->ttl;
+        for (int i = 0; ok && i < t->n; i++)
+            ok = xfr_set_find(&back, t->r[i].rd, t->r[i].len) >= 0;
+        free(copy);
+        xfr_set_free(&back);
+    }
+    if (ok)
+        return v;
+    o = snprintf(v, ZVAL_MAX, "%u|" STORED_RAW, t->ttl);
+    for (int i = 0; i < t->n; i++) {
+        if (o + 2 * t->r[i].len + 2 >= ZVAL_MAX) {
+            free(v);
+            return NULL;
+        }
+        if (i)
+            v[o++] = '|';
+        hex_enc(t->r[i].rd, t->r[i].len, v + o);
+        o += 2 * t->r[i].len;
+    }
+    return v;
 }
 
 /* Take `serial` as the one `zone` is served with. */
@@ -11059,11 +11071,12 @@ static int xfr_mark(const char *zone, const char *val) {
     return vk_set(key, val, 0);
 }
 
-/* 1 if the store holds exactly what the master had at `serial`. */
+/* 1 if the store holds exactly what the master had at `serial`. A plain "<serial>" is from
+ * a dnsd that dropped records (CSA-PROTO-007): loaded, but all of it is needed again. */
 static int xfr_holds(const char *zone, uint32_t serial) {
     char key[300], v[32] = "", want[16];
     snprintf(key, sizeof(key), "xfr:%.255s:serial", zone);
-    snprintf(want, sizeof(want), "%u", serial);
+    snprintf(want, sizeof(want), "v2:%u", serial);
     return vk_get3(key, v, sizeof(v)) == 1 && strcmp(v, want) == 0;
 }
 
@@ -11076,10 +11089,11 @@ static int xfr_store_loaded(const char *zone) {
     int rc = vk_get3(key, v, sizeof(v));
     if (rc < 0)
         return -1;
-    if (rc == 1 && isdigit((unsigned char) v[0]))
+    if (rc == 1 && (isdigit((unsigned char) v[0]) || strncmp(v, "v2:", 3) == 0))
         return 1;
     if (rc == 1 && strcmp(v, "loading") == 0)
         return 0;
+    /* what a dnsd from before the marker kept; TLSA can be one of its own */
     static const char *const types[] = {"A", "AAAA", "NS", "CNAME", "DNAME", "MX", "TXT", "SRV"};
     char pat[300], **keys = NULL;
     int found = 0;
@@ -11116,10 +11130,11 @@ static int xfr_is_loaded(const char *zone) {
 
 /* The transfer is stored: adopt the master's serial (never one of our own). */
 static int xfr_commit(const char *zone, uint32_t serial) {
-    char key[600], buf[16];
+    char key[600], buf[16], mark[20];
     zone_serial_key(zone, key, sizeof(key));
     snprintf(buf, sizeof(buf), "%u", serial);
-    if (!vk_set(key, buf, 0) || !xfr_mark(zone, buf))
+    snprintf(mark, sizeof(mark), "v2:%u", serial);
+    if (!vk_set(key, buf, 0) || !xfr_mark(zone, mark))
         return 0;
     xfr_note_serial(zone, serial);
     xfr_set_loaded(zone);
@@ -11130,46 +11145,68 @@ static int xfr_key_cmp(const void *a, const void *b) {
     return strcmp(*(char *const *) a, *(char *const *) b);
 }
 
-/* Replace zone:<zone>:* with the transferred RRset (grouping A/AAAA by owner),
- * then adopt the master's serial. Called only on a complete transfer. The new
- * records are written before the ones that are gone are deleted: queries are
- * answered meanwhile, and a name in both copies must not seem absent. Returns 0
- * if Valkey failed: the next pull is then a full one. */
-static int xfr_apply(const char *zone, xfr_rec_t *recs, int n, uint32_t serial) {
+/* Records of the primary that this secondary does not have, per type. */
+typedef struct {
+    uint16_t type;
+    int n;
+} xfr_skip_t;
+static void xfr_skip(xfr_skip_t *sk, uint16_t type, int n) {
+    for (int i = 0; i < XFR_SKIP_TYPES; i++) {
+        if (sk[i].type && sk[i].type != type)
+            continue;
+        sk[i].type = type;
+        sk[i].n = sk[i].n + n > 0 ? sk[i].n + n : 0;
+        return;
+    }
+}
+
+static int xfr_rec_cmp(const void *a, const void *b) {
+    const xfr_rec_t *x = a, *y = b;
+    int c = strcasecmp(x->name, y->name);
+    if (c)
+        return c;
+    if (x->type != y->type)
+        return x->type < y->type ? -1 : 1;
+    return 0;
+}
+
+/* Replace zone:<zone>:* with the transferred records, then adopt the master's serial.
+ * Called only on a complete transfer. The new records are written before the ones that
+ * are gone are deleted: queries are answered meanwhile, and a name in both copies must
+ * not seem absent. Returns 0 if Valkey failed: the next pull is then a full one. */
+static int xfr_apply(const char *zone, xfr_rec_t *recs, int n, uint32_t serial, xfr_skip_t *sk) {
     char pat[768];
     snprintf(pat, sizeof(pat), "zone:%.255s:*", zone);
     char **old = NULL;
     int no = vk_list_keys_strict(pat, &old);
-    char *written = calloc((size_t) (n > 0 ? n : 1), 1);
     char **new = calloc((size_t) (n > 0 ? n : 1), sizeof(*new));
     int nn = 0;
-    int ok =
-        no >= 0 && written && new && xfr_mark(zone, xfr_is_loaded(zone) ? "partial" : "loading");
-    for (int i = 0; ok && i < n; i++) {
-        if (written[i])
-            continue;
-        char key[900], val[1024];
+    int ok = no >= 0 && new && xfr_mark(zone, xfr_is_loaded(zone) ? "partial" : "loading");
+    if (n > 1)
+        qsort(recs, (size_t) n, sizeof(*recs), xfr_rec_cmp);
+    for (int i = 0, end; ok && i < n; i = end) {
+        xfr_set_t t = {.ttl = recs[i].ttl};
+        for (end = i; end < n && xfr_rec_cmp(&recs[i], &recs[end]) == 0; end++) {
+            if (recs[end].ttl < t.ttl)
+                t.ttl = recs[end].ttl;
+            xfr_set_add(&t, recs[end].rd, recs[end].rdlen);
+        }
+        char key[900];
         snprintf(key, sizeof(key), "zone:%.255s:%.16s:%.255s", zone, type2str(recs[i].type),
                  recs[i].name);
-        if (recs[i].type == DNS_TYPE_A || recs[i].type == DNS_TYPE_AAAA ||
-            recs[i].type == DNS_TYPE_NS) { /* P0b: NS grouped like A/AAAA */
-            int off = snprintf(val, sizeof(val), "%u", recs[i].ttl);
-            for (int j = i; j < n; j++) {
-                if (!written[j] && recs[j].type == recs[i].type &&
-                    strcasecmp(recs[j].name, recs[i].name) == 0) {
-                    if (off < (int) sizeof(val) - 1)
-                        off += snprintf(val + off, sizeof(val) - off, "|%s", recs[j].val);
-                    written[j] = 1;
-                }
-            }
+        char *val = t.failed ? NULL : xfr_set_value(recs[i].type, &t);
+        if (t.failed) {
+            ok = 0;
+        } else if (!val) {
+            xfr_skip(sk, recs[i].type, t.n);
         } else {
-            snprintf(val, sizeof(val), "%u|%s", recs[i].ttl, recs[i].val);
-            written[i] = 1;
+            new[nn] = strdup(key);
+            ok = new[nn] && vk_set(key, val, 0);
+            if (new[nn])
+                nn++;
         }
-        new[nn] = strdup(key);
-        ok = new[nn] && vk_set(key, val, 0);
-        if (new[nn])
-            nn++;
+        free(val);
+        xfr_set_free(&t);
     }
     if (ok) {
         qsort(new, (size_t) nn, sizeof(*new), xfr_key_cmp);
@@ -11183,7 +11220,6 @@ static int xfr_apply(const char *zone, xfr_rec_t *recs, int n, uint32_t serial) 
     for (int i = 0; new && i < nn; i++)
         free(new[i]);
     free(new);
-    free(written);
     return ok && xfr_commit(zone, serial);
 }
 
@@ -11200,76 +11236,75 @@ static uint32_t xfr_get_serial(const char *zone) {
     return s;
 }
 
-/* Apply one incremental (IXFR) change to the local zone:<zone>:* store. A/AAAA
- * and NS (P0b) records are grouped per owner as "ttl|val|val…": an add appends
- * the value (if not already present), a delete removes it (deleting the key
- * when the last value goes). Other types: add overwrites, delete removes the
- * key. */
-static int xfr_apply_one_diff(const char *zone, char op, const char *name, uint16_t type,
-                              uint32_t ttl, const char *val) {
-    char key[900];
-    snprintf(key, sizeof(key), "zone:%.255s:%.16s:%.255s", zone, type2str(type), name);
-    if (type != DNS_TYPE_A && type != DNS_TYPE_AAAA && type != DNS_TYPE_NS) {
-        if (op == 'A') {
-            char v[1024];
-            snprintf(v, sizeof(v), "%u|%s", ttl, val);
-            return vk_set(key, v, 0);
-        }
-        vk_del(key);
-        return 1;
-    }
-    /* A/AAAA/NS: rebuild the grouped "ttl|val|val…" value. NS names can be up
-     * to 255 bytes, wider than an IPv6 text address, so size the slot for the
-     * larger of the two rather than adding a second parallel array. */
-    char cur[1024] = "";
+/* Apply one incremental (IXFR) change: read the RRset, add or remove the record, write
+ * it back (or delete the key with the last one). 0 if Valkey failed. */
+static int xfr_apply_one_diff(const char *zone, const xfr_rec_t *d, xfr_skip_t *sk) {
+    char key[900], cur[ZVAL_MAX] = "";
+    snprintf(key, sizeof(key), "zone:%.255s:%.16s:%.255s", zone, type2str(d->type), d->name);
     if (vk_get3(key, cur, sizeof(cur)) < 0)
         return 0;
-    uint32_t out_ttl = ttl ? ttl : DEFAULT_TTL;
-    char vals[64][256];
-    int nv = 0;
-    if (cur[0]) {
-        char *sp = NULL;
-        char *tok = strtok_r(cur, "|", &sp);
-        if (tok) {
-            out_ttl = (uint32_t) strtoul(tok, NULL, 10); /* first field is the TTL */
-            for (tok = strtok_r(NULL, "|", &sp); tok && nv < 64; tok = strtok_r(NULL, "|", &sp))
-                safe_strcpy(vals[nv++], tok, sizeof(vals[0]));
-        }
+    xfr_set_t t = {.ttl = d->ttl};
+    if (cur[0])
+        stored_each("zone", d->type, d->name, cur, xfr_set_cb, &t);
+    if (d->op == 'A') {
+        t.ttl = d->ttl;
+        xfr_set_add(&t, d->rd, d->rdlen);
+    } else {
+        xfr_set_del(&t, d->rd, d->rdlen);
     }
-    int present = 0;
-    for (int i = 0; i < nv; i++)
-        if (strcasecmp(vals[i], val) == 0) {
-            present = i + 1;
-            break;
-        }
-    if (op == 'A') {
-        if (ttl)
-            out_ttl = ttl;
-        if (!present && nv < 64)
-            safe_strcpy(vals[nv++], val, sizeof(vals[0]));
-    } else if (present) { /* delete: drop the matching value */
-        for (int i = present - 1; i < nv - 1; i++)
-            safe_strcpy(vals[i], vals[i + 1], sizeof(vals[0]));
-        nv--;
+    int ok = !t.failed;
+    char *val = ok && t.n ? xfr_set_value(d->type, &t) : NULL;
+    if (val) {
+        ok = vk_set(key, val, 0);
+    } else if (ok) {
+        if (t.n)
+            xfr_skip(sk, d->type, t.n);
+        if (cur[0])
+            vk_del(key);
     }
-    if (nv == 0) {
-        vk_del(key);
-        return 1;
-    }
-    char v[1024];
-    int off = snprintf(v, sizeof(v), "%u", out_ttl);
-    for (int i = 0; i < nv && off < (int) sizeof(v) - 1; i++)
-        off += snprintf(v + off, sizeof(v) - off, "|%s", vals[i]);
-    return vk_set(key, v, 0);
+    free(val);
+    xfr_set_free(&t);
+    return ok;
 }
 
 /* Apply an ordered list of incremental changes, then adopt the master serial.
  * Returns 0 if Valkey failed: the next pull is then a full one. */
-static int xfr_apply_diffs(const char *zone, xfr_diff_t *d, int n, uint32_t serial) {
+static int xfr_apply_diffs(const char *zone, const xfr_rec_t *d, int n, uint32_t serial,
+                           xfr_skip_t *sk) {
     int ok = xfr_mark(zone, "partial");
     for (int i = 0; ok && i < n; i++)
-        ok = xfr_apply_one_diff(zone, d[i].op, d[i].name, d[i].type, d[i].ttl, d[i].val);
+        ok = xfr_apply_one_diff(zone, &d[i], sk);
     return ok && xfr_commit(zone, serial);
+}
+
+static void xfr_skip_load(const char *zone, xfr_skip_t *sk) {
+    pthread_mutex_lock(&g_zones_mutex);
+    for (int i = 0; i < g_zone_count; i++)
+        for (int k = 0; k < XFR_SKIP_TYPES && strcasecmp(g_zones[i].name, zone) == 0; k++) {
+            sk[k].type = g_zones[i].xfr_skip_type[k];
+            sk[k].n = g_zones[i].xfr_skip_n[k];
+        }
+    pthread_mutex_unlock(&g_zones_mutex);
+}
+
+/* Keep the counts for /metrics, and say in the log what is new in them. */
+static void xfr_skip_report(const char *zone, const xfr_skip_t *sk) {
+    pthread_mutex_lock(&g_zones_mutex);
+    for (int i = 0; i < g_zone_count; i++) {
+        if (strcasecmp(g_zones[i].name, zone) != 0)
+            continue;
+        for (int k = 0; k < XFR_SKIP_TYPES; k++) {
+            if (sk[k].n > 0 &&
+                (g_zones[i].xfr_skip_n[k] != sk[k].n || g_zones[i].xfr_skip_type[k] != sk[k].type))
+                dns_log(LOG_WARNING,
+                        "[XFR] %s: %d %s record(s) of the primary cannot be stored here: this "
+                        "server denies them\n",
+                        zone, sk[k].n, type2str(sk[k].type));
+            g_zones[i].xfr_skip_type[k] = sk[k].type;
+            g_zones[i].xfr_skip_n[k] = sk[k].n;
+        }
+    }
+    pthread_mutex_unlock(&g_zones_mutex);
 }
 
 /* Build a TLS client context for the transfer (server-cert verify against
@@ -11534,8 +11569,8 @@ static int xfr_pull(const char *zone) {
      * an even count begins a deletion section (or is the closing SOA when its
      * serial equals the target), an odd count begins an addition section. */
     xfr_rec_t *recs = malloc(sizeof(xfr_rec_t) * XFR_MAX_RECORDS);
-    xfr_diff_t *diffs = malloc(sizeof(xfr_diff_t) * XFR_MAX_DIFFS);
-    int nrec = 0, ndiff = 0, ok = 0, overflow = 0, up_to_date = 0;
+    xfr_skip_t skipped[XFR_SKIP_TYPES] = {0};
+    int nrec = 0, ok = 0, overflow = 0, up_to_date = 0;
     int soa_count = 0;   /* total SOAs seen */
     int mode = 0;        /* 0 unknown, 1 AXFR-style full, 2 incremental */
     int in_add = 0;      /* current incremental section: 1 = additions, 0 = deletions */
@@ -11544,7 +11579,7 @@ static int xfr_pull(const char *zone) {
     /* TSIG chain state (Gap 4): require verification when a key is configured. */
     int tsig = (g_tsig_secret_len > 0), tsig_fail = 0, last_signed = 0, unsigned_run = 0;
     uint8_t *msg = malloc(65536);
-    if (recs && diffs && msg) {
+    if (recs && msg) {
         while (!done) {
             uint8_t mlb[2];
             if (xfr_read_full(fd, ssl, mlb, 2) != 0)
@@ -11614,32 +11649,38 @@ static int xfr_pull(const char *zone) {
                 }
                 /* Data RR. */
                 if (soa_count == 1 && mode == 0)
-                    mode = 1; /* data right after the opening SOA → full AXFR */
-                char val[600];
-                if (xfr_rdata_to_store(msg, mlen, rtype, rdoff, rdlen, val, sizeof(val)) != 0)
-                    continue; /* unsupported type — skip */
-                if (mode == 2) {
-                    if (ndiff >= XFR_MAX_DIFFS) {
-                        overflow = 1;
-                        goto stream_done;
-                    }
-                    diffs[ndiff].op = in_add ? 'A' : 'D';
-                    safe_strcpy(diffs[ndiff].name, rname, sizeof(diffs[ndiff].name));
-                    diffs[ndiff].type = rtype;
-                    diffs[ndiff].ttl = rttl;
-                    safe_strcpy(diffs[ndiff].val, val, sizeof(diffs[ndiff].val));
-                    ndiff++;
-                } else { /* AXFR full transfer (or still-unknown — treated as full) */
-                    if (nrec >= XFR_MAX_RECORDS) {
-                        overflow = 1;
-                        goto stream_done;
-                    }
-                    safe_strcpy(recs[nrec].name, rname, sizeof(recs[nrec].name));
-                    recs[nrec].type = rtype;
-                    recs[nrec].ttl = rttl;
-                    safe_strcpy(recs[nrec].val, val, sizeof(recs[nrec].val));
-                    nrec++;
+                    mode = 1;               /* data right after the opening SOA → full AXFR */
+                if (mode == 2 && nrec == 0) /* changes to what we have now */
+                    xfr_skip_load(zone, skipped);
+                int sign = mode == 2 && !in_add ? -1 : 1;
+                if (!xfr_type_kept(rtype)) {
+                    if (!xfr_type_own(rtype))
+                        xfr_skip(skipped, rtype, sign);
+                    continue;
                 }
+                if (nrec >= (mode == 2 ? XFR_MAX_DIFFS : XFR_MAX_RECORDS)) {
+                    overflow = 1;
+                    goto stream_done;
+                }
+                uint8_t rd[RDATA_MAX];
+                int rl = canon_rdata(msg, mlen, rdoff, rdlen, rtype, rd, sizeof(rd));
+                if (rl < 0 && rdlen <= RDATA_MAX)
+                    goto stream_done; /* malformed */
+                xfr_rec_t *x = &recs[nrec];
+                if (rl < 0) {
+                    xfr_skip(skipped, rtype, sign);
+                    continue;
+                }
+                x->rd = malloc(rl > 0 ? (size_t) rl : 1);
+                if (!x->rd)
+                    goto stream_done;
+                memcpy(x->rd, rd, (size_t) rl);
+                x->rdlen = (uint16_t) rl;
+                x->op = sign > 0 ? 'A' : 'D';
+                safe_strcpy(x->name, rname, sizeof(x->name));
+                x->type = rtype;
+                x->ttl = rttl;
+                nrec++;
             }
         }
     stream_done:;
@@ -11669,18 +11710,21 @@ static int xfr_pull(const char *zone) {
                 g_primary_host, g_primary_port);
     } else {
         int inc = mode == 2;
-        ok =
-            inc ? xfr_apply_diffs(zone, diffs, ndiff, target) : xfr_apply(zone, recs, nrec, target);
+        ok = inc ? xfr_apply_diffs(zone, recs, nrec, target, skipped)
+                 : xfr_apply(zone, recs, nrec, target, skipped);
+        if (ok)
+            xfr_skip_report(zone, skipped);
         if (ok)
             dns_log(LOG_NOTICE, "[XFR] %s: %s from %s:%d complete — %d %s, serial %u\n", zone,
-                    inc ? "IXFR" : "AXFR", g_primary_host, g_primary_port, inc ? ndiff : nrec,
+                    inc ? "IXFR" : "AXFR", g_primary_host, g_primary_port, nrec,
                     inc ? "changes" : "records", target);
         else
             dns_log(LOG_ERR, "[XFR] %s: cannot store the transfer — will pull all of it again\n",
                     zone);
     }
+    for (int i = 0; i < nrec; i++)
+        free(recs[i].rd);
     free(recs);
-    free(diffs);
     free(msg);
     return ok ? 0 : -1;
 }
@@ -11909,10 +11953,10 @@ static void *axfr_thread(void *arg) {
 
     uint8_t soa_rd[512];
     /* ADR-004: the serial this transfer's envelope claims — compared after
-     * axfr_send_runtime() completes so a concurrent UPDATE landing mid-
+     * zone_each_rr() completes so a concurrent UPDATE landing mid-
      * transfer is at least visible in the log, even though each record
      * TYPE's own fetch is already a consistent snapshot (see
-     * axfr_send_runtime's per-type MULTI/EXEC). */
+     * zone_each_rr's per-type MULTI/EXEC). */
     uint32_t axfr_envelope_serial = zone_serial_now(t_zone);
     int soa_len = build_soa_rdata_serial(soa_rd, sizeof(soa_rd), axfr_envelope_serial);
 
@@ -11929,6 +11973,19 @@ static void *axfr_thread(void *arg) {
         char *entries[IXFR_JOURNAL_MAX];
         int ne = ixfr_journal_fetch(zname, c.ixfr_serial, axfr_envelope_serial, entries,
                                     IXFR_JOURNAL_MAX);
+        for (int ei = 0; ei < ne; ei++) {
+            /* Only address changes can be sent as a difference. A PTR or SRP change
+             * was left out silently, and the secondary took the new serial. */
+            const char *val = entries[ei];
+            struct in6_addr tmp;
+            for (int b = 0; val && b < 4; b++)
+                val = (val = strchr(val, '|')) ? val + 1 : NULL;
+            if (val && (inet_pton(AF_INET, val, &tmp) == 1 || inet_pton(AF_INET6, val, &tmp) == 1))
+                continue;
+            for (int k = 0; k < ne; k++)
+                free(entries[k]);
+            ne = 0;
+        }
         if (ne > 0) {
             uint8_t mb[BUF_SIZE];
             int mo;
@@ -12021,7 +12078,7 @@ static void *axfr_thread(void *arg) {
             STAT_INC(g_stat_axfr);
             goto done;
         }
-        dns_log(LOG_NOTICE, "[IXFR] Serial %u not in journal, falling back to AXFR\n",
+        dns_log(LOG_NOTICE, "[IXFR] Serial %u: no difference to send, falling back to AXFR\n",
                 c.ixfr_serial);
     } else if (c.ixfr && c.ixfr_serial == axfr_envelope_serial) {
         /* Already up to date — send just the current SOA */
@@ -12145,7 +12202,12 @@ static void *axfr_thread(void *arg) {
     /* Send all runtime records (zone:<zone>:* + ddns:<zone>:A/AAAA) — the
      * provisioning / DDNS / discovery data that the static_zone[] loop above
      * does not cover (CLAUDE-discovery.md Gap 1). */
-    axfr_send_runtime(c.fd, c.ssl, c.query_id, zname, axfr_mac, &axfr_mac_len);
+    axfr_ctx_t ac = {c.fd, c.ssl, c.query_id, axfr_mac, &axfr_mac_len};
+    if (zone_each_rr(zname, axfr_emit_cb, &ac) < 0) {
+        /* no closing SOA: the secondary must not take this for the zone */
+        dns_log(LOG_ERR, "[AXFR] %s to %s broken off\n", zname, cip);
+        goto done;
+    }
     uint32_t now_serial = zone_serial_now(t_zone);
     if (now_serial != axfr_envelope_serial)
         dns_log(LOG_WARNING,
@@ -13592,6 +13654,23 @@ static void handle_metrics(int fd) {
                       atomic_load(&g_store_lost));
     if (ln > 0 && (size_t) ln < sizeof(body) - used)
         used += (size_t) ln;
+    ln = snprintf(body + used, sizeof(body) - used,
+                  "# HELP dns_xfr_skipped_records Records of the primary that could not be stored\n"
+                  "# TYPE dns_xfr_skipped_records gauge\n");
+    if (ln > 0 && (size_t) ln < sizeof(body) - used)
+        used += (size_t) ln;
+    pthread_mutex_lock(&g_zones_mutex);
+    for (int i = 0; i < g_zone_count; i++)
+        for (int k = 0; k < XFR_SKIP_TYPES; k++) {
+            if (!g_zones[i].xfr_skip_n[k])
+                continue;
+            ln = snprintf(body + used, sizeof(body) - used,
+                          "dns_xfr_skipped_records{zone=\"%s\",type=\"%s\"} %d\n", g_zones[i].name,
+                          type2str(g_zones[i].xfr_skip_type[k]), g_zones[i].xfr_skip_n[k]);
+            if (ln > 0 && (size_t) ln < sizeof(body) - used)
+                used += (size_t) ln;
+        }
+    pthread_mutex_unlock(&g_zones_mutex);
     pol_live_metrics(body + used, sizeof(body) - used);
     metrics_send(fd, 200, "text/plain; version=0.0.4", body);
 }
