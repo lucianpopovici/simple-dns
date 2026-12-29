@@ -666,6 +666,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: make check-secret-write CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
+      - name: dns-secret — encrypt, rotate, go back
+        if: ${{ !cancelled() }}
+        run: make check-dns-secret CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
       - name: Key reload and rollover vs. query threads (CSA-CONC-003)
         if: ${{ !cancelled() }}
         run: make check-dnssec-reload-race CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB

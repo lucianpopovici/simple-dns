@@ -151,7 +151,7 @@ VERSION_FLAGS := -DBUILD_VERSION='"$(GIT_SHA)"' -DBUILD_DATE='"$(BUILD_DATE)"'
 # Phony targets
 # =============================================================================
 .PHONY: all prod debug clean sign sign-openssl verify install uninstall \
-        check check-cds check-catalog check-scan-equivalence check-axfr-concurrency check-resolverd check-resolverd-cache check-resolverd-cache-race check-resolverd-pog check-resolverd-cookie check-dnssec check-dnssec-live check-dnssec-validate check-ent check-tcp-plain check-resolverd-stress check-resolverd-tsan check-client-identity check-xfr-tsig-required check-xfr-tsig-interop check-zone-serial check-secret-write check-qlog-escape check-sandbox-threads check-resolverd-acl check-resolverd-proxy check-relay-pool check-apid-concurrency check-mdnsd-lookup check-dashboard-csrf check-sidecar-sandbox check-oob-reads check-dashboard-throttle check-notify-secondary check-reload-serial check-reload-tsan check-dnsd-serve-stale check-valkey-reconnect check-rrsig-signer check-dnssec-key-safety check-dnssec-reload-race check-axfr check-ixfr check-ixfr-wrap check-ixfr-client check-xfr-client check-xfr-refresh check-xfr-tsig check-dot-mtls check-ddns-acl check-ddns-sweeper check-notify check-ptr check-role check-sig0 check-update-auth check-srp check-forwarder check-lb check-lb-health check-wire check-conformance check-frag check-negttl check-svcb check-zonemd check-csync check-dnsxl check-rr-rotate check-enum check-enum-provision check-apid-auth check-classless-atomic check-rollover-txn check-txn-atomicity check-2317 check-zoneversion check-xot check-parent-notify check-error-reporting check-id-server check-ari check-acme-challenges check-caa check-star check-dns0x20 check-serve-stale check-aggressive-nsec check-ede check-ddr check-dns64 check-dp check-dso check-doq check-doq-behaviour check-eppd fuzz-wire fuzz-response fuzz-dnsd fuzz-tlv fuzz-doq fuzz-eppd gen-signing-key help ossl-sanity doqd-ossl-sanity apid-deps-sanity check-apid-http2 fuzz-apid-h2 check-policy fuzz-policy check-secret check-secret-live fuzz-secret policy-tools check-policy-store check-sync-policy check-policy-dnsd check-policy-resolverd check-policy-identity check-policy-geo bgp-tools check-bgp-asn check-asnfeedd fuzz-mrt check-doh3 fuzz-doh3 doh3d doh3d_debug doh3d-deps-sanity \
+        check check-cds check-catalog check-scan-equivalence check-axfr-concurrency check-resolverd check-resolverd-cache check-resolverd-cache-race check-resolverd-pog check-resolverd-cookie check-dnssec check-dnssec-live check-dnssec-validate check-ent check-tcp-plain check-resolverd-stress check-resolverd-tsan check-client-identity check-xfr-tsig-required check-xfr-tsig-interop check-zone-serial check-secret-write check-dns-secret check-qlog-escape check-sandbox-threads check-resolverd-acl check-resolverd-proxy check-relay-pool check-apid-concurrency check-mdnsd-lookup check-dashboard-csrf check-sidecar-sandbox check-oob-reads check-dashboard-throttle check-notify-secondary check-reload-serial check-reload-tsan check-dnsd-serve-stale check-valkey-reconnect check-rrsig-signer check-dnssec-key-safety check-dnssec-reload-race check-axfr check-ixfr check-ixfr-wrap check-ixfr-client check-xfr-client check-xfr-refresh check-xfr-tsig check-dot-mtls check-ddns-acl check-ddns-sweeper check-notify check-ptr check-role check-sig0 check-update-auth check-srp check-forwarder check-lb check-lb-health check-wire check-conformance check-frag check-negttl check-svcb check-zonemd check-csync check-dnsxl check-rr-rotate check-enum check-enum-provision check-apid-auth check-classless-atomic check-rollover-txn check-txn-atomicity check-2317 check-zoneversion check-xot check-parent-notify check-error-reporting check-id-server check-ari check-acme-challenges check-caa check-star check-dns0x20 check-serve-stale check-aggressive-nsec check-ede check-ddr check-dns64 check-dp check-dso check-doq check-doq-behaviour check-eppd fuzz-wire fuzz-response fuzz-dnsd fuzz-tlv fuzz-doq fuzz-eppd gen-signing-key help ossl-sanity doqd-ossl-sanity apid-deps-sanity check-apid-http2 fuzz-apid-h2 check-policy fuzz-policy check-secret check-secret-live fuzz-secret policy-tools check-policy-store check-sync-policy check-policy-dnsd check-policy-resolverd check-policy-identity check-policy-geo bgp-tools check-bgp-asn check-asnfeedd fuzz-mrt check-doh3 fuzz-doh3 doh3d doh3d_debug doh3d-deps-sanity \
         certd certd_debug mdnsd mdnsd_debug apid apid_debug resolverd resolverd_debug doqd doqd_debug eppd eppd_debug
 
 # Fail fast, with an actionable message, if the OpenSSL paths are wrong —
@@ -991,7 +991,12 @@ check-secret: tests/test_secret.c $(SECRET_SRC) $(SECRET_HDR) dns_wire.h | ossl-
 	      tests/test_secret.c $(LIBS)
 	./tests/test_secret
 
-# Every daemon reads sealed secrets, and copes with ones it cannot open (Add 2).
+# tools/dns-secret against a running dnsd (Add 4). Starts its own Valkey.
+check-dns-secret: tools/dns-secret $(BIN_DEBUG) tests/test_dns_secret.py tests/dnssec_keys.py
+	@echo "  CHECK  dns-secret: encrypt, rotate and go back under a running dnsd (own Valkey, dnspython)"
+	@python3 -c 'import dns.dnssec, cryptography' 2>/dev/null || { echo "  SKIP  python3 dnspython/cryptography not installed"; exit $(if $(filter 1,$(CHECK_STRICT)),1,0); }; \
+	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_dns_secret.py ./tools/dns-secret ./$(BIN_DEBUG)
+
 # Starts its own Valkey.
 check-secret-write: $(BIN_DEBUG) certd_debug apid_debug eppd_debug mdnsd_debug tests/test_secret_write.py tests/sealing.py tests/dnssec_keys.py
 	@echo "  CHECK  secrets are written sealed on schema 2.x (own Valkey, dnspython, cryptography, h2)"
@@ -1010,6 +1015,7 @@ check-xfr-tsig-interop: $(BIN_DEBUG) tests/test_tsig_xfr.py tests/dnssec_keys.py
 	@python3 -c 'import dns.tsig' 2>/dev/null || { echo "  SKIP  python3 dnspython not installed"; exit $(if $(filter 1,$(CHECK_STRICT)),1,0); }; \
 	 PATH="$$PATH:/usr/sbin" CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_tsig_xfr.py ./$(BIN_DEBUG)
 
+# Every daemon reads sealed secrets, and copes with ones it cannot open (Add 2).
 # Starts its own Valkey. With OpenSSL >= 4.0, SECRET_QUIC="./doqd_debug
 # ./doh3d_debug" adds the QUIC daemons.
 check-secret-live: $(BIN_DEBUG) certd_debug apid_debug eppd_debug mdnsd_debug tests/test_secret_live.py tests/sealing.py tests/dnssec_keys.py
@@ -1032,6 +1038,11 @@ fuzz-policy: fuzz/fuzz_policy.c policy.c policy.h $(WIRE_SRC) $(WIRE_HDR) | ossl
 	      -L$(OSSL_LIB) -lssl -lcrypto -lpthread -Wl,-rpath,$(OSSL_LIB)
 	./fuzz/fuzz_policy fuzz/corpus_policy -max_total_time=60 -max_len=2048 \
 	      -timeout=10 -print_final_stats=1
+
+# Encrypted secrets: keys, switching it on and off, rotation (CLAUDE-key-custody.md Add 4).
+tools/dns-secret: tools/dns_secret.c $(WIRE_SRC) $(WIRE_HDR) | ossl-sanity
+	@echo "  CC [TOOL]  $@"
+	@$(CC) $(CSTD) $(WARN) -O2 $(INCLUDES) -I. -o $@ $(filter %.c,$^) $(LIBS)
 
 # Check a policy, ask it about a client, manage its versions in Valkey.
 tools/policy-test: tools/policy_test.c policy.c policy.h policy_store.c policy_store.h policy_geo.c policy_geo.h $(WIRE_SRC) $(WIRE_HDR) | ossl-sanity
@@ -4292,6 +4303,7 @@ help:
 	@echo "  make check-parent-notify RFC 9859 generalized NOTIFY(CDS/CDNSKEY) to a parent on KSK rollover (needs Valkey + python3)"
 	@echo "  make check-secret       Sealed secrets and the key file (unit test, no Valkey)"
 	@echo "  make check-secret-live  Sealed secrets in every daemon (own Valkey)"
+	@echo "  make check-dns-secret  tools/dns-secret with a running dnsd (own Valkey)"
 	@echo "  make check-secret-write  Secrets written sealed on schema 2.x (own Valkey)"
 	@echo "  make check-zone-serial  Serials move forward; empty secondaries load (own Valkey)"
 	@echo "  make check-xfr-tsig-interop  Signed transfers with dnspython, dig, BIND, Knot, NSD (own Valkey)"

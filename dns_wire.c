@@ -2647,6 +2647,8 @@ static long long vkc_now_ms(void) {
 #define VKC_CONNECT_TIMEOUT_MS 1000
 #define VKC_RECONNECT_BACKOFF_MS 1000
 
+char vkc_client_name[1024] = VKC_CLIENT_NAME;
+
 static int vkc_connect_once(vkc_conn_t *c, const char *host, int port, const char *pass);
 
 /* Wraps the connect with a back-off: after a failure, calls within
@@ -2731,7 +2733,7 @@ static int vkc_connect_once(vkc_conn_t *c, const char *host, int port, const cha
     vkc_cmd(c, &r, 2, "SELECT", "0");
     /* Marks a client that can read sealed secrets: `dns-secret enable` looks for
      * others in CLIENT LIST. A refusal (ACL) does no harm. */
-    vkc_cmd(c, &r, 3, "CLIENT", "SETNAME", VKC_CLIENT_NAME);
+    vkc_cmd(c, &r, 3, "CLIENT", "SETNAME", vkc_client_name);
     return c->fd >= 0 ? 0 : -1;
 }
 

@@ -2172,7 +2172,7 @@ int main(int argc, char **argv) {
     /* est_cacerts is exercised on demand only; reference it so a build with
      * the function unused still compiles clean under -Wall. */
     (void) est_cacerts;
-    if (sec_startup(dns_log) != 0)
+    if (sec_startup("certd", dns_log) != 0)
         return 1;
     valkey_env_load();
     if (schema_gate() != 0)

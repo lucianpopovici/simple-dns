@@ -248,6 +248,26 @@ static void test_classes(void) {
     CHECK(!bad && sec_class_of(NULL) == SEC_NONE, "classes of Valkey keys");
 }
 
+static void test_key_tags(void) {
+    char a[SEC_KEYTAG_MAX], b[SEC_KEYTAG_MAX], s[256], want[256];
+    load("dnssec k2 " K1 "\ndnssec k1 " K2 "\ntls k1 " K3 "\nrequire tls\n");
+    CHECK(sec_key_tag(SEC_DNSSEC, 0, a) && sec_key_tag(SEC_DNSSEC, 1, b) && !strncmp(a, "k2/", 3) &&
+              !strncmp(b, "k1/", 3) && strcmp(a + 3, b + 3) != 0 &&
+              !sec_key_tag(SEC_DNSSEC, 2, s) && !sec_key_tag(SEC_AUTH, 0, s),
+          "key tags in file order");
+    snprintf(want, sizeof(want), "dnssec=%s+%s,!tls=k1/", a, b);
+    sec_key_summary(s, sizeof(s));
+    CHECK(!strncmp(s, want, strlen(want)) && !strstr(s, "0123") && strlen(s) == strlen(want) + 8,
+          "summary: %s", s);
+    sec_key_summary(s, 8);
+    CHECK(strlen(s) < 8, "a short buffer is not overrun");
+    int n = 0;
+    for (; sec_fixed_name(n); n++)
+        if (sec_class_of(sec_fixed_name(n)) == SEC_NONE)
+            break;
+    CHECK(n == 12 && !sec_fixed_name(n) && !sec_fixed_name(-1), "fixed names");
+}
+
 int main(void) {
     if (!mkdtemp(g_dir))
         return 2;
@@ -255,6 +275,7 @@ int main(void) {
     test_classes();
     test_format();
     test_file();
+    test_key_tags();
     rmdir(g_dir);
     printf(fails ? "  %d FAILED\n" : "  OK\n", fails);
     return fails != 0;

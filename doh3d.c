@@ -963,7 +963,7 @@ static SSL *listener_new(SSL_CTX *ctx, int fd) {
 
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
-    if (sec_startup(dns_log) != 0 || startup_config() < 0)
+    if (sec_startup("doh3d", dns_log) != 0 || startup_config() < 0)
         return 1;
     /* Certificate files are read now: the sandbox may hide them. */
     const char *cf = getenv("DOH3D_CERT_PEM");

@@ -429,7 +429,7 @@ UPDATEs must be TSIG-signed (or SIG(0)-signed). Unsigned UPDATEs are refused
 unless the client address is listed in `config:update_unsigned_allow`.
 
 ```bash
-KEY_B64=$(valkey-cli GET config:tsig_secret_b64)
+KEY_B64=$(tools/dns-secret get config:tsig_secret_b64)
 cat > /tmp/k <<EOF
 key "$(valkey-cli GET config:tsig_key_name)" {
   algorithm hmac-sha256;
@@ -493,6 +493,67 @@ query. Subscribers re-subscribe with backoff across a Valkey restart.
 Three sinks run in parallel: stdout/stderr with ISO-8601 timestamps, local
 syslog (level via `config:syslog_*`), and optional remote syslog. Query logs go
 to `config:query_log_path` when set.
+
+### Encrypting private keys and shared secrets
+
+By default Valkey holds private keys and shared secrets in plaintext, and so do its
+dumps, backups and replicas. `tools/dns-secret` encrypts them (AES-256-GCM) with keys
+that stay outside Valkey. This does not protect against someone who can *write* to
+Valkey, nor against a daemon that has been taken over: it has its own keys.
+
+There is one key per class of secret, so that a daemon can be given only what it needs:
+
+| Class | Secrets | Daemons that need it |
+|---|---|---|
+| `dnssec` | zone signing keys | dnsd |
+| `tls` | `cert:current` and other TLS keys | dnsd, certd, apid, doqd, doh3d, eppd, mdnsd |
+| `acme` | ACME account and order keys | certd |
+| `auth` | TSIG, DDNS and cookie secrets | dnsd, apid |
+| `token` | policy token key | dnsd, resolverd, apid, doh3d |
+
+**Switching it on**
+
+1. Upgrade every daemon and tool on every host. Nothing changes yet.
+2. Make the keys, in a directory that only root can read:
+
+   ```bash
+   make tools/dns-secret
+   umask 077
+   for c in dnssec tls acme auth token; do tools/dns-secret keygen $c; done > all.keys
+   grep -E '^(dnssec|tls|auth|token) ' all.keys > dnsd.keys     # and so on, by the table
+   ```
+
+   **Keep a copy of `all.keys` offline, and never next to a Valkey backup.** Without it
+   every encrypted value is lost, the KSK included, and the parent needs a new DS.
+3. Start each daemon with `DNS_SECRETS_FILE` naming its own file (owner root or the
+   user it starts as, mode 0400 or 0600; systemd's `LoadCredential=` works).
+4. `export DNS_SECRETS_FILE=$PWD/all.keys`, then `tools/dns-secret status` and
+   `tools/dns-secret enable`. It changes nothing if a connected daemon is too old or
+   lacks a key, or if a secret cannot be encrypted. A daemon that is not running is not
+   seen: check its key file yourself. If it is interrupted, run it again.
+5. Remove the plaintext that is left: `BGREWRITEAOF` if you use an AOF, `BGSAVE`,
+   `SLOWLOG RESET`, and expire old backups.
+6. Replace what was exposed until now: roll the ZSK and KSK, reissue the certificate,
+   change the TSIG and DDNS secrets (`tools/dns-secret set NAME`, value on standard input).
+7. Optional: add `require dnssec` (or another class) to a key file. That daemon then
+   refuses a plaintext value of the class.
+
+From then on daemons of an older release refuse to start (`schema:version` is 2.x).
+**The dashboard cannot handle encrypted secrets yet**: `enable` stops while it is
+connected. With several Valkey servers, do this on each; servers that copy `dnssec:*`
+from each other need the same `dnssec` key.
+
+**Changing a key.** The order matters: every daemon must be able to read the new key
+before anything is encrypted with it, and `reseal` checks that for connected daemons.
+
+1. `dns-secret keygen CLASS NEWID`; add the line **below** the old one in every file that
+   has the class; restart those daemons.
+2. Move it **above** the old one in every file; restart.
+3. `tools/dns-secret reseal CLASS`; `status` must show no `old key`.
+4. Remove the old line; restart.
+
+**Going back**, also before a downgrade: remove `require` lines, restart, then
+`tools/dns-secret disable`. It writes every secret back in plaintext.
 
 ## Response policy
 

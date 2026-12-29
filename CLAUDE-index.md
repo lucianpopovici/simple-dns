@@ -51,7 +51,7 @@ reference-only RFCs. Keep this in sync when adding or promoting items.
 | `CLAUDE-DoH3.md` | doh3d (new), resolverd, libdnswire, libquicsrv + relay_pool (new) | PROXY v2 in resolverd, DoH over HTTP/3 to resolverd, `dohpath`, DDR — **specced 2026-12-27** |
 | `CLAUDE-apid-http2.md` | apid (+dashboard) | HTTP/2 over TLS, HTTP/1.0 cleartext, public DoH port with `doh_backend` — **done** |
 | `CLAUDE-policy.md` | libpolicy (new), dnsd, resolverd, apid, doh3d, dashboard | Answers filtered by network, ASN, location, person or device — **specced 2026-12-27** |
-| `CLAUDE-key-custody.md` | libsecret (new), all daemons, tools, dashboard | ADR-006: two key-handling fixes (CSA-KEY-001, CSA-CONC-003), then private keys and shared secrets encrypted in Valkey — **fixes and Adds 1–3 done (2026-12-29); the tool and the dashboard are open** |
+| `CLAUDE-key-custody.md` | libsecret (new), all daemons, tools, dashboard | ADR-006: two key-handling fixes (CSA-KEY-001, CSA-CONC-003), then private keys and shared secrets encrypted in Valkey — **fixes and Adds 1–4 done (2026-12-29); the dashboard is open** |
 | `SECURITY_AUDIT.md` | all | Finding ledger (stable `CSA-*` IDs); latest section 2026-11-15 @ `b0a6b32` |
 | `CLAUDE-index.md` | (this file) | The map |
 

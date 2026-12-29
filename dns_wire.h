@@ -668,7 +668,11 @@ int cert_current_split(const char *blob, char *cert_out, size_t cert_sz, char *k
  * cert:current chain read through its own vk_get. The shared version uses
  * the larger size for every caller. */
 #define VKC_BUF 65536
-#define VKC_CLIENT_NAME "simple-dns.sec1" /* CLIENT SETNAME: reads sealed secrets */
+/* CLIENT SETNAME, sent on every connect: this client reads sealed secrets. sec_startup()
+ * appends ":<daemon>:<key ids>" (secret.h), which tools/dns-secret checks before it
+ * seals anything. Written once, before other threads start. */
+#define VKC_CLIENT_NAME "simple-dns.sec1"
+extern char vkc_client_name[1024];
 
 typedef struct {
     int fd;
