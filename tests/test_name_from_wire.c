@@ -188,7 +188,7 @@ int main(void) {
         check(schema_version_check("") == SCHEMA_ABSENT, "empty schema version is ABSENT");
         check(schema_version_check(NULL) == SCHEMA_ABSENT, "NULL schema version is ABSENT");
         check(schema_version_check("1.7") == SCHEMA_MINOR_DIFF, "newer minor warns (MINOR_DIFF)");
-        check(schema_version_check("2.2") == SCHEMA_OK, "2.x (sealed secrets) is accepted");
+        check(schema_version_check("2.3") == SCHEMA_OK, "2.x (sealed secrets) is accepted");
         check(schema_version_check("2.0") == SCHEMA_MINOR_DIFF, "with the minors of 1.x");
         check(schema_version_check("3.0") == SCHEMA_MAJOR_DIFF,
               "major bump fails closed (MAJOR_DIFF)");

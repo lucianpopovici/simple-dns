@@ -960,13 +960,14 @@ transaction, and success is answered only after it. `make check-write-failure`.
 checks could validate it; the stub CA of the tests does not. It is now stored in the
 zone, with a step of its serial, so that secondaries get it. `make check-write-failure`.
 
-#### CSA-KEY-002 — An emptied Valkey becomes a signed denial, and a new KSK  [High] [Open]
+#### CSA-KEY-002 — An emptied Valkey becomes a signed denial, and a new KSK  [High] [Fixed 2026-12-29]
 
-If Valkey loses its data, a running `dnsd` denies every name of its zones, signed, and
-one that is started makes new keys, so the zone is bogus until the parent has a new DS.
-Both reproduced. Restarting a replicated Valkey without persistence is enough. Until it is
-fixed: use an AOF, keep backups, and do not restart `dnsd` on an empty Valkey.
-`CLAUDE-ha-dr.md` Fix 2.
+If Valkey lost its data, a running `dnsd` denied every name of its zones, signed, and one
+that was started made new keys, so the zone was bogus until the parent had a new DS. The
+data now has an id, `store:id`. While it is missing or another one, `dnsd` answers
+SERVFAIL, writes nothing and makes no keys; `eppd` answers 2400, `apid` 503, and `certd`
+does not renew. A daemon that is *started* can only tell if `DNS_STORE_ID` is set.
+`make check-store-lost`.
 
 #### CSA-PROTO-007 — A secondary drops record types and cuts long TXT records  [High] [Open]
 

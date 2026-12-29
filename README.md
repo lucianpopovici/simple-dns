@@ -307,6 +307,17 @@ manual fallback). Valkey connection details come from, in precedence order:
 2. A `dns_server.boot` file in the working directory.
 3. Defaults: `127.0.0.1:6379`, no password.
 
+**Set `DNS_STORE_ID`.** At its first start `dnsd` gives the data in Valkey an id
+(`store:id`) and logs it. With `DNS_STORE_ID` set to it, `dnsd`, `eppd`, `apid` and
+`certd` refuse to start on a Valkey that is empty or another one. Without it, `dnsd`
+takes an empty Valkey for a new installation and makes new DNSSEC keys. (In the boot
+file: `STORE_ID=`.)
+
+If Valkey loses its data while the daemons run, `dnsd` answers SERVFAIL for its zones and
+writes nothing (`dns_store_lost 1` in `/metrics`). Restore the data, `store:id` last, and
+it goes on by itself. Do not restart it before: it still has the keys in memory, for as
+long as it runs.
+
 The full schema is in the `dns_server.c` header comment; the most-edited keys:
 
 | Key | Purpose |

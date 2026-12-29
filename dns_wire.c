@@ -2711,6 +2711,19 @@ void vkc_batch_free(vkc_batch_t *b) {
     memset(b, 0, sizeof(*b));
 }
 
+int vkc_store_check(char want[VKC_STORE_IDLEN], vkc_conn_t *c, const char *host, int port,
+                    const char *pass) {
+    vkc_reply_t r;
+    if (vkc_call_to(c, host, port, pass, 1, &r, 2, "GET", VKC_STORE_KEY) < 0 ||
+        (r.type != 2 && r.type != 4))
+        return -1;
+    if (r.type == 4)
+        return want[0] ? 0 : 1;
+    if (!want[0])
+        safe_strcpy(want, r.str, VKC_STORE_IDLEN);
+    return strcmp(want, r.str) == 0;
+}
+
 /* Bounded copy identical in effect to safe_strcpy, written out longhand here
  * (rather than calling safe_strcpy) because a same-translation-unit call with
  * a small fixed dst against vkc_reply_t's large str[VKC_BUF] triggers a GCC

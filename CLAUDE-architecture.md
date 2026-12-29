@@ -43,7 +43,7 @@ encoding and the compatibility rule.
 ## Context
 
 The decomposition's true API is **not** `libdnswire` — it is the Valkey
-key/value formats. `certd` writes `zone:TXT:_acme-challenge…` and `tls:cert`;
+key/value formats. `certd` writes `zone:<zone>:TXT:_acme-challenge…` and `tls:cert`;
 `eppd` writes `zone:NS/DS/…`; `dnsd` reads them; `resolverd` shares `cache:`.
 Today these are pipe-delimited strings across many namespaces (`config:`,
 `zone:`, `zone_table:`, `ddns:`, `dnssec:`, `ixfr:journal`, `stale:`, `cache:`,

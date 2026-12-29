@@ -7,7 +7,7 @@ Fixes 1–3 do not depend on them.**
 | Item | Feature | Component | Status |
 |-----:|---------|-----------|--------|
 | Fix 1 | A write that failed is reported as failed (CSA-DATA-001) | dnsd, apid, eppd, certd | **Done** 2026-12-29 (`make check-write-failure`) |
-| Fix 2 | An emptied Valkey is not an empty zone, nor a reason for new keys (CSA-KEY-002) | dnsd, libdnswire, certd, eppd | Specced |
+| Fix 2 | An emptied Valkey is not an empty zone, nor a reason for new keys (CSA-KEY-002) | dnsd, libdnswire, certd, eppd, apid | **Done** 2026-12-29 (`make check-store-lost`) |
 | Fix 3 | A secondary gets every record, whole (CSA-PROTO-007) | dnsd | Specced |
 | Add 1 | Valkey configuration for durability, and a check of it | docs, dashboard, dnsd | Specced |
 | Add 2 | `tools/dns-backup`: take, check, restore | tools | Specced |
@@ -216,6 +216,22 @@ NXDOMAIN or NODATA, `dnssec:*` is not written; the data restored → answers res
 a restart, key tags unchanged. Start with `DNS_STORE_ID` on an empty store → exit 1,
 store still empty. A store from before the fix gets an id and works. A Sentinel failover
 does not trigger it.
+
+**As implemented:**
+
+- The shared part is `vkc_store_check()` in `libdnswire`. `apid` uses it too (503 for a
+  change), and `eppd` asks before every command, not only before writes: an empty registry
+  would call every object available.
+- `FLUSHALL` sends no event, so `dnsd` also looks once a second. Until it has noticed, an
+  answer from the record cache is still the right one, and a denial is checked in its own
+  round trip.
+- Ending: `store:id` is back → the record cache is emptied, and everything is read again
+  as after a lost connection. **A restore must therefore write `store:id` last** (Add 2).
+- If `store:id` cannot be written at the first start (a read-only replica), `dnsd` runs
+  without the check and says so.
+- Not covered: `resolverd` drops its policy if `policy:active` disappears, and the
+  dashboard writes to whatever Valkey it finds. An UPDATE that is being processed at the
+  very moment of the loss may still be stored.
 
 ---
 

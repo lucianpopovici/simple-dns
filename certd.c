@@ -283,6 +283,22 @@ static int vk_del(const char *key) {
     pthread_mutex_unlock(&g_vk_mutex);
     return r.type == 3 ? (int) r.integer : 0;
 }
+/* CSA-KEY-002: a Valkey that was emptied, or is another one, is not an empty one.
+ * DNS_STORE_ID names the one to expect; else it is the first one seen. */
+static char g_store_id[VKC_STORE_IDLEN] = "";
+static int store_lost(void) {
+    pthread_mutex_lock(&g_vk_mutex);
+    int rc = vkc_store_check(g_store_id, &vk, g_valkey_host, g_valkey_port, g_valkey_pass);
+    pthread_mutex_unlock(&g_vk_mutex);
+    if (rc == 0)
+        dns_log(LOG_ERR, "[Store] this Valkey does not have the data of store %s: not renewing\n",
+                g_store_id);
+    return rc == 0;
+}
+static int store_open(void) {
+    safe_strcpy(g_store_id, cfgenv("DNS_STORE_ID", ""), sizeof(g_store_id));
+    return store_lost() ? -1 : 0;
+}
 /* Only needed for the CAA pre-flight check's zone_table:* scan — mirrors
  * eppd's own vk_list_keys exactly (same shared vkc_ client, same shape).
  * SCAN cursor loop (ADR-004), not a blocking KEYS. */
@@ -2128,6 +2144,8 @@ static int load_config(void) {
 }
 
 static int renewal_check(void) {
+    if (store_lost()) /* a new account and certificate would not be used by anyone */
+        return -1;
     int unreadable = load_config() < 0;
     unreadable |= cert_current_load() < 0;
     if (!g_acme_domain[0] && !g_est_server[0]) {
@@ -2254,7 +2272,7 @@ int main(int argc, char **argv) {
     if (sec_startup("certd", dns_log) != 0)
         return 1;
     valkey_env_load();
-    if (schema_gate() != 0)
+    if (store_open() != 0 || schema_gate() != 0)
         return 1;
     /* No thread exists yet; the tls-alpn-01 accept thread is created later
      * from this one and inherits the sandbox (and the kept capability). */

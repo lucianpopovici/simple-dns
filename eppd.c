@@ -149,6 +149,24 @@ static void vk_set(const char *key, const char *val) {
     vkc_batch_set(&t_writes, key, val, 0);
 }
 
+/* CSA-KEY-002: a Valkey that was emptied, or is another one, is not an empty registry.
+ * DNS_STORE_ID names the one to expect; else it is the first one seen. */
+static char g_store_id[VKC_STORE_IDLEN] = "";
+static int store_lost(void) {
+    pthread_mutex_lock(&g_vk_mutex);
+    int rc = vkc_store_check(g_store_id, &g_vk, g_valkey_host, g_valkey_port, g_valkey_pass);
+    pthread_mutex_unlock(&g_vk_mutex);
+    if (rc == 0)
+        dns_log(LOG_ERR,
+                "[Store] this Valkey does not have the data of store %s: refusing every command\n",
+                g_store_id);
+    return rc == 0;
+}
+static int store_open(void) {
+    safe_strcpy(g_store_id, cfgenv("DNS_STORE_ID", ""), sizeof(g_store_id));
+    return store_lost() ? -1 : 0;
+}
+
 static void epp_store_begin(void) {
     vkc_batch_free(&t_writes);
     t_vk_err = 0;
@@ -4153,6 +4171,13 @@ static int epp_dispatch(epp_session_t *sess, char *xml, int xlen, char *resp, in
         return epp_build_greeting(resp, rcap);
     int cs, ce, cnp;
     if (xml_find_child(xml, es, ee, "command", &cs, &ce, &cnp) == 1) {
+        if (store_lost()) {
+            char cltrid[300] = "";
+            int clts, clte, clnp;
+            if (xml_find_child(xml, cs, ce, "clTRID", &clts, &clte, &clnp) == 1)
+                xml_text_decode(xml, clts, clte, cltrid, sizeof(cltrid));
+            return epp_build_result(resp, rcap, 2400, "Command failed", NULL, cltrid);
+        }
         int ls, le, lnp;
         if (xml_find_child(xml, cs, ce, "logout", &ls, &le, &lnp) == 1) {
             char cltrid[300] = "";
@@ -4283,6 +4308,8 @@ static void epp_rgp_tick_one(const char *domkey) {
 }
 
 static void epp_rgp_tick_scan(void) {
+    if (store_lost())
+        return;
     char keys[512][256];
     int n = vk_list_keys("epp:domain:*", keys, 512);
     for (int i = 0; i < n; i++) {
@@ -4520,7 +4547,7 @@ int main(int argc, char **argv) {
     OpenSSL_add_all_algorithms();
     SSL_load_error_strings();
     signal(SIGPIPE, SIG_IGN);
-    if (sec_startup("eppd", dns_log) != 0 || load_config() < 0)
+    if (sec_startup("eppd", dns_log) != 0 || load_config() < 0 || store_open() != 0)
         return 1;
     if (schema_gate() != 0)
         return 1;

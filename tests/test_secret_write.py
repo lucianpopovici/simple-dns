@@ -118,7 +118,7 @@ def dnsd(v, m, exe, log, kd):
     k = keys(v)
     check(ok and len(k) == 8 and all(x.startswith("-----BEGIN") for x in k.values()),
           "keys are made and rolled in plaintext, as before", list(k))
-    check(v("GET", "schema:version") == "1.2", "the schema version is not touched")
+    check(v("GET", "schema:version") == "1.3", "the schema version is not touched")
     d.stop()
 
     print("  -- dnsd, schema 2.x")
@@ -129,7 +129,7 @@ def dnsd(v, m, exe, log, kd):
     d = Dnsd(exe, log, DNS_SECRETS_FILE=kf)
     check(len(keys(v)) == 8 and all_sealed(v) and validates(d, A) and validates(d, B),
           "new keys are sealed, and the zones validate")
-    check(v("GET", "schema:version") == "2.2", "an older minor is raised, the major stays",
+    check(v("GET", "schema:version") == "2.3", "an older minor is raised, the major stays",
           v("GET", "schema:version"))
     for t in ("zsk", "ksk"):
         check(rollover(v, d, t) and all_sealed(v), "%s rollover: sealed, and validates throughout"
@@ -152,7 +152,7 @@ def dnsd(v, m, exe, log, kd):
     d.stop()
 
     v.setup()
-    v("SET", "schema:version", "2.2")
+    v("SET", "schema:version", "2.3")
     for n, x in legacy.items():
         v("SET", "dnssec:" + n, x)
     d = Dnsd(exe, log, DNS_SECRETS_FILE=kf)
@@ -161,7 +161,7 @@ def dnsd(v, m, exe, log, kd):
     d.stop()
 
     v.setup()
-    v("SET", "schema:version", "2.2")
+    v("SET", "schema:version", "2.3")
     d = Dnsd(exe, log, DNS_SECRETS_FILE=key_file(kd, "tls"))
     check(validates(d, A) and all("BEGIN" in x for x in keys(v).values()) and
           "stored in plaintext" in d.text(), "no key for the class: plaintext, with a warning")
@@ -174,7 +174,7 @@ def dnsd(v, m, exe, log, kd):
           "`require dnssec` on 1.x: no plaintext key is made, and it says why", keys(v))
     d.stop()
     v.setup(**HOLDS)
-    v("SET", "schema:version", "2.2")
+    v("SET", "schema:version", "2.3")
     d = Dnsd(exe, log, DNS_SECRETS_FILE=with_require(kf, "dnssec"))
     check(rollover(v, d, "zsk") and all_sealed(v), "`require dnssec` on 2.x: works from the start")
     d.stop()
@@ -219,11 +219,11 @@ def certd(v, m, exe, log, kd, tmp):
     names = ("acme:account_key", "acme:star_key_pem", "cert:current")
     kf = key_file(kd, "tls", "acme")
 
-    setup("1.2")
+    setup("1.3")
     out = run(kf)
     check(all("PRIVATE KEY" in (v("GET", n) or "") for n in names),
           "schema 1.x: account key, order key and certificate in plaintext, as before", out[-600:])
-    setup("2.2")
+    setup("2.3")
     m.take()
     out = run(kf)
     vals = {n: v("GET", n) or "" for n in names}
@@ -240,7 +240,7 @@ def certd(v, m, exe, log, kd, tmp):
     leaks = m.take()
     check(not leaks, "no plaintext key was written at any step", leaks[:2])
 
-    setup("1.2")
+    setup("1.3")
     before = stats().get("/new-order", 0)
     check(before == 2, "(the stub took %d orders)" % before)
     out = run(with_require(kf, "tls"))
@@ -249,7 +249,7 @@ def certd(v, m, exe, log, kd, tmp):
     out = run(with_require(kf, "acme"))
     check(v("GET", "acme:account_key") is None and stats().get("/new-order", 0) == before,
           "nor is an account made whose key could not be stored", out[-300:])
-    setup("2.2")
+    setup("2.3")
     v("ACL", "SETUSER", "default", "resetkeys", "~config:*", "~cert:*", "~schema:*",
       "%R~acme:account_key", "~acme:s*", "~acme:account_url", "~zone*")
     accounts = stats().get("/new-account", 0)
@@ -289,10 +289,10 @@ def apid(v, exe, log, kd, certs):
             c.close()
             return r["status"], v("GET", "config:" + key)
         return p, post
-    p, post = run("1.2", kf)
+    p, post = run("1.3", kf)
     check(post("ddns_secret", "s3cret+/=") == (200, "s3cret+/="), "schema 1.x: as before")
     stop(p)
-    p, post = run("2.2", kf)
+    p, post = run("2.3", kf)
     for name, val in (("ddns_secret", "s3cret+/="), ("tls_key_pem", text(certs + "/srv.key"))):
         st, x = post(name, val)
         check(st == 200 and unseal("config:" + name, x) == val, "schema 2.x: %s is sealed" % name,
@@ -302,7 +302,7 @@ def apid(v, exe, log, kd, certs):
     st, x = post("cookie_secret", "enc:v1:t1:AAAA")
     check(st == 409 and x is None, "text that looks sealed is refused", (st, x))
     stop(p)
-    p, post = run("1.2", with_require(kf, "auth"))
+    p, post = run("1.3", with_require(kf, "auth"))
     st, x = post("ddns_secret", "other")
     check(st == 409 and x is None, "`require auth` on 1.x: refused, not stored in plaintext", (st, x))
     stop(p)

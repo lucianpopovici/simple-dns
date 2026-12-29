@@ -772,6 +772,15 @@ __attribute__((warn_unused_result)) int
 vkc_batch_commit(vkc_batch_t *b, vkc_conn_t *c, const char *host, int port, const char *pass);
 void vkc_batch_free(vkc_batch_t *b);
 
+/* store:id (CSA-KEY-002): random, written once by dnsd, the same for as long as the data
+ * is the same. A Valkey that came back empty, or is another one, is recognised by it. */
+#define VKC_STORE_KEY "store:id"
+#define VKC_STORE_IDLEN 33
+/* `want` is the id to expect; empty = take the first one seen. 1 = this is the store (or
+ * none has an id yet), 0 = it is not: its data is lost, -1 = Valkey does not say. */
+int vkc_store_check(char want[VKC_STORE_IDLEN], vkc_conn_t *c, const char *host, int port,
+                    const char *pass);
+
 /* Collect all Valkey keys matching `pattern` into out[] (each entry <256
  * bytes, NUL-terminated), via a SCAN cursor loop (ADR-004) rather than a
  * single blocking KEYS — SCAN never stalls the server even over a very large
@@ -850,8 +859,8 @@ void *keyspace_watch_loop(void *arg);
  * major.minor: a major bump is a breaking change (incompatible — fail closed); a
  * minor bump is additive (compatible — warn). */
 #define SCHEMA_VERSION_MAJOR 1
-#define SCHEMA_VERSION_MINOR 2 /* 1.1: zidx:<zone>; 1.2: policy:* (both additive) */
-#define SCHEMA_VERSION_STR "1.2"
+#define SCHEMA_VERSION_MINOR 3 /* 1.1: zidx:<zone>; 1.2: policy:*; 1.3: store:id (additive) */
+#define SCHEMA_VERSION_STR "1.3"
 /* Major 2 is major 1 with secrets that may be sealed (secret.h). It exists to stop
  * daemons that cannot open them; the minors are shared. Only an operator switches
  * to it (CLAUDE-key-custody.md, Add 3). */

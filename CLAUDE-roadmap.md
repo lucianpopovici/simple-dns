@@ -603,7 +603,7 @@ Spec: `CLAUDE-ha-dr.md` (ADR-007). Behind the security-sensitive change gate.
 | Step | Work | Spec | Needs |
 |-----:|------|------|-------|
 | 1 | **Done** — A failed write is reported as failed (CSA-DATA-001) | Fix 1 | — |
-| 2 | An emptied Valkey: SERVFAIL, no new keys (CSA-KEY-002) | Fix 2 | — |
+| 2 | **Done** — An emptied Valkey: SERVFAIL, no new keys (CSA-KEY-002) | Fix 2 | — |
 | 3 | Secondaries get every record type, whole (CSA-PROTO-007) | Fix 3 | — |
 | 4 | Durable Valkey settings, and a check of them | Add 1 | — |
 | 5 | A serial never goes back | Add 3 | — |

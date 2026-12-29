@@ -797,6 +797,7 @@ static pthread_mutex_t g_catalog_mutex = PTHREAD_MUTEX_INITIALIZER;
 static char g_valkey_host[256] = "127.0.0.1";
 static int g_valkey_port = 6379;
 static char g_valkey_pass[256] = "";
+static char g_store_id[VKC_STORE_IDLEN] = ""; /* set at startup */
 static int g_metrics_port = METRICS_PORT_DEFAULT;
 static int g_dns_port = DNS_PORT_DEFAULT;
 static int g_dot_port = DOT_PORT_DEFAULT;
@@ -2603,8 +2604,90 @@ static void boot_load(void) {
             g_valkey_port = atoi(v);
         else if (!strcmp(k, "VALKEY_PASSWORD"))
             safe_strcpy(g_valkey_pass, v, sizeof(g_valkey_pass));
+        else if (!strcmp(k, "STORE_ID"))
+            safe_strcpy(g_store_id, v, sizeof(g_store_id));
     }
     fclose(f);
+}
+
+/* ==========================================================================
+ * Is this still our store? (CSA-KEY-002)
+ *
+ * An empty Valkey says "no such record" and "no such key" to everything. Believed, that
+ * becomes a signed denial of every name and a new KSK. store:id tells an emptied (or a
+ * different) Valkey from an empty zone. While it is not there, dnsd answers SERVFAIL for
+ * its zones, writes nothing and makes no keys.
+ * ======================================================================= */
+static atomic_int g_store_lost = 0;
+
+static void store_mark_lost(void) {
+    if (!atomic_exchange(&g_store_lost, 1))
+        dns_log(LOG_ERR,
+                "[Store] Valkey has lost its data (store:id is not %s). Answering SERVFAIL, "
+                "writing nothing. Restore the data; do NOT restart dnsd, it holds the keys\n",
+                g_store_id);
+}
+/* Asks Valkey: 1 = our data is there, 0 = it is not, -1 = Valkey does not say. */
+static int store_check(void) {
+    if (!g_store_id[0]) /* it never had an id: nothing to compare with */
+        return 1;
+    pthread_mutex_lock(&g_vk_mutex);
+    int rc = vkc_store_check(g_store_id, &vk, g_valkey_host, g_valkey_port, g_valkey_pass);
+    pthread_mutex_unlock(&g_vk_mutex);
+    if (rc == 0)
+        store_mark_lost();
+    return rc;
+}
+/* May this write go ahead? An unreachable Valkey is not a lost one. */
+static int store_ok(void) {
+    int rc = store_check();
+    return rc != 0 && !atomic_load(&g_store_lost);
+}
+
+/* At startup, before anything is read or written: 0, or -1 = do not start. */
+static int store_open(void) {
+    const char *want = getenv("DNS_STORE_ID");
+    if (want && *want)
+        safe_strcpy(g_store_id, want, sizeof(g_store_id));
+    int pinned = g_store_id[0] != 0;
+    char id[VKC_STORE_IDLEN] = "", sv[32] = "";
+    int rc = -1;
+    for (int i = 0; i < 30 && (rc = vk_get3(VKC_STORE_KEY, id, sizeof(id))) < 0; i++) {
+        dns_log(LOG_WARNING, "[Store] Valkey does not give store:id, trying again\n");
+        sleep(1);
+    }
+    if (rc < 0) {
+        dns_log(LOG_ERR, "[Store] FATAL: cannot read store:id from Valkey\n");
+        return -1;
+    }
+    if (pinned && strcmp(id, g_store_id) != 0) {
+        dns_log(LOG_ERR,
+                "[Store] FATAL: this is not the Valkey that DNS_STORE_ID names (%s, found %s): "
+                "restore the data, or unset it to start with what is there\n",
+                g_store_id, rc ? id : "none");
+        return -1;
+    }
+    if (rc == 0) {
+        uint8_t raw[(VKC_STORE_IDLEN - 1) / 2];
+        if (RAND_bytes(raw, sizeof(raw)) != 1)
+            return -1;
+        hex_enc(raw, sizeof(raw), id);
+        int fresh = vk_get3("schema:version", sv, sizeof(sv)) == 0;
+        rc = vk_setnx(VKC_STORE_KEY, id);
+        if (rc == 0) /* another dnsd was faster */
+            rc = vk_get3(VKC_STORE_KEY, id, sizeof(id));
+        if (rc != 1) {
+            dns_log(LOG_WARNING, "[Store] cannot write store:id: a loss of Valkey's data will "
+                                 "not be noticed\n");
+            return 0;
+        }
+        dns_log(LOG_NOTICE, "[Store] %s\n",
+                fresh ? "Valkey is empty: starting a new store" : "store:id added");
+    }
+    safe_strcpy(g_store_id, id, sizeof(g_store_id));
+    dns_log(LOG_NOTICE, "[Store] id %s%s\n", g_store_id,
+            pinned ? "" : " (set DNS_STORE_ID to it, and dnsd will not start on another one)");
+    return 0;
 }
 
 /* ==========================================================================
@@ -3914,6 +3997,31 @@ static void *rcache_watch_thread(void *arg) {
     return NULL;
 }
 
+static pthread_mutex_t g_keyspace_fd_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int g_keyspace_fd = -1; /* store_watch_thread shuts it down for a full reload */
+static void keyspace_fd_set(int fd) {
+    pthread_mutex_lock(&g_keyspace_fd_mutex);
+    g_keyspace_fd = fd;
+    pthread_mutex_unlock(&g_keyspace_fd_mutex);
+}
+
+/* Emptying Valkey (FLUSHALL) sends no notification: look once a second. When the data is
+ * back, everything is read again, as after a lost connection. */
+static void *store_watch_thread(void *arg) {
+    (void) arg;
+    for (;;) {
+        sleep(1);
+        int lost = atomic_load(&g_store_lost);
+        if (store_check() == 1 && lost) {
+            pthread_mutex_lock(&g_keyspace_fd_mutex);
+            if (g_keyspace_fd >= 0)
+                shutdown(g_keyspace_fd, SHUT_RDWR);
+            pthread_mutex_unlock(&g_keyspace_fd_mutex);
+        }
+    }
+    return NULL;
+}
+
 static void *keyspace_watch_thread(void *arg) {
     (void) arg;
     static vkc_conn_t sub;
@@ -3969,6 +4077,11 @@ static void *keyspace_watch_thread(void *arg) {
          * catch-up and the PSUBSCRIBE (check-ixfr-client flake: served
          * serial 1 after transferring serial 100). A change that lands during
          * the catch-up is now also notified, so a stale read is re-applied. */
+        /* Nothing is caught up from a store that is not ours: every zone, key and
+         * setting is absent there. */
+        int have;
+        while ((have = store_check()) == 0)
+            sleep(1);
         config_load_from_valkey();
         zones_load_from_valkey();
         cert_current_reload();
@@ -3976,6 +4089,12 @@ static void *keyspace_watch_thread(void *arg) {
         for (int i = 0; i < g_zone_count; i++)
             if (g_zones[i].active)
                 zone_dnssec_reload(&g_zones[i]);
+        keyspace_fd_set(sub.fd);
+        if (have == 1 && atomic_load(&g_store_lost)) {
+            rcache_flush();
+            atomic_store(&g_store_lost, 0);
+            dns_log(LOG_NOTICE, "[Store] the data is back: answering again\n");
+        }
         dns_log(LOG_NOTICE, "[Reload] live reload active (keyspace notifications)\n");
 
         /* Each notification is a multi-bulk: ["pmessage", pattern, channel,
@@ -4006,9 +4125,10 @@ static void *keyspace_watch_thread(void *arg) {
             if (strcmp(kind, "pmessage") != 0)
                 continue;
             const char *sep = strstr(channel, "__:");
-            if (sep)
+            if (sep && !atomic_load(&g_store_lost))
                 keyspace_apply(sep + 3);
         }
+        keyspace_fd_set(-1);
         dns_log(LOG_WARNING, "[Reload] keyspace connection lost — reconnecting\n");
         close(sub.fd);
         sub.fd = -1;
@@ -4590,6 +4710,8 @@ static int dnssec_init_key(const char *vk_key, const char *legacy_key, EVP_PKEY 
         return KEY_ABSENT;
     }
     if (!legacy) {
+        if (!store_ok()) /* absent with everything else */
+            return KEY_UNKNOWN;
         dns_log(LOG_INFO, "[DNSSEC] Generating %s...\n", label);
         if (dnssec_generate_pem(alg, pem, sizeof(pem)) != 0) {
             dns_log(LOG_ERR, "[DNSSEC] %s: key generation failed\n", label);
@@ -5321,7 +5443,8 @@ static void *rollover_thread(void *arg) {
         if (tick < 1)
             tick = 1;
         sleep((unsigned) tick);
-        rollover_tick();
+        if (store_ok())
+            rollover_tick();
     }
     return NULL;
 }
@@ -7499,9 +7622,15 @@ static int name_types_present(const char *name, uint16_t *types, int max, int *e
             return -1;
         pos += w;
     }
+    /* An emptied Valkey has no name either: ask in the same round trip. */
+    int w = snprintf(cmds + pos, sizeof(cmds) - (size_t) pos,
+                     "*2\r\n$3\r\nGET\r\n$%zu\r\n" VKC_STORE_KEY "\r\n", strlen(VKC_STORE_KEY));
+    if (w < 0 || w >= (int) sizeof(cmds) - pos)
+        return -1;
+    pos += w;
     int slot;
     vkc_conn_t *c = vk_read_take(&slot);
-    int rc = 0;
+    int rc = 0, lost = 0;
     if (valkey_ensure(c) < 0 || vkc_send(c, cmds, pos) < 0) {
         rc = -1;
     } else {
@@ -7540,11 +7669,25 @@ static int name_types_present(const char *name, uint16_t *types, int max, int *e
                     *ent = below = 1;
             }
         }
+        if (rc == 0) {
+            char line[64], id[64] = "";
+            int len =
+                vkc_readline(c, line, sizeof(line)) >= 0 && line[0] == '$' ? atoi(line + 1) : -2;
+            if (len < -1 || len >= (int) sizeof(id) ||
+                (len >= 0 && vkc_readbytes(c, id, len) < 0)) {
+                rc = -1;
+            } else if (g_store_id[0]) {
+                id[len > 0 ? len : 0] = 0;
+                lost = strcmp(id, g_store_id) != 0;
+            }
+        }
     }
     if (rc < 0)
         vkc_drop(c);
     vk_read_give(slot);
-    if (rc < 0)
+    if (lost)
+        store_mark_lost();
+    if (rc < 0 || lost)
         return -1;
     if (ent) { /* else the names below were not looked for */
         snprintf(tv, sizeof(tv), "%x|%d", mask, below);
@@ -7664,11 +7807,13 @@ static int pol_positive(const pol_decision_t *d) {
     return !d->not_ready && (d->action == POL_ALLOW || d->action == POL_FILTER);
 }
 
-/* Can this secondary answer for `z`? Always, for anything but a secondary that
- * transfers its zones. */
-enum { XFR_ZONE_OK, XFR_ZONE_UNLOADED, XFR_ZONE_EXPIRED };
+/* Is there data to answer from for `z`? Not if Valkey has lost it, nor on a secondary
+ * that has not transferred the zone. */
+enum { XFR_ZONE_OK, XFR_ZONE_UNLOADED, XFR_ZONE_EXPIRED, XFR_ZONE_LOST };
 static atomic_int g_xfr_running = 0; /* the zone-maintenance thread is there */
 static int xfr_zone_state(const zone_entry_t *z) {
+    if (atomic_load(&g_store_lost))
+        return XFR_ZONE_LOST;
     if (!g_zone_secondary || !atomic_load(&g_xfr_running))
         return XFR_ZONE_OK;
     if (!atomic_load(&z->xfr_loaded))
@@ -7881,13 +8026,16 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
     int xs = t_zone ? xfr_zone_state(t_zone) : XFR_ZONE_OK;
     if (xs != XFR_ZONE_OK) {
         dns_log(LOG_DEBUG, "[XFR] %s %s — SERVFAIL\n", t_zone->name,
-                xs == XFR_ZONE_EXPIRED ? "is past its SOA expire" : "is not loaded yet");
+                xs == XFR_ZONE_EXPIRED ? "is past its SOA expire"
+                : xs == XFR_ZONE_LOST  ? "is lost from Valkey"
+                                       : "is not loaded yet");
         rh->flags = htons(DNS_QR | DNS_RCODE_SERVFAIL);
         return xs == XFR_ZONE_EXPIRED
                    ? dnsd_edns_opt(resp, off, resp_len, is_tcp, dnssec_ok, 0, &ei, cip,
                                    EDE_INVALID_DATA, "zone expired")
                    : dnsd_edns_opt(resp, off, resp_len, is_tcp, dnssec_ok, 0, &ei, cip,
-                                   EDE_NOT_READY, "zone not loaded yet");
+                                   EDE_NOT_READY,
+                                   xs == XFR_ZONE_LOST ? "zone data lost" : "zone not loaded yet");
     }
     /* The zone's keys cannot be read (CSA-KEY-001). Unsigned answers would look like
      * an attack to a validator; SERVFAIL sends the resolver to another server. */
@@ -9620,6 +9768,10 @@ static int handle_update(const uint8_t *pkt, int plen, uint8_t *resp, const clie
     rh->qdcount = rh->ancount = rh->nscount = rh->arcount = 0;
     upd_t u = {0};
     t_vk_failed = 0;
+    if (!store_ok()) {
+        rh->flags = htons(DNS_QR | DNS_OPCODE_UPDATE | DNS_RCODE_SERVFAIL);
+        return 12;
+    }
     /* A secondary is a read-only replica: never apply a local UPDATE (it would
      * fork the zone from the master and corrupt IXFR history). RFC 2136 §6 lets
      * a secondary forward to the primary; we don't — point ACME/DDNS clients at
@@ -11663,6 +11815,10 @@ static void *xfr_refresh_thread(void *arg) {
         if (time(NULL) - last_pass < 1)
             sleep(1);
         last_pass = time(NULL);
+        if (!store_ok()) {
+            sleep(5);
+            continue;
+        }
         int unknown = xfr_check_loaded();
         /* Snapshot zone names + timers; do the (slow) network pulls unlocked. */
         char names[MAX_ZONES][256];
@@ -12302,6 +12458,8 @@ static void notify_zone(const char *zname, const char *targets_csv) {
 
 /* NOTIFY every configured zone's secondaries (RFC 1996). */
 static void notify_send(void) {
+    if (atomic_load(&g_store_lost))
+        return;
     pthread_mutex_lock(&g_zones_mutex);
     int n = g_zone_count;
     pthread_mutex_unlock(&g_zones_mutex);
@@ -12598,8 +12756,9 @@ static void *ddns_sweeper_thread(void *arg) {
     for (;;) {
         int interval = g_ddns_sweep_secs > 0 ? g_ddns_sweep_secs : 30;
         sleep((unsigned) interval);
-        if (g_ddns_sweep_secs <= 0 || g_zone_secondary)
-            continue; /* disabled, or a secondary owns no leases to sweep */
+        if (g_ddns_sweep_secs <= 0 || g_zone_secondary || !store_ok())
+            continue; /* disabled, nothing to compare with, or a secondary owns no leases to sweep
+                       */
 
         /* Build this tick's snapshot: every live ddns:* key + its value. A
          * Valkey error returns -1 (vs 0 for genuinely empty) — skip the tick and
@@ -12764,7 +12923,7 @@ static void *srp_sweeper_thread(void *arg) {
     for (;;) {
         int interval = g_srp_sweep_secs > 0 ? g_srp_sweep_secs : 60;
         sleep((unsigned) interval);
-        if (!g_srp_enabled || g_srp_sweep_secs <= 0 || g_zone_secondary)
+        if (!g_srp_enabled || g_srp_sweep_secs <= 0 || g_zone_secondary || !store_ok())
             continue;
 
         char **keys = NULL;
@@ -13426,6 +13585,13 @@ static void handle_metrics(int fd) {
         if (n > 0 && (size_t) n < sizeof(body) - used)
             used += (size_t) n;
     }
+    int ln = snprintf(body + used, sizeof(body) - used,
+                      "# HELP dns_store_lost 1 if Valkey no longer has this server's data\n"
+                      "# TYPE dns_store_lost gauge\n"
+                      "dns_store_lost %d\n",
+                      atomic_load(&g_store_lost));
+    if (ln > 0 && (size_t) ln < sizeof(body) - used)
+        used += (size_t) ln;
     pol_live_metrics(body + used, sizeof(body) - used);
     metrics_send(fd, 200, "text/plain; version=0.0.4", body);
 }
@@ -13887,6 +14053,8 @@ int main(int argc, char **argv) {
         sleep(2);
     }
     dns_log(LOG_INFO, "[Boot] Valkey connected.\n");
+    if (store_open() != 0)
+        return 1;
 
     /* Phase 2: Load config */
     config_load_from_valkey();
@@ -14161,6 +14329,9 @@ int main(int argc, char **argv) {
         else
             dns_log(LOG_ERR, "[Reload] Failed to start keyspace watcher\n");
     }
+    pthread_t stid;
+    if (g_store_id[0] && pthread_create(&stid, NULL, store_watch_thread, NULL) == 0)
+        pthread_detach(stid);
     if (g_rcache) {
         pthread_t rcid;
         if (pthread_create(&rcid, NULL, rcache_watch_thread, NULL) == 0)
@@ -14285,7 +14456,7 @@ int main(int argc, char **argv) {
         if (ready < 0) {
             if (errno == EINTR) {
                 /* EINTR from SIGHUP — check reload flag */
-                if (g_reload_flag) {
+                if (g_reload_flag && !atomic_load(&g_store_lost)) {
                     g_reload_flag = 0;
                     dns_log(LOG_NOTICE, "[SIGHUP] Reloading configuration from Valkey\n");
                     config_load_from_valkey();
@@ -14298,7 +14469,7 @@ int main(int argc, char **argv) {
             break;
         }
         /* Also check outside EINTR (Linux delivers signal without error) */
-        if (g_reload_flag) {
+        if (g_reload_flag && !atomic_load(&g_store_lost)) {
             g_reload_flag = 0;
             dns_log(LOG_NOTICE, "[SIGHUP] Reloading configuration from Valkey\n");
             config_load_from_valkey();

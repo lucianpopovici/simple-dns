@@ -187,6 +187,22 @@ static int vk_set_secret(const char *key, const char *plain) {
     sec_vk_t v = {&vk, &g_vk_mutex, g_valkey_host, g_valkey_port, g_valkey_pass, dns_log};
     return sec_vk_set(&v, key, plain);
 }
+/* CSA-KEY-002: a Valkey that was emptied, or is another one, is not an empty control plane.
+ * DNS_STORE_ID names the one to expect; else it is the first one seen. */
+static char g_store_id[VKC_STORE_IDLEN] = "";
+static int store_lost(void) {
+    pthread_mutex_lock(&g_vk_mutex);
+    int rc = vkc_store_check(g_store_id, &vk, g_valkey_host, g_valkey_port, g_valkey_pass);
+    pthread_mutex_unlock(&g_vk_mutex);
+    if (rc == 0)
+        dns_log(LOG_ERR, "[Store] this Valkey does not have the data of store %s: answering 503\n",
+                g_store_id);
+    return rc == 0;
+}
+static int store_open(void) {
+    safe_strcpy(g_store_id, cfgenv("DNS_STORE_ID", ""), sizeof(g_store_id));
+    return store_lost() ? -1 : 0;
+}
 /* Number of keys deleted, or -1 on failure. */
 static int vk_del(const char *key) {
     vkc_reply_t r;
@@ -881,6 +897,10 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
      * them (CSA-AUTH-004 — it could write NS at the apex or an ACME TXT). */
     if (!strcmp(path, "/zone") && !is_mgmt) {
         api_send(rs, 403, "forbidden\n");
+        return;
+    }
+    if (store_lost()) {
+        api_send(rs, 503, "Valkey has lost its data\n");
         return;
     }
     char hostname[256] = {0};
@@ -1994,7 +2014,8 @@ int main(int argc, char **argv) {
     OpenSSL_add_all_algorithms();
     SSL_load_error_strings();
     signal(SIGPIPE, SIG_IGN);
-    if (sec_startup("apid", dns_log) != 0 || load_config() != 0 || schema_gate() != 0)
+    if (sec_startup("apid", dns_log) != 0 || load_config() != 0 || store_open() != 0 ||
+        schema_gate() != 0)
         return 1;
     tls_reload();
     int ports[LISTEN_COUNT];
