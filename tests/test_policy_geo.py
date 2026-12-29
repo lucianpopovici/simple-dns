@@ -154,7 +154,7 @@ def resolver(binary, policy_test, country_db, asn_db):
                 except Exception as e:  # noqa: BLE001
                     bad.append(repr(e))
 
-        threads = [threading.Thread(target=load) for _ in range(8)]
+        threads = [threading.Thread(target=load, daemon=True) for _ in range(8)]
         for t in threads:
             t.start()
         for i in range(6):
