@@ -906,3 +906,19 @@ protected by the IP list alone. The causes:
 Also fixed: a key name longer than about 130 octets could be written past the end of
 a nearly full reply buffer (needs that name in the configuration), and the
 "up to date" IXFR reply had no question section. `make check-xfr-tsig-interop`.
+
+#### CSA-PROTO-004 — A secondary can miss changes, or a whole zone  [Medium] [Fixed 2026-12-29]
+
+Reproduced on CSA-PROTO-003's fix. Two faults:
+
+- The serial counter did not exist until the first change, and `INCR` on a missing key
+  gives 1. A zone listed with serial 2026122901 went to 1, one with the default serial
+  stayed at 1, and secondaries ignored the change and, in the first case, all later
+  ones. `dnsd` now creates the counter from the initial serial at load.
+- A secondary took its configured serial for that of data it held. If the primary had
+  the same one, the zone stayed empty and answered as such; if the primary had moved
+  on, it asked for the difference only. A pull is now incremental only when
+  `xfr:<zone>:serial` says that a transfer completed at that serial. A transfer cut
+  short, or refused by Valkey, is redone in full.
+
+`make check-zone-serial`.

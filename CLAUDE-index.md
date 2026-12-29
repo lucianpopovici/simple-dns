@@ -127,7 +127,10 @@ Fix 3). Signed zone transfers changed on the wire (CSA-PROTO-003): with a TSIG
 key set, a `dnsd` from before 2026-12-29 and a later one refuse each other's
 transfers. Upgrade primary and secondaries together; until then a secondary keeps
 answering from what it holds, up to the SOA expire time. A query signed with a wrong
-key now gets NOTAUTH instead of an answer.
+key now gets NOTAUTH instead of an answer. Secondaries transfer every zone in full
+once after the upgrade (CSA-PROTO-004). A zone whose serial had already fallen behind
+its `zone_table` entry is reported in `dnsd`'s log at start: set its counter above the
+serial that the secondaries hold.
 
 ---
 

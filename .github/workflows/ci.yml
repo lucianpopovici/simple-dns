@@ -622,6 +622,10 @@ jobs:
           sudo apt-get install -y bind9 knot
           make check-xfr-tsig-interop CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
+      - name: Zone serials move forward, empty secondaries load (CSA-PROTO-004)
+        if: ${{ !cancelled() }}
+        run: make check-zone-serial CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
       - name: Out-of-bounds reads — malformed TSIG / IXFR (CSA-MEM-002)
         if: ${{ !cancelled() }}
         env:
