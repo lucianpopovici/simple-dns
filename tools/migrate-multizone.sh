@@ -15,12 +15,16 @@
 # and defaults to a DRY RUN.  Re-run with --apply to perform the renames.
 #
 # Env: VALKEY_CLI (default: valkey-cli), DNS_VALKEY_HOST (127.0.0.1),
-#      DNS_VALKEY_PORT (6379), DNS_VALKEY_PASSWORD (unset).
+#      DNS_VALKEY_PORT (6379), DNS_VALKEY_PASSWORD (unset), DNS_VALKEY_SENTINELS (unset).
 set -euo pipefail
 
 CLI=${VALKEY_CLI:-valkey-cli}
 HOST=${DNS_VALKEY_HOST:-127.0.0.1}
 PORT=${DNS_VALKEY_PORT:-6379}
+if [ -n "${DNS_VALKEY_SENTINELS:-}" ]; then
+    at=$("$(dirname "$0")/vk-primary") || exit 1
+    HOST=${at% *} PORT=${at#* }
+fi
 APPLY=0
 [ "${1:-}" = "--apply" ] && APPLY=1
 

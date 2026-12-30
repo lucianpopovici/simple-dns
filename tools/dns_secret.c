@@ -786,6 +786,13 @@ static int set(const char *name) {
     sec_vk_t v = {&g.c, NULL, g.host, g.port, g.pass, say};
     int rc = sec_vk_set(&v, name, g_plain);
     OPENSSL_cleanse(g_plain, sizeof(g_plain));
+    if (rc == SEC_READ_OK && !vkc_confirm(&g.c)) {
+        fprintf(stderr,
+                "dns-secret: %s is stored, but no replica of Valkey has confirmed it: "
+                "a failover now could lose it\n",
+                name);
+        return 1;
+    }
     return rc == SEC_READ_OK ? 0 : 1;
 }
 
@@ -1028,6 +1035,7 @@ static int copy_to(const char *arg, const names_t *zones, int plain) {
     const char *pw = getenv("DNS_VALKEY_PEER_PASSWORD");
     static vkc_conn_t c;
     c.fd = -1;
+    c.direct = 1;
     if (numeric(vhost, ip, &loop) < 0 || vkc_connect_to(&c, vhost, vport, pw ? pw : g.pass) < 0) {
         fprintf(stderr, "dns-secret: %s: cannot connect to its Valkey\n", peer);
         return 1;
@@ -1162,7 +1170,9 @@ int main(int argc, char **argv) {
     g.port = port && port[0] ? atoi(port) : 6379;
     g.c.fd = -1;
     if (vkc_connect_to(&g.c, g.host, g.port, g.pass) < 0) {
-        fprintf(stderr, "dns-secret: cannot connect to Valkey at %s:%d\n", g.host, g.port);
+        fprintf(stderr, "dns-secret: cannot connect to %s%s:%d\n",
+                vkc_sentinel_on() ? "the primary that Sentinel names, not " : "Valkey at ", g.host,
+                g.port);
         return 1;
     }
     if (is_copy)

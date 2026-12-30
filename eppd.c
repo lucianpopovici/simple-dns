@@ -171,18 +171,24 @@ static void epp_store_begin(void) {
     vkc_batch_free(&t_writes);
     t_vk_err = 0;
 }
-/* 1 = every write of this command is stored, 0 = none (logged). */
+/* 1 = every write of this command is stored. 0 = none, or with Sentinel: not certain to
+ * survive a failover (logged). */
 static int epp_store(void) {
-    int ok = !t_vk_err;
+    int ok = !t_vk_err, sure = 1;
     if (ok) {
         pthread_mutex_lock(&g_vk_mutex);
         ok = vkc_batch_commit(&t_writes, &g_vk, g_valkey_host, g_valkey_port, g_valkey_pass);
+        if (ok && t_writes.n)
+            sure = vkc_confirm(&g_vk); /* the registry has no other copy */
         pthread_mutex_unlock(&g_vk_mutex);
     }
     if (!ok)
         dns_log(LOG_ERR, "[eppd] Valkey failed: nothing of the above is stored\n");
+    else if (!sure)
+        dns_log(LOG_ERR, "[eppd] the above is stored, but no replica has confirmed it: answering "
+                         "2400, and the object may exist\n");
     vkc_batch_free(&t_writes);
-    return ok;
+    return ok && sure;
 }
 
 static int vk_incr(const char *key) {
@@ -4483,6 +4489,7 @@ static void *accept_loop(void *arg) {
 
 /* ── Config + main ──────────────────────────────────────────────────────── */
 static int load_config(void) {
+    vkc_log = dns_log;
     safe_strcpy(g_valkey_host, cfgenv("DNS_VALKEY_HOST", "127.0.0.1"), sizeof(g_valkey_host));
     g_valkey_port = atoi(cfgenv("DNS_VALKEY_PORT", "6379"));
     safe_strcpy(g_valkey_pass, cfgenv("DNS_VALKEY_PASSWORD", ""), sizeof(g_valkey_pass));

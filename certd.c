@@ -2109,6 +2109,7 @@ static int est_needs_renewal(void) {
 /* ── Config + main loop ──────────────────────────────────────────────────── */
 /* Must run before the first Valkey command, the schema gate included. */
 static void valkey_env_load(void) {
+    vkc_log = dns_log;
     safe_strcpy(g_valkey_host, cfgenv("DNS_VALKEY_HOST", "127.0.0.1"), sizeof(g_valkey_host));
     g_valkey_port = atoi(cfgenv("DNS_VALKEY_PORT", "6379"));
     safe_strcpy(g_valkey_pass, cfgenv("DNS_VALKEY_PASSWORD", ""), sizeof(g_valkey_pass));

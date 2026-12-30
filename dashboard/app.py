@@ -34,6 +34,7 @@ from functools import wraps
 from flask import (Flask, render_template_string, request, redirect,
                    url_for, flash, jsonify, session, abort)
 from werkzeug.security import generate_password_hash, check_password_hash
+import valkey_sentinel
 from valkey_client import ValkeyClient, ValkeyError
 
 # ── App setup ─────────────────────────────────────────────────────────────
@@ -351,6 +352,13 @@ def durability(info: dict) -> list[str]:
         out.append("the last RDB save failed")
     if str(info.get("maxmemory", "0")) != "0" and info.get("maxmemory_policy") != "noeviction":
         out.append("records are deleted when memory is full (maxmemory-policy)")
+    if valkey_sentinel.enabled():
+        try:
+            if any(vk._exec("CONFIG", "GET", "min-replicas-" + k)[1:] == ["0"]
+                   for k in ("to-write", "max-lag")):
+                out.append("a primary that is cut off goes on taking writes (min-replicas-to-write)")
+        except ValkeyError:
+            pass
     return out
 
 

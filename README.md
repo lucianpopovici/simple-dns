@@ -360,6 +360,56 @@ maxmemory-policy noeviction
 of the log or snapshot failed, or records can be evicted. `/metrics` has
 `dns_store_durable` (absent if an ACL refuses `INFO`), and the dashboard shows the reason.
 
+**Failover (Sentinel).** Optional. If the primary Valkey fails, a replica takes over in
+seconds, and every daemon and tool follows without a restart. It keeps *changes* possible;
+to keep answering queries, run a secondary. It needs three hosts, each with a Valkey and a
+Sentinel, and a VPN between them.
+
+1. On all three servers, besides the settings above, the same password twice, because each
+   can become the primary, and a limit that stops a primary that is cut off from the others:
+
+   ```
+   requirepass PASSWORD
+   masterauth PASSWORD
+   min-replicas-to-write 1
+   min-replicas-max-lag 10
+   ```
+
+   On two of them also `replicaof ADDRESS_OF_THE_FIRST 6379`. ACL rules are not replicated:
+   set them on all three. If both replicas are down, the primary refuses every change.
+2. `sentinel.conf` on each host (Sentinel writes to this file):
+
+   ```
+   sentinel monitor dns ADDRESS_OF_THE_FIRST 6379 2
+   sentinel auth-pass dns PASSWORD
+   sentinel down-after-milliseconds dns 5000
+   sentinel failover-timeout dns 60000
+   ```
+
+   Use addresses, not names. In containers with mapped ports, also
+   `sentinel announce-ip` and `sentinel announce-port`.
+3. For each daemon and tool:
+
+   | Env | |
+   |---|---|
+   | `DNS_VALKEY_SENTINELS` | `10.0.0.1:26379,10.0.0.2:26379,10.0.0.3:26379`. Then `DNS_VALKEY_HOST` and `_PORT` (for `resolverd` and the dashboard `VALKEY_HOST` and `_PORT`) are not used. The password variables stay as they are |
+   | `DNS_VALKEY_PRIMARY` | the name in `sentinel monitor`; default `dns` |
+   | `DNS_VALKEY_SENTINEL_PASSWORD` | if the Sentinels have `requirepass` |
+
+   An ACL user needs `+role`, and for `dnsd`, `eppd` and `dns-secret` also `+wait`,
+   `+publish` and the channel `store:confirm`.
+
+- New DNSSEC keys, steps of a rollover and EPP objects count as stored only when a replica
+  has them too. If none confirms within a second, the rollover waits and EPP answers 2400
+  (the object may exist then). Other changes can be lost if the primary fails in the same
+  moment.
+- If no Sentinel answers, the last primary stays in use as long as it still is one.
+- For a planned change of the primary use the commands in `RUNBOOK.md`, section 8, not
+  `SENTINEL FAILOVER` alone: that loses changes.
+- Replicas do not replace backups. They copy a deletion too.
+- `simple_dns` does not support Sentinel. `tools/vk-primary` prints the primary for your
+  own scripts.
+
 **Serials.** If a zone's serial in Valkey goes back while `dnsd` runs (a failover that lost
 the last changes, a restore), `dnsd` moves it past the last one it gave out, logs a
 warning, and the secondaries transfer the whole zone. So a lower serial cannot be set

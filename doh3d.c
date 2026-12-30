@@ -902,6 +902,7 @@ static void on_signal(int sig) {
 
 /* ── main ────────────────────────────────────────────────────────────────── */
 static int startup_config(void) {
+    vkc_log = dns_log;
     const char *host = getenv("DNS_VALKEY_HOST");
     const char *port = getenv("DNS_VALKEY_PORT");
     const char *pass = getenv("DNS_VALKEY_PASSWORD");

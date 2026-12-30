@@ -27,6 +27,7 @@ secrets are encrypted), the value of `DNS_STORE_ID`, and the login at the parent
 | Wrong or missing records on every server | [5](#5-a-bad-change-is-everywhere) |
 | "was deleted from Valkey", or validation fails everywhere | [6](#6-a-dnssec-key-is-lost) |
 | Secrets cannot be opened, "no key for it" | [7](#7-the-key-file-is-lost) |
+| You use Sentinel: read this before 1 to 3 | [8](#8-with-sentinel) |
 
 **First, in the shell you use:** the address of the Valkey that you repair.
 
@@ -262,11 +263,55 @@ Old backups need the old file. Take a new backup now, and put the new file offli
 
 ---
 
+## 8. With Sentinel
+
+Three Valkeys, and `DNS_VALKEY_SENTINELS` is set (README, "Failover"). For the commands of
+the other sections, take the address of the primary:
+
+```bash
+set -- $(tools/vk-primary) && export DNS_VALKEY_HOST=$1 DNS_VALKEY_PORT=$2
+```
+
+**A Valkey or its host is gone:** nothing to do at once. Another server takes over within
+seconds. Bring the old one back soon; it becomes a replica by itself. A new host starts as
+`replicaof` the primary, with a new Sentinel; then `SENTINEL RESET dns` on each Sentinel,
+one after the other, 30 seconds apart, so that they forget the old one.
+
+**Every change is refused, queries are answered:** either both replicas are down (the
+primary logs nothing, but answers `NOREPLICAS`), or two Sentinels are. Start them. To take
+changes with one server alone, until then:
+`valkey-cli -h ... CONFIG SET min-replicas-to-write 0`. New keys, rollovers and EPP still
+wait for a replica. Set it back to 1 afterwards.
+
+**Move the primary to another server** (maintenance). The pause matters: without it, the
+old primary takes changes for some seconds more, and they are lost, even EPP objects that
+were reported as stored. `SENTINEL_HOST` is any of the three.
+
+<!-- drill: planned-failover -->
+```bash
+set -- $(tools/vk-primary)
+valkey-cli -h "$1" -p "$2" CLIENT PAUSE 15000 WRITE
+valkey-cli -h "$SENTINEL_HOST" -p "${SENTINEL_PORT:-26379}" SENTINEL FAILOVER "${DNS_VALKEY_PRIMARY:-dns}"
+```
+
+If Sentinel answers `NOGOODSLAVE`, nothing happens; `CLIENT UNPAUSE` ends the pause. Changes
+are refused for about 5 seconds. **It worked if** `tools/vk-primary` prints another address,
+and a change is accepted. Stop the old one only then.
+
+**The data is lost on all three** (replicas copy an empty primary, and a deletion):
+restore a backup as in section 2 b, once. `dns-backup restore` finds the primary, and the
+replicas copy what it writes. To use the files of one server instead (section 2 a), stop
+all Sentinels first, then the two other Valkeys; get that one right; start the others, and
+the Sentinels last. Otherwise a failover happens in the middle of it.
+
+---
+
 ## Practice
 
 - **Every quarter,** with the newest real backup, on another machine:
   `dns-backup check FILE`. Better: do section 3 once, up to starting `dnsd`, on a machine
   that no secondary knows.
 - **After each change** of hosts, passwords or keys: is the offline copy still right?
+- `make check-sentinel` runs the planned failover of section 8, and kills servers.
 - `make check-dr` runs sections 1 to 6 a with two servers and a client that validates.
   Nothing it gets may be wrong, and it must always get an answer.

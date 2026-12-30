@@ -25,7 +25,7 @@ reference-only RFCs. Keep this in sync when adding or promoting items.
 | `specs/CLAUDE-loadbalance.md` | dnsd | A/AAAA rotation + health checks — **done**, archived untracked |
 | `specs/CLAUDE-forwarder.md` | dnsd | Out-of-zone forwarding — **done**, archived untracked |
 | `specs/CLAUDE-discovery.md` | dnsd | Automatic FQDN registration — **done**, archived untracked |
-| `CLAUDE-architecture.md` | all | System-level ADRs: 003 schema, 004 atomicity, 005 data access and cache, 006 keys — **accepted and built**; 007 HA/DR — proposed, specced in `CLAUDE-ha-dr.md`; 008 embedded store — pilot in resolverd |
+| `CLAUDE-architecture.md` | all | System-level ADRs: 003 schema, 004 atomicity, 005 data access and cache, 006 keys, 007 HA/DR (`CLAUDE-ha-dr.md`) — **accepted and built**; 008 embedded store — pilot in resolverd |
 | `specs/CLAUDE-rfc-additions.md` | dnsd | Batch 1–2: Adds 1–5 + doc reconciliations — **done**, archived untracked |
 | `specs/CLAUDE-rfc-additions-batch3.md` | dnsd (+libdnswire) | Batch 3: Adds 7–10 done (Add 8/9471 done 2026-07-06, alongside eppd's dnsd prerequisites); Add 11 (9824) deliberately deferred as a follow-on — archived untracked |
 | `specs/CLAUDE-rfc-additions-batch4.md` | dnsd | Batch 4: Add 12 (2317, Done) + 3258 anycast note (Done) — archived untracked |
@@ -52,7 +52,7 @@ reference-only RFCs. Keep this in sync when adding or promoting items.
 | `CLAUDE-apid-http2.md` | apid (+dashboard) | HTTP/2 over TLS, HTTP/1.0 cleartext, public DoH port with `doh_backend` — **done** |
 | `CLAUDE-policy.md` | libpolicy (new), dnsd, resolverd, apid, doh3d, dashboard | Answers filtered by network, ASN, location, person or device — **done 2026-12-28**; not yet run with full-size BGP tables |
 | `CLAUDE-key-custody.md` | libsecret (new), all daemons, tools, dashboard | ADR-006: two key-handling fixes (CSA-KEY-001, CSA-CONC-003), then private keys and shared secrets encrypted in Valkey — **fixes and Adds 1–5 done (2026-12-29); Add 6 (HSM) deferred** |
-| `CLAUDE-ha-dr.md` | dnsd, libdnswire, eppd, apid, certd, tools | ADR-007: three fixes (CSA-DATA-001, CSA-KEY-002, CSA-PROTO-007), **done 2026-12-29**, durability, backup and restore, serials, key copy, runbook (Adds 1–4, 6), **done 2026-12-30**. Open: Add 5, Sentinel |
+| `CLAUDE-ha-dr.md` | dnsd, libdnswire, eppd, apid, certd, tools | ADR-007: three fixes (CSA-DATA-001, CSA-KEY-002, CSA-PROTO-007), **done 2026-12-29**, durability, backup and restore, serials, key copy, runbook (Adds 1–4, 6), **done 2026-12-30**. D1–D6 accepted 2026-12-30. Sentinel (Add 5) **done 2026-12-30** |
 | `SECURITY_AUDIT.md` | all | Finding ledger (stable `CSA-*` IDs); last full audit 2026-11-15 @ `b0a6b32`; all findings are fixed, the last ones 2026-12-29 |
 | `CLAUDE-index.md` | (this file) | The map |
 

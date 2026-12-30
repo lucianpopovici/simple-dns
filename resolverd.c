@@ -5184,6 +5184,7 @@ static void config_load_env(void) {
         hex_dec(ckhex, g_cfg.cookie_secret, 16);
     else
         RAND_bytes(g_cfg.cookie_secret, 16);
+    vkc_log = resolverd_log;
     safe_strcpy(g_cfg.valkey_host, getenv_or("VALKEY_HOST", "127.0.0.1"),
                 sizeof(g_cfg.valkey_host));
     g_cfg.valkey_port = atoi(getenv_or("VALKEY_PORT", "6379"));

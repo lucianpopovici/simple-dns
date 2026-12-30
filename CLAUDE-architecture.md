@@ -350,7 +350,7 @@ parent action — protect it accordingly.
 
 # ADR-007: Valkey HA, persistence, and disaster recovery
 
-**Status:** Proposed; specced 2026-12-29 in `CLAUDE-ha-dr.md`, which replaces the
+**Status:** **Accepted and implemented (2026-12-30)**. Spec: `CLAUDE-ha-dr.md`, which replaces the
 recommendations below where they differ: durability and restore come before failover,
 and queries are kept up by secondaries, not by Valkey replication.
 
@@ -517,7 +517,7 @@ Lower-tier than the ADRs above but real; track and decide before GA.
 1. **ADR-003** (schema contract) and **ADR-004** (atomicity) — before the split.
 2. **ADR-006** (key custody) — at least the encrypt-at-rest floor — before any
    production signing or off-box backup.
-3. **ADR-007** (HA/DR) — before depending on a single Valkey in production.
+3. **ADR-007** (HA/DR) — done 2026-12-30.
 4. **ADR-005** (caching/QPS) — done 2026-12-29.
 5. **ADR-008** (embedded store) — pilot (option C, resolverd cache) any time;
    the dnsd zone-store role (option D) only together with ADR-005/004.

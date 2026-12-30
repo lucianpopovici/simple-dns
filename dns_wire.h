@@ -680,6 +680,10 @@ typedef struct {
     int rlen, rpos;
     long long retry_after_ms; /* after a failed connect: no new attempt before this
                                * (CLOCK_MONOTONIC ms; 0 = no back-off) */
+    long long opened_ms;      /* when the connection was made */
+    int direct;               /* always the address given, never through Sentinel: for a
+                               * server that is not our own */
+    unsigned primary;         /* which one it was made to, counted by vkc_primary_changed */
 } vkc_conn_t;
 
 typedef struct {
@@ -802,6 +806,21 @@ int vkc_scan_keys(vkc_conn_t *c, const char *pattern, char out[][256], int maxke
  * resolve, connect, or a rejected AUTH). */
 int vkc_connect_to(vkc_conn_t *c, const char *host, int port, const char *pass);
 
+/* Sentinel (ADR-007 Add 5). With DNS_VALKEY_SENTINELS set, every connection goes to the
+ * primary that the Sentinels name, and host and port above are ignored. If no Sentinel
+ * answers, the last primary stays in use while its ROLE is still "master". */
+int vkc_sentinel_on(void);
+/* The process has found another primary since `c` was connected. vkc_ensure_to looks at it,
+ * so that one connection that times out moves all of them. */
+int vkc_primary_changed(const vkc_conn_t *c);
+/* For a subscriber, before vkc_parse: wait for something to read. 0, or -1 = connect
+ * again: the primary is another one now. */
+int vkc_wait_event(const vkc_conn_t *c);
+/* 1 = a replica has every write made so far on the server at the other end of `c`, or
+ * Sentinel is not in use. 0 = not confirmed within a second; the writes are not undone.
+ * Same contract as vkc_cmd. */
+__attribute__((warn_unused_result)) int vkc_confirm(vkc_conn_t *c);
+
 /* Connect if there is no connection (c->fd < 0); an existing connection is
  * trusted as-is — no PING round trip per command (PERF-001). A dead
  * connection shows up as a failed command: use vkc_call_to, which reconnects,
@@ -830,6 +849,7 @@ typedef void (*keyspace_on_key_fn)(const char *key, void *ctx);
 typedef void (*keyspace_catchup_fn)(void *ctx);
 
 typedef void (*vkc_log_fn)(int level, const char *fmt, ...);
+extern vkc_log_fn vkc_log; /* for what the client itself has to say; NULL = stderr, warnings only */
 
 /* Config for keyspace_watch_loop — mirrors sandbox_config_t's shape
  * (daemon-scoped config + callback + log fn) rather than a long parameter

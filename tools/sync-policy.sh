@@ -106,7 +106,7 @@ for peer; do
         continue
         ;;
     esac
-    on_peer() { DNS_VALKEY_HOST=$host DNS_VALKEY_PORT=$port "$tool" "$@"; }
+    on_peer() { DNS_VALKEY_SENTINELS='' DNS_VALKEY_HOST=$host DNS_VALKEY_PORT=$port "$tool" "$@"; }
     if [ "$(on_peer show active 2>/dev/null)" = "$want" ]; then
         echo "$peer: up to date"
     elif out=$(printf '%s\n' "$want" | on_peer put -) &&

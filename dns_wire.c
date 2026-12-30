@@ -20,6 +20,9 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h> /* keepalive */
+#include <pthread.h>
+#include <stdatomic.h>
 #include <netdb.h>        /* getaddrinfo — vkc_connect_to */
 #include <arpa/inet.h>    /* inet_pton — RFC 9460 ipv4hint/ipv6hint */
 #include <openssl/evp.h>  /* nsec3_hash_raw */
@@ -2394,6 +2397,8 @@ int vkc_readbytes(vkc_conn_t *c, char *out, int n) {
     return n;
 }
 
+static void refused_write(vkc_conn_t *c, const char *err);
+
 int vkc_parse(vkc_conn_t *c, vkc_reply_t *r) {
     char line[512];
     if (vkc_readline(c, line, sizeof(line)) < 0)
@@ -2413,6 +2418,7 @@ int vkc_parse(vkc_conn_t *c, vkc_reply_t *r) {
         case '-':
             r->type = 1;
             safe_strcpy(r->str, line + 1, sizeof(r->str));
+            refused_write(c, r->str);
             return 0;
         case ':':
             r->type = 3;
@@ -2787,6 +2793,246 @@ static long long vkc_now_ms(void) {
 
 char vkc_client_name[1024] = VKC_CLIENT_NAME;
 
+/* ── Sentinel (ADR-007 Add 5) ─────────────────────────────────────────────── */
+#define SENTINELS_MAX 9
+#define SENTINEL_TIMEOUT_MS 300
+
+typedef struct {
+    char host[256];
+    int port;
+} vkc_hostport_t;
+
+vkc_log_fn vkc_log = NULL;
+
+static struct {
+    pthread_once_t once;
+    pthread_mutex_t mu; /* order, last, silent */
+    int on, n;          /* on with n == 0: set, but not usable */
+    vkc_hostport_t at[SENTINELS_MAX];
+    char name[128], pass[256];
+    int order[SENTINELS_MAX];
+    vkc_hostport_t last; /* the last one that was a primary */
+    int silent;          /* no Sentinel answered last time */
+    atomic_uint primary; /* counts the changes of last */
+} g_sen = {.once = PTHREAD_ONCE_INIT, .mu = PTHREAD_MUTEX_INITIALIZER};
+
+#define SAY(level, ...)                                                                            \
+    do {                                                                                           \
+        if (vkc_log)                                                                               \
+            vkc_log(level, __VA_ARGS__);                                                           \
+        else if ((level) <= 4)                                                                     \
+            fprintf(stderr, __VA_ARGS__);                                                          \
+    } while (0)
+
+/* "host", "host:port", "[v6]:port" or a bare IPv6 address. 0 / -1. */
+static int hostport_parse(char *s, vkc_hostport_t *out, int port) {
+    char *end = NULL, *p = NULL;
+    if (*s == '[') {
+        if (!(end = strchr(++s, ']')))
+            return -1;
+        *end++ = 0;
+        if (*end && *end != ':')
+            return -1;
+        p = *end ? end + 1 : NULL;
+    } else if ((end = strchr(s, ':')) && !strchr(end + 1, ':')) {
+        *end = 0;
+        p = end + 1;
+    }
+    if (p) {
+        long v = strtol(p, &end, 10);
+        if (end == p || *end || v < 1 || v > 65535)
+            return -1;
+        port = (int) v;
+    }
+    if (!*s || strlen(s) >= sizeof(out->host))
+        return -1;
+    memcpy(out->host, s, strlen(s) + 1);
+    out->port = port;
+    return 0;
+}
+
+static void sentinel_load(void) {
+    const char *v = getenv("DNS_VALKEY_SENTINELS");
+    if (!v || !*v)
+        return;
+    g_sen.on = 1;
+    const char *name = getenv("DNS_VALKEY_PRIMARY"), *pw = getenv("DNS_VALKEY_SENTINEL_PASSWORD");
+    snprintf(g_sen.name, sizeof(g_sen.name), "%s", name && *name ? name : "dns");
+    snprintf(g_sen.pass, sizeof(g_sen.pass), "%s", pw ? pw : "");
+    char *copy = strdup(v), *save = NULL;
+    int n = 0, bad = !copy;
+    for (char *t = copy ? strtok_r(copy, ", ", &save) : NULL; t && !bad;
+         t = strtok_r(NULL, ", ", &save)) {
+        bad = n == SENTINELS_MAX || hostport_parse(t, &g_sen.at[n], 26379) < 0;
+        g_sen.order[n] = n;
+        n += !bad;
+    }
+    free(copy);
+    g_sen.n = bad ? 0 : n;
+    if (!g_sen.n) /* not the fixed address instead: that could be a replica */
+        SAY(3 /* LOG_ERR */,
+            "[Valkey] DNS_VALKEY_SENTINELS is not a list of host:port (at most %d): no "
+            "connection is made\n",
+            SENTINELS_MAX);
+}
+
+int vkc_sentinel_on(void) {
+    pthread_once(&g_sen.once, sentinel_load);
+    return g_sen.on;
+}
+
+static int vkc_connect_addr(vkc_conn_t *c, const struct sockaddr_storage *ss, socklen_t len,
+                            int ms);
+static socklen_t vkc_addr(const char *host, int port, int family, struct sockaddr_storage *ss);
+
+/* IPv4 first, as before IPv6 was tried at all */
+static int vkc_open(vkc_conn_t *c, const char *host, int port, int ms) {
+    static const int fam[] = {AF_INET, AF_INET6};
+    vkc_drop(c);
+    for (int i = 0; i < 2; i++) {
+        struct sockaddr_storage ss;
+        socklen_t len = vkc_addr(host, port, fam[i], &ss);
+        if (len && vkc_connect_addr(c, &ss, len, ms) == 0)
+            return 0;
+    }
+    return -1;
+}
+
+/* What one Sentinel says: 1 = out is set, 0 = it does not know, -1 = no answer.
+ * Leaves `c` closed. */
+static int sentinel_ask(vkc_conn_t *c, vkc_reply_t *r, const vkc_hostport_t *s,
+                        vkc_hostport_t *out) {
+    int rc = -1;
+    struct timeval tv = {.tv_usec = SENTINEL_TIMEOUT_MS * 1000};
+    if (vkc_open(c, s->host, s->port, SENTINEL_TIMEOUT_MS) < 0)
+        return -1;
+    setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    if (g_sen.pass[0] && (vkc_cmd(c, r, 2, "AUTH", g_sen.pass) < 0 || r->type == 1))
+        goto done;
+    if (vkc_cmd(c, r, 3, "SENTINEL", "GET-MASTER-ADDR-BY-NAME", g_sen.name) < 0 || r->type == 1)
+        goto done;
+    rc = 0;
+    if (r->type != 5 || r->count != 2 || vkc_parse(c, r) < 0 || r->type != 2)
+        goto done;
+    /* An address, not a name: a chroot may have no resolver. */
+    struct in6_addr a;
+    size_t len = strlen(r->str);
+    if (len >= sizeof(out->host) ||
+        (inet_pton(AF_INET, r->str, &a) != 1 && inet_pton(AF_INET6, r->str, &a) != 1))
+        goto done;
+    memcpy(out->host, r->str, len + 1);
+    if (vkc_parse(c, r) < 0 || r->type != 2)
+        goto done;
+    out->port = atoi(r->str);
+    rc = out->port > 0 && out->port < 65536;
+done:
+    vkc_drop(c);
+    return rc;
+}
+
+/* Where the primary is. 1 = a Sentinel says so, 0 = the last one known, -1 = unknown. */
+static int sentinel_primary(vkc_conn_t *c, vkc_reply_t *r, vkc_hostport_t *out) {
+    int order[SENTINELS_MAX], got = -1, unknown = 0;
+    pthread_mutex_lock(&g_sen.mu);
+    memcpy(order, g_sen.order, sizeof(order));
+    pthread_mutex_unlock(&g_sen.mu);
+    for (int i = 0; i < g_sen.n && got < 0; i++) {
+        int rc = sentinel_ask(c, r, &g_sen.at[order[i]], out);
+        if (rc > 0)
+            got = order[i];
+        unknown |= rc == 0;
+    }
+    pthread_mutex_lock(&g_sen.mu);
+    int was = g_sen.silent, known = g_sen.last.port != 0;
+    g_sen.silent = got < 0;
+    if (got >= 0 && g_sen.order[0] != got) { /* first next time */
+        int i = 1;
+        while (g_sen.order[i] != got)
+            i++;
+        for (; i > 0; i--)
+            g_sen.order[i] = g_sen.order[i - 1];
+        g_sen.order[0] = got;
+    }
+    if (got < 0)
+        *out = g_sen.last;
+    pthread_mutex_unlock(&g_sen.mu);
+    if (got < 0 && !was)
+        SAY(4 /* LOG_WARNING */, "[Valkey] no Sentinel %s: %s%s\n",
+            unknown ? "knows the primary (DNS_VALKEY_PRIMARY)" : "answers",
+            known ? "staying with the last primary, " : "and no primary is known yet",
+            known ? out->host : "");
+    else if (got >= 0 && was)
+        SAY(5 /* LOG_NOTICE */, "[Valkey] Sentinel answers again\n");
+    return got >= 0 ? 1 : known ? 0 : -1;
+}
+
+/* Read and forget `n` elements, nested ones too. */
+static int vkc_skip(vkc_conn_t *c, vkc_reply_t *r, int n, int depth) {
+    for (int i = 0; i < n; i++)
+        if (vkc_parse(c, r) < 0 ||
+            (r->type == 5 && (depth == 0 || vkc_skip(c, r, r->count, depth - 1) < 0)))
+            return -1;
+    return 0;
+}
+
+/* Is the server at the other end a primary? Sentinel names the old one until the failover
+ * is done, and that one may be back already. */
+static int is_primary(vkc_conn_t *c, vkc_reply_t *r, const vkc_hostport_t *at) {
+    if (vkc_cmd(c, r, 1, "ROLE") < 0)
+        return 0;
+    if (r->type == 1)
+        SAY(3 /* LOG_ERR */, "[Valkey] %s refuses ROLE, which Sentinel support needs: %.200s\n",
+            at->host, r->str);
+    if (r->type != 5 || r->count < 1)
+        return 0;
+    int n = r->count;
+    if (vkc_parse(c, r) < 0 || r->type != 2 || strcmp(r->str, "master") != 0 ||
+        vkc_skip(c, r, n - 1, 3) < 0)
+        return 0;
+    pthread_mutex_lock(&g_sen.mu);
+    int changed = g_sen.last.port != at->port || strcmp(g_sen.last.host, at->host) != 0;
+    g_sen.last = *at;
+    c->primary = atomic_fetch_add(&g_sen.primary, (unsigned) changed) + (unsigned) changed;
+    pthread_mutex_unlock(&g_sen.mu);
+    if (changed)
+        SAY(5 /* LOG_NOTICE */, "[Valkey] the primary is %s port %d\n", at->host, at->port);
+    return 1;
+}
+
+int vkc_primary_changed(const vkc_conn_t *c) {
+    return !c->direct && vkc_sentinel_on() && c->primary != atomic_load(&g_sen.primary);
+}
+
+int vkc_wait_event(const vkc_conn_t *c) {
+    struct pollfd p = {.fd = c->fd, .events = POLLIN};
+    while (vkc_sentinel_on() && c->rpos >= c->rlen && poll(&p, 1, 1000) == 0)
+        if (vkc_primary_changed(c))
+            return -1;
+    return 0;
+}
+
+int vkc_confirm(vkc_conn_t *c) {
+    if (c->direct || !vkc_sentinel_on())
+        return 1;
+    /* WAIT covers what this connection wrote. The PUBLISH, which is replicated after
+     * everything before it, makes it cover the writes of the others too. */
+    vkc_reply_t r;
+    int rc = vkc_cmd(c, &r, 3, "PUBLISH", "store:confirm", "1");
+    if (rc == 0 && r.type != 1)
+        rc = vkc_cmd(c, &r, 3, "WAIT", "1", "1000");
+    if (rc < 0)
+        vkc_drop(c);
+    return rc == 0 && r.type == 3 && r.integer >= 1;
+}
+
+/* A write refused because the server is not, or no longer, a working primary: another one
+ * may be. Not more often than once a second, for when there is no other. */
+static void refused_write(vkc_conn_t *c, const char *err) {
+    if ((strncmp(err, "READONLY", 8) == 0 || strncmp(err, "NOREPLICAS", 10) == 0) && !c->direct &&
+        vkc_sentinel_on() && vkc_now_ms() - c->opened_ms >= VKC_RECONNECT_BACKOFF_MS)
+        vkc_drop(c);
+}
+
 static int vkc_connect_once(vkc_conn_t *c, const char *host, int port, const char *pass);
 
 /* Wraps the connect with a back-off: after a failure, calls within
@@ -2832,12 +3078,13 @@ static socklen_t vkc_addr(const char *host, int port, int family, struct sockadd
     return len;
 }
 
-static int vkc_connect_addr(vkc_conn_t *c, const struct sockaddr_storage *ss, socklen_t len) {
+static int vkc_connect_addr(vkc_conn_t *c, const struct sockaddr_storage *ss, socklen_t len,
+                            int ms) {
     c->fd = socket(ss->ss_family, SOCK_STREAM, 0);
     if (c->fd < 0)
         return -1;
     /* On Linux SO_SNDTIMEO also bounds connect(); commands get 4 s after. */
-    struct timeval ctv = {.tv_sec = 0, .tv_usec = VKC_CONNECT_TIMEOUT_MS * 1000};
+    struct timeval ctv = {.tv_sec = ms / 1000, .tv_usec = (ms % 1000) * 1000};
     struct timeval tv = {.tv_sec = 4};
     setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(c->fd, SOL_SOCKET, SO_SNDTIMEO, &ctv, sizeof(ctv));
@@ -2847,26 +3094,38 @@ static int vkc_connect_addr(vkc_conn_t *c, const struct sockaddr_storage *ss, so
         return -1;
     }
     setsockopt(c->fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    /* A subscriber only waits: without this it never notices that the host is gone. */
+    static const int on = 1, idle = 5, every = 2, tries = 3;
+    setsockopt(c->fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
+    setsockopt(c->fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+    setsockopt(c->fd, IPPROTO_TCP, TCP_KEEPINTVL, &every, sizeof(every));
+    setsockopt(c->fd, IPPROTO_TCP, TCP_KEEPCNT, &tries, sizeof(tries));
     return 0;
 }
 
 static int vkc_connect_once(vkc_conn_t *c, const char *host, int port, const char *pass) {
-    vkc_drop(c);
-    /* IPv4 first, as before IPv6 was tried at all */
-    struct sockaddr_storage ss;
-    socklen_t len = vkc_addr(host, port, AF_INET, &ss);
-    if (!len || vkc_connect_addr(c, &ss, len) != 0) {
-        len = vkc_addr(host, port, AF_INET6, &ss);
-        if (!len || vkc_connect_addr(c, &ss, len) != 0)
-            return -1;
-    }
     vkc_reply_t r;
+    vkc_hostport_t at;
+    int sentinel = !c->direct && vkc_sentinel_on();
+    if (sentinel) {
+        if (sentinel_primary(c, &r, &at) < 0)
+            return -1;
+        host = at.host;
+        port = at.port;
+    }
+    if (vkc_open(c, host, port, VKC_CONNECT_TIMEOUT_MS) < 0)
+        return -1;
+    c->opened_ms = vkc_now_ms();
     if (pass && pass[0]) {
         if (vkc_cmd(c, &r, 2, "AUTH", pass) < 0 || r.type == 1) {
             close(c->fd);
             c->fd = -1;
             return -1;
         }
+    }
+    if (sentinel && !is_primary(c, &r, &at)) {
+        vkc_drop(c);
+        return -1;
     }
     vkc_cmd(c, &r, 2, "SELECT", "0");
     /* Marks a client that can read sealed secrets: `dns-secret enable` looks for
@@ -2882,7 +3141,7 @@ int vkc_ensure_to(vkc_conn_t *c, const char *host, int port, const char *pass) {
          * server closed it (EOF) or left stray bytes (desync), and HUP/ERR
          * mean it is gone — reconnect in all of those cases. */
         struct pollfd p = {.fd = c->fd, .events = POLLIN | POLLRDHUP};
-        if (c->rpos < c->rlen ||
+        if (c->rpos < c->rlen || vkc_primary_changed(c) ||
             (poll(&p, 1, 0) > 0 && (p.revents & (POLLIN | POLLRDHUP | POLLHUP | POLLERR))))
             vkc_drop(c);
     }
@@ -2976,7 +3235,7 @@ void *keyspace_watch_loop(void *arg) {
 
         for (;;) {
             vkc_reply_t hdr;
-            if (vkc_parse(&sub, &hdr) < 0)
+            if (vkc_wait_event(&sub) < 0 || vkc_parse(&sub, &hdr) < 0)
                 break;
             if (hdr.type != 5 || hdr.count < 1)
                 continue;

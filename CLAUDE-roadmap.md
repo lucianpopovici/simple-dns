@@ -610,10 +610,10 @@ Spec: `CLAUDE-ha-dr.md` (ADR-007). Behind the security-sensitive change gate.
 | 6 | **Done** — `tools/dns-backup` | Add 2 | 2, 5 |
 | 7 | **Done** — Runbook and drill | Add 6 | 3, 6 |
 | 8 | **Done** — DNSSEC keys to the secondaries | Add 4 | 3 |
-| 9 | Sentinel | Add 5 | 1, 2, 5 |
+| 9 | **Done** — Sentinel | Add 5 | 1, 2, 5 |
 
-**Release steps 1–3 on their own, before the rest.** Step 9 needs three hosts. Open owner
-decisions: D1–D6; steps 1–5 do not depend on them.
+**Release steps 1–3 on their own, before the rest.** Step 9 needs three hosts
+to be of use. D1–D6 were accepted 2026-12-30.
 
 ---
 
