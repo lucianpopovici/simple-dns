@@ -1,0 +1,708 @@
+#!/usr/bin/env python3
+"""dns-backup - take, check and restore backups of Valkey (CLAUDE-ha-dr.md, Add 2).
+
+  dns-backup take [--if-wanted] [--plain] [--no-check] [--keep N,DAYS] DIR
+  dns-backup check [--no-ds] FILE
+  dns-backup restore [--force] [--no-ds] FILE
+
+take     writes DIR/<store id>-<UTC time>.rdb.<ext>, one consistent point in time, and
+         checks it. Keeps the newest 48 and one a day for 30 days (--keep 48,30).
+         --if-wanted: only if dnsd has stored a new DNSSEC key since the last one.
+check    loads the file into a private server, never the live one, and tests it.
+restore  checks the file and copies it to the server in DNS_VALKEY_*, which must be empty.
+         --force goes on although the check found problems.
+
+DNS_VALKEY_HOST, _PORT, _PASSWORD  the live server (127.0.0.1:6379)
+DNS_BACKUP_FILTER     encrypts standard input to standard output: age -r age1...
+DNS_BACKUP_UNFILTER   the reverse, for check and restore: age -d -i /path/to/identity
+DNS_SECRETS_FILE      the key file, if secrets are sealed (dns-secret)
+DNS_BACKUP_RESOLVER   asked for the DS at the parent (IP or IP:port; else /etc/resolv.conf)
+DNS_SECRET_TOOL       dns-secret, if it is not next to this file
+
+Exit status: 0 good, 1 not done or a problem found, 2 usage. Python 3 only, no modules;
+needs valkey-cli (take) and valkey-server, or redis-*.
+"""
+import argparse
+import fcntl
+import hashlib
+import os
+import random
+import re
+import secrets
+import shlex
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+REBUILT = ("ixfr:", "stats:", "cache:", "zidx:", "backup:")  # not worth restoring, or harmful
+RESTORING = "store:restoring"  # dnsd does not start on a store that has it
+SERIAL_MARGIN = 100000  # changes that a secondary we cannot ask may be ahead by
+EXT = {"age": "age", "rage": "age", "gpg": "gpg", "gpg2": "gpg"}
+
+
+class Failed(Exception):
+    pass
+
+
+def say(text=""):
+    print(text, flush=True)
+
+
+def note(text):
+    print("dns-backup: " + text, file=sys.stderr, flush=True)
+
+
+# -- Valkey ---------------------------------------------------------------------------
+
+class Refused(Failed):
+    """An error reply."""
+
+
+class Valkey:
+    """Values are bytes: a DUMP is not text."""
+
+    def __init__(self, host, port, password=""):
+        self.where = "%s:%s" % (host, port)
+        try:
+            self.sock = socket.create_connection((host, int(port)), 10)
+        except (OSError, ValueError) as e:
+            raise Failed("cannot connect to Valkey at %s: %s" % (self.where, e)) from None
+        self.sock.settimeout(120)
+        self.f = self.sock.makefile("rb")
+        if password:
+            self("AUTH", password)
+
+    def send(self, cmds):
+        out = []
+        for args in cmds:
+            out.append(b"*%d\r\n" % len(args))
+            for a in args:
+                a = a if isinstance(a, bytes) else str(a).encode()
+                out.append(b"$%d\r\n%s\r\n" % (len(a), a))
+        self.sock.sendall(b"".join(out))
+
+    def reply(self):
+        line = self.f.readline()
+        if not line.endswith(b"\r\n"):
+            raise Failed("lost the connection to Valkey at " + self.where)
+        kind, rest = line[:1], line[1:-2]
+        if kind == b"+":
+            return rest
+        if kind == b":":
+            return int(rest)
+        if kind == b"-":
+            return Refused(rest.decode("utf-8", "replace"))
+        n = int(rest)
+        if n < 0:
+            return None
+        if kind == b"$":
+            data = self.f.read(n + 2)
+            if len(data) != n + 2:
+                raise Failed("lost the connection to Valkey at " + self.where)
+            return data[:-2]
+        return [self.reply() for _ in range(n)]
+
+    def many(self, cmds):
+        """Replies in order; an error reply is returned, not raised."""
+        try:
+            self.send(cmds)
+            return [self.reply() for _ in cmds]
+        except OSError as e:
+            raise Failed("lost the connection to Valkey at %s: %s" % (self.where, e)) from None
+
+    def __call__(self, *args):
+        r = self.many([args])[0]
+        if isinstance(r, Refused):
+            raise Refused("%s: Valkey at %s answers: %s" % (args[0], self.where, r))
+        return r
+
+    def text(self, key):
+        v = self("GET", key)
+        return v.decode("utf-8", "replace") if v is not None else ""
+
+    def keys(self):
+        seen, cursor = set(), b"0"
+        while True:
+            cursor, batch = self("SCAN", cursor, "COUNT", 1000)
+            seen.update(batch)
+            if cursor == b"0":
+                return sorted(seen)
+
+
+def live():
+    return Valkey(os.environ.get("DNS_VALKEY_HOST") or "127.0.0.1",
+                  os.environ.get("DNS_VALKEY_PORT") or 6379,
+                  os.environ.get("DNS_VALKEY_PASSWORD") or "")
+
+
+def program(name):
+    for n in ("valkey-" + name, "redis-" + name):
+        if shutil.which(n):
+            return n
+    raise Failed("neither valkey-%s nor redis-%s is on PATH" % (name, name))
+
+
+class PrivateServer:
+    """The data of an RDB file in a server of its own: loopback, a random password."""
+
+    def __init__(self, tmp):  # tmp holds dump.rdb
+        password = secrets.token_hex(24)
+        exe = program("server")
+        for _ in range(20):
+            port = random.randrange(20000, 60000)
+            log = os.path.join(tmp, "server.log")
+            conf = ('bind 127.0.0.1\nport %d\nrequirepass %s\ndir "%s"\ndbfilename dump.rdb\n'
+                    'save ""\nappendonly no\ndaemonize no\n' % (port, password, tmp))
+            with open(log, "wb") as f:
+                self.p = subprocess.Popen([exe, "-"], stdin=subprocess.PIPE, stdout=f, stderr=f)
+            self.p.stdin.write(conf.encode())  # not in an argument: others could read it
+            self.p.stdin.close()
+            self.host, self.port, self.password = "127.0.0.1", port, password
+            while self.p.poll() is None:
+                try:
+                    self.v = Valkey(self.host, port, password)
+                    self.v("PING")
+                    return
+                except Refused as e:
+                    if "LOADING" not in str(e):
+                        break  # somebody else's port
+                except Failed:
+                    pass
+                time.sleep(0.1)
+            self.stop()
+            with open(log, errors="replace") as f:
+                text = f.read()
+            if "ddress already in use" not in text and "WRONGPASS" not in text and self.p.returncode != -9:
+                last = [re.sub(r"^\d+:\w \d+ \w+ \d+ [\d:.]+ . ", "", x) for x in text.splitlines()][-3:]
+                raise Failed("the backup does not load: " + " / ".join(last))
+        raise Failed("no free port for a private server")
+
+    def stop(self):
+        if self.p.poll() is None:
+            self.p.kill()
+        self.p.wait()
+
+
+def private_dir():
+    """In memory if possible: the data is in clear while it is checked."""
+    base = os.environ.get("TMPDIR")
+    if not base and os.access("/dev/shm", os.W_OK):
+        base = "/dev/shm"
+    return tempfile.TemporaryDirectory(prefix="dns-backup-", dir=base)  # mode 0700
+
+
+# -- DNS ------------------------------------------------------------------------------
+
+def host_port(s, port=53):
+    s = s.strip()
+    m = re.fullmatch(r"\[(.*)\](?::(\d+))?", s) or re.fullmatch(r"([^:]*)(?::(\d+))?", s)
+    return (m[1], int(m[2] or port)) if m else (s, port)
+
+
+def skip_name(m, p):
+    while m[p]:
+        if m[p] >= 0xC0:
+            return p + 2
+        p += 1 + m[p]
+    return p + 1
+
+
+def ask(server, name, rdtype, recurse):
+    """(rcode, authoritative, [rdata offset and length]) and the message, or None."""
+    qid = secrets.randbits(16)
+    q = struct.pack(">6H", qid, 0x0100 if recurse else 0, 1, 0, 0, 0)
+    for label in name.strip(".").split("."):
+        if label:
+            q += bytes([len(label.encode())]) + label.encode()
+    q += b"\0" + struct.pack(">2H", rdtype, 1)
+    m = b""
+    try:
+        fam = socket.AF_INET6 if ":" in server[0] else socket.AF_INET
+        with socket.socket(fam, socket.SOCK_DGRAM) as s:
+            s.connect(server)
+            for wait in (1, 2):
+                s.settimeout(wait)
+                s.send(q)
+                try:
+                    m = s.recv(4096)
+                except socket.timeout:
+                    continue
+                if m[:2] == q[:2]:
+                    break
+        if len(m) < 12 or m[:2] != q[:2]:
+            return None
+        if m[2] & 2:  # truncated
+            with socket.create_connection(server, 3) as s, s.makefile("rb") as f:
+                s.sendall(struct.pack(">H", len(q)) + q)
+                m = f.read(struct.unpack(">H", f.read(2))[0])
+        p, found = skip_name(m, 12) + 4, []
+        for _ in range(struct.unpack(">H", m[6:8])[0]):
+            p = skip_name(m, p)
+            t, _, _, n = struct.unpack(">HHIH", m[p:p + 10])
+            p += 10
+            if t == rdtype:
+                found.append((p, n))
+            p += n
+        return m[3] & 15, bool(m[2] & 4), found, m
+    except (OSError, IndexError, struct.error, UnicodeError):
+        return None
+
+
+def soa_serial(server, zone):
+    r = ask(server, zone, 6, False)
+    if not r or r[0] or not r[1] or not r[2]:
+        return None
+    p = skip_name(r[3], skip_name(r[3], r[2][0][0]))
+    return struct.unpack(">I", r[3][p:p + 4])[0]
+
+
+def resolver():
+    s = os.environ.get("DNS_BACKUP_RESOLVER")
+    if s:
+        return host_port(s)
+    try:
+        with open("/etc/resolv.conf") as f:
+            m = re.search(r"^\s*nameserver\s+(\S+)", f.read(), re.M)
+    except OSError:
+        m = None
+    return (m[1], 53) if m else None
+
+
+# -- check ----------------------------------------------------------------------------
+
+def secret_tool(srv):
+    tool = os.environ.get("DNS_SECRET_TOOL") or os.path.join(
+        os.path.dirname(os.path.realpath(__file__)), "dns-secret")
+    env = dict(os.environ, DNS_VALKEY_HOST=srv.host, DNS_VALKEY_PORT=str(srv.port),
+               DNS_VALKEY_PASSWORD=srv.password)
+    try:
+        r = subprocess.run([tool, "check"], env=env, capture_output=True, text=True, check=False)
+    except OSError as e:
+        raise Failed("cannot run %s (make tools/dns-secret): %s" % (tool, e)) from None
+    return r
+
+
+def inspect(srv, ask_parent=True):
+    """Print what is in the backup. Returns the problems."""
+    v, bad = srv.v, []
+    keys = [k.decode("utf-8", "replace") for k in v.keys()]
+    count = lambda prefix: sum(k.startswith(prefix) for k in keys)
+    sid, schema = v.text("store:id"), v.text("schema:version")
+    say("store:id        " + (sid or "none"))
+    say("schema          " + (schema or "none"))
+    if not sid:
+        bad.append("no store:id: dnsd would take this for another store")
+    if not schema:
+        bad.append("no schema:version")
+    if RESTORING in keys:
+        bad.append("it was taken from a store that was only partly restored")
+
+    first = v.text("config:zone_name")
+    zones = {k.split(":", 1)[1] for k in keys if k.startswith("zone_table:")} | set(serial_keys(v, keys))
+    zones |= {first} if first else set()
+    say("zones           %d" % len(zones))
+    if not zones:
+        bad.append("no zone")
+    say("zone records    %d names and types" % count("zone:"))
+    say("leases          %d" % (count("ddns:") + count("srp:")))
+    epp = {}
+    for k in keys:
+        if k.startswith("epp:") and k.count(":") > 1:
+            epp[k.split(":")[1]] = epp.get(k.split(":")[1], 0) + 1
+    say("registry        " + (", ".join("%d %s" % (n, k) for k, n in sorted(epp.items())) or "empty"))
+
+    r = secret_tool(srv)
+    pairs, ksk = {}, {}
+    for line in r.stdout.splitlines():
+        f = line.split("\t")
+        if f[0] == "schema:version" or len(f) < 3:
+            continue
+        if f[2] == "unusable":
+            bad.append("%s: %s" % (f[0], f[4] if len(f) > 4 else "cannot be read"))
+        if f[1] != "dnssec" or f[2] in ("empty", "unusable") or f[0].count(":") < 2:
+            continue
+        zone, name = f[0][7:].rsplit(":", 1)
+        pairs.setdefault(zone, set()).add(name)
+        if name.startswith("ksk") and len(f) >= 7:
+            ksk.setdefault(zone, []).append((int(f[5]), int(f[4]), f[6]))
+    if r.returncode and not any(": " in b and b.split(":")[0] in ("dnssec", "config", "cert", "acme")
+                                for b in bad):
+        bad.append("dns-secret: " + (r.stderr.strip().replace("\n", " ") or "failed"))
+    for zone, names in sorted(pairs.items()):
+        for alg in ("", "_ed25519"):
+            if ("ksk" + alg in names) != ("zsk" + alg in names):
+                bad.append("%s: half of a key pair is missing (%s)" % (zone, ", ".join(sorted(names))))
+
+    serials = serial_keys(v, keys)
+    server = resolver() if ask_parent else None
+    say()
+    for zone in sorted(zones):
+        text = "%-32s" % zone
+        if zone in serials:
+            text += " serial %d" % (int(v.text(serials[zone]) or 0) & 0xFFFFFFFF)
+        if zone in ksk:
+            text += "  KSK " + "/".join(str(t) for t, _, _ in ksk[zone])
+            if ask_parent:
+                state, server, problem = parent_ds(server, zone, ksk[zone])
+                text += "  " + state
+                if problem:
+                    bad.append("%s: %s" % (zone, problem))
+        say(text)
+    return bad
+
+
+def parent_ds(server, zone, ksk):
+    """(what the parent says, the server to ask next, a problem or None)"""
+    if not server:
+        return "DS: not asked", None, None
+    r = ask(server, zone, 43, True)
+    if not r or r[0] not in (0, 3):
+        note("%s: cannot ask for the DS at the parent; not compared" % zone)
+        return "DS: not known", None if not r else server, None
+    if r[1] and r[2]:  # dnsd answers for its own zone, from the same keys
+        note("%s: the resolver is a server of the zone itself; DS not compared" % zone)
+        return "DS: not known", server, None
+    if not r[2]:
+        return "no DS at the parent", server, None
+    for p, n in r[2]:
+        tag, alg, dt = struct.unpack(">HBB", r[3][p:p + 4])
+        digest = r[3][p + 4:p + n].hex()
+        if any((tag, alg) == (t, a) and (dt != 2 or digest == d) for t, a, d in ksk):
+            return "DS matches", server, None
+    return "DS DIFFERS", server, "no key matches the DS at the parent: validation would fail"
+
+
+def serial_keys(v, keys):
+    """zone -> the key of its serial"""
+    out = {k[12:-7]: k for k in keys if k.startswith("config:zone:") and k.endswith(":serial")}
+    first = v.text("config:zone_name")
+    if first and "config:zone_serial" in keys:
+        out[first] = "config:zone_serial"
+    return out
+
+
+def report(bad):
+    say()
+    for b in bad:
+        say("PROBLEM  " + b)
+    say("%d problem(s): do not rely on this backup" % len(bad) if bad else "The backup is good.")
+    return bool(bad)
+
+
+# -- take -----------------------------------------------------------------------------
+
+def run_filter(variable, src, dst):
+    argv = shlex.split(os.environ[variable])
+    try:
+        with open(src, "rb") as i:
+            r = subprocess.run(argv, stdin=i, stdout=dst, check=False)
+    except OSError as e:
+        raise Failed("%s: %s" % (variable, e)) from None
+    if r.returncode:
+        raise Failed("%s failed: %s" % (variable, argv[0]))
+
+
+def key_file_apart(d):
+    f = os.environ.get("DNS_SECRETS_FILE")
+    if f and os.path.commonpath([os.path.realpath(f), os.path.realpath(d)]) == os.path.realpath(d):
+        raise Failed("the key file %s is inside %s: whoever gets the backups could open them" % (f, d))
+
+
+def dump(path):
+    env = dict(os.environ)
+    if env.get("DNS_VALKEY_PASSWORD"):
+        env["VALKEYCLI_AUTH"] = env["REDISCLI_AUTH"] = env["DNS_VALKEY_PASSWORD"]
+    cmd = [program("cli"), "-h", env.get("DNS_VALKEY_HOST") or "127.0.0.1", "-p",
+           env.get("DNS_VALKEY_PORT") or "6379", "--rdb", path]
+    r = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
+    ok = r.returncode == 0 and os.path.exists(path) and os.path.getsize(path) > 16
+    if ok:
+        with open(path, "rb") as f:
+            ok = f.read(5) in (b"REDIS", b"VALKE")
+    if not ok:
+        last = r.stdout.decode("utf-8", "replace").strip().splitlines()[-1:]
+        raise Failed("Valkey did not send its data: " + "".join(last))
+
+
+def prune(d, sid, newest, days):
+    """Keep the newest ones, and the last one of each of so many days."""
+    pat = re.compile(re.escape(sid) + r"-(\d{8})T\d{6}Z\.rdb(\.\w+)?")
+    mine = sorted((f for f in os.listdir(d) if pat.fullmatch(f)), reverse=True)
+    keep, seen = set(mine[:newest]), []
+    for f in mine:
+        day = pat.fullmatch(f)[1]
+        if day not in seen:
+            seen.append(day)
+            if len(seen) <= days:
+                keep.add(f)
+    for f in mine:
+        if f not in keep:
+            for x in (f, f + ".txt"):
+                try:
+                    os.unlink(os.path.join(d, x))
+                except FileNotFoundError:
+                    pass
+
+
+def take(a):
+    if not os.path.isdir(a.dir):
+        raise Failed("%s is not a directory" % a.dir)
+    key_file_apart(a.dir)
+    filt = os.environ.get("DNS_BACKUP_FILTER") or ""
+    if not a.plain and not filt:
+        raise Failed("DNS_BACKUP_FILTER is not set: the backup would be readable (--plain to allow that)")
+    v = live()
+    if a.if_wanted and not v("EXISTS", "backup:wanted"):
+        return 0
+    sid = v.text("store:id")
+    if not re.fullmatch(r"[0-9A-Za-z]+", sid):
+        raise Failed("Valkey has no store:id: it is empty, or has lost its data. No backup taken")
+    with open(os.path.join(a.dir, ".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if a.if_wanted and not v("EXISTS", "backup:wanted"):
+            return 0  # the other one was after the change
+        # before the copy: a key that is stored meanwhile asks for another one
+        wanted = v("DEL", "backup:wanted")
+        try:
+            return take_locked(a, v, sid, "" if a.plain else filt)
+        except BaseException:
+            if wanted:
+                v("SET", "backup:wanted", "1")
+            raise
+
+
+def take_locked(a, v, sid, filt):
+    for f in os.listdir(a.dir):
+        if f.startswith(".tmp-"):  # of a run that was killed
+            os.unlink(os.path.join(a.dir, f))
+    bad = False
+    with private_dir() as tmp:
+        rdb = os.path.join(tmp, "dump.rdb")
+        now = int(time.time())
+        dump(rdb)
+        if not a.no_check:
+            srv = PrivateServer(tmp)
+            try:
+                if srv.v.text("store:id") != sid:
+                    raise Failed("the copy has another store:id than the server")
+                bad = report(inspect(srv))
+            finally:
+                srv.stop()
+        base = "%s-%s.rdb" % (sid, time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now)))
+        if filt:
+            base += "." + EXT.get(os.path.basename(shlex.split(filt)[0]), "enc")
+        fd, part = tempfile.mkstemp(prefix=".tmp-", dir=a.dir)  # mode 0600
+        with os.fdopen(fd, "wb") as out:
+            if filt:
+                run_filter("DNS_BACKUP_FILTER", rdb, out)
+            else:
+                with open(rdb, "rb") as i:
+                    shutil.copyfileobj(i, out)
+            out.flush()
+            os.fsync(out.fileno())
+    size = os.path.getsize(part)
+    if not size:
+        raise Failed("DNS_BACKUP_FILTER wrote nothing")
+    path = os.path.join(a.dir, base)
+    info = v("INFO", "server").decode("utf-8", "replace")
+    version = re.search(r"^valkey_version:(\S+)", info, re.M) or re.search(r"^redis_version:(\S+)", info, re.M)
+    with open(os.open(path + ".txt", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        f.write("server %s\nsha256 %s\nbytes %d\nchecked %s\n" % (
+            version[1] if version else "?", sha256(part), size,
+            "no" if a.no_check else "with problems" if bad else "yes"))
+    os.rename(part, path)
+    dirfd = os.open(a.dir, os.O_RDONLY)
+    os.fsync(dirfd)
+    os.close(dirfd)
+    say(path)
+    if bad:  # better than none, but it does not count as one
+        return 1
+    if v.text("store:id") == sid:
+        v("SET", "backup:last", "%d|%d" % (now, size))
+    prune(a.dir, sid, *a.keep)
+    return 0
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+# -- check and restore ----------------------------------------------------------------
+
+def opened(path, tmp):
+    """The backup, decrypted, as a private server."""
+    want = version = None
+    if os.path.exists(path + ".txt"):
+        with open(path + ".txt") as f:
+            text = dict(x.split(" ", 1) for x in f.read().splitlines() if " " in x)
+        want, version = text.get("sha256"), text.get("server")
+    try:
+        if want and sha256(path) != want:
+            raise Failed("%s is damaged: its checksum is not the one in %s.txt" % (path, path))
+        with open(path, "rb") as f:
+            clear = f.read(5) in (b"REDIS", b"VALKE")
+        rdb = os.path.join(tmp, "dump.rdb")
+        if clear:
+            shutil.copyfile(path, rdb)
+        else:
+            if not os.environ.get("DNS_BACKUP_UNFILTER"):
+                raise Failed("it is encrypted: set DNS_BACKUP_UNFILTER, for example 'age -d -i FILE'")
+            with open(rdb, "wb") as out:
+                run_filter("DNS_BACKUP_UNFILTER", path, out)
+    except OSError as e:
+        raise Failed(str(e)) from None
+    try:
+        return PrivateServer(tmp)
+    except Failed as e:
+        raise Failed("%s%s" % (e, " (it is from server version %s; a server cannot read the data of a "
+                                  "newer one)" % version if version else "")) from None
+
+
+def check(a):
+    with private_dir() as tmp:
+        srv = opened(a.file, tmp)
+        try:
+            return report(inspect(srv, not a.no_ds))
+        finally:
+            srv.stop()
+
+
+def later(a, b):
+    """a comes after b (RFC 1982)."""
+    return a != b and (a - b) & 0xFFFFFFFF < 1 << 31
+
+
+def move_serials(v):
+    """Past everything that a secondary can have: it would ignore changes otherwise."""
+    if v.text("config:zone_role") == "secondary":
+        say("A secondary: its serials are the primary's and stay as they are.")
+        return
+    keys = [k.decode("utf-8", "replace") for k in v.keys()]
+    first = v.text("config:zone_name")
+    for zone, key in sorted(serial_keys(v, keys).items()):
+        old = int(v.text(key) or 0) & 0xFFFFFFFF
+        table = v.text("zone_table:" + zone).split("|")
+        targets = table[8] if len(table) > 8 else ""
+        if not targets and zone == first:
+            targets = v.text("config:notify_targets")
+        targets = [host_port(t) for t in targets.split(",") if t.strip()]
+        top, silent = old, 0 if targets else 1
+        for t in targets:
+            s = soa_serial(t, zone)
+            silent += s is None
+            if s is not None and later(s, top):
+                top = s
+            elif s is not None and s != top and not later(top, s):
+                note("%s: %s:%d has serial %d, which cannot be compared with %d" % ((zone,) + t + (s, old)))
+        new = (top + (SERIAL_MARGIN if silent else 1)) & 0xFFFFFFFF or 1
+        if not later(new, old):
+            raise Failed("%s: serial %d is too far ahead of %d; transfer the zone by hand" % (zone, new, old))
+        v("SET", key, new)
+        say("%-32s serial %d -> %d%s" % (zone, old, new, "" if not silent else
+                                         "  (no secondary known)" if not targets else
+                                         "  (%d of %d secondaries did not answer)" % (silent, len(targets))))
+
+
+def copy(src, dst):
+    """Every key with its expiry; store:id last, together with the end of the marker."""
+    keys = [k for k in src.keys() if k not in (b"store:id", RESTORING.encode())]
+    dst("SET", RESTORING, "1")
+    n = 0
+    for i in range(0, len(keys), 200):
+        part = keys[i:i + 200]
+        got = src.many([c for k in part for c in (("DUMP", k), ("PTTL", k))])
+        cmds = [("RESTORE", k, max(got[2 * j + 1], 0), got[2 * j]) for j, k in enumerate(part)
+                if isinstance(got[2 * j], bytes) and got[2 * j + 1] != 0]
+        for c, r in zip(cmds, dst.many(cmds)):
+            if r != b"OK":
+                raise Failed("%s: %s" % (c[1].decode("utf-8", "replace"), r))
+        n += len(cmds)
+    r = dst.many([("MULTI",), ("RESTORE", "store:id", 0, src("DUMP", "store:id")), ("DEL", RESTORING), ("EXEC",)])
+    if not isinstance(r[3], list) or r[3][0] != b"OK":
+        raise Failed("store:id: %s" % (r[3][0] if isinstance(r[3], list) else r[3]))
+    return n + 1
+
+
+def restore(a):
+    dst = live()
+    there = [k for k in dst.keys() if not k.startswith((b"stats:", b"cache:"))]
+    if there and (RESTORING.encode() not in there or b"store:id" in there):
+        raise Failed("Valkey at %s is not empty (%d keys): nothing is ever restored over other data"
+                     % (dst.where, len(there)))
+    with private_dir() as tmp:
+        srv = opened(a.file, tmp)
+        try:
+            if report(inspect(srv, not a.no_ds)) and not a.force:
+                raise Failed("nothing restored (--force to do it all the same)")
+            if not srv.v.text("store:id"):
+                raise Failed("without store:id it cannot be restored")
+            drop = [k for k in srv.v.keys() if k.startswith(tuple(p.encode() for p in REBUILT))]
+            for i in range(0, len(drop), 500):
+                srv.v("DEL", *drop[i:i + 500])
+            say()
+            move_serials(srv.v)
+            if there:
+                note("removing what an interrupted restore has left")
+                for i in range(0, len(there), 500):
+                    dst("DEL", *[k for k in there[i:i + 500] if k != RESTORING.encode()] or ["-"])
+            try:
+                n = copy(srv.v, dst)
+            except (Failed, KeyboardInterrupt) as e:
+                raise Failed("NOT COMPLETE, dnsd will not start on it; run restore again. %s" % e) from None
+            sid = srv.v.text("store:id")
+        finally:
+            srv.stop()
+    say("\nRestored %d keys to %s." % (n, dst.where))
+    if b"aof_enabled:0" in dst("INFO", "persistence"):
+        say("AOF is off there: switch it on now (README, \"Valkey settings\").")
+    say("Next: start the daemons, with DNS_STORE_ID=%s (a dnsd that is still running goes on\n"
+        "by itself), compare the key tags above with the DS at the parent, and see in the log\n"
+        "of a secondary that it transfers each zone." % sid)
+    return 0
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
+        print(__doc__, file=sys.stderr)
+        return 2
+    p = argparse.ArgumentParser(prog="dns-backup")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def keep(s):
+        n, d = (int(x) for x in s.split(","))
+        if n < 1 or d < 0:
+            raise ValueError
+        return n, d
+    t = sub.add_parser("take")
+    t.add_argument("dir")
+    t.add_argument("--if-wanted", action="store_true")
+    t.add_argument("--plain", action="store_true")
+    t.add_argument("--no-check", action="store_true")
+    t.add_argument("--keep", type=keep, default=(48, 30), metavar="N,DAYS")
+    for name in ("check", "restore"):
+        c = sub.add_parser(name)
+        c.add_argument("file")
+        c.add_argument("--no-ds", action="store_true")
+        if name == "restore":
+            c.add_argument("--force", action="store_true")
+    a = p.parse_args()
+    os.umask(0o077)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))  # so that the temporary data goes
+    try:
+        return int({"take": take, "check": check, "restore": restore}[a.cmd](a))
+    except Failed as e:
+        note(str(e))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

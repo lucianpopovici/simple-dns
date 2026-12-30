@@ -633,6 +633,9 @@ HTTP front-ends. Define and enforce this.
 | `stats:asnfeed:<source>:*` | asnfeedd (its only writes; 7 day TTL) | dashboard | `build_epoch`, `built`, `checked`, `error`, and for `live` `session` |
 | `schema:version` | dnsd (seeds on absent; raises an older minor) | dnsd, mdnsd, resolverd, certd, apid, doqd, eppd | ADR-003 schema-version contract (`major.minor`) |
 | `store:id` | dnsd (once, `SETNX`) | dnsd, eppd, apid, certd | 128 random bits, hex. Tells an emptied or another Valkey from an empty zone (CSA-KEY-002). Never deleted; part of every backup and restored **last** |
+| `backup:wanted` | dnsd (new private key stored) | `tools/dns-backup` (deletes it) | `take --if-wanted` runs only if it exists |
+| `backup:last` | `tools/dns-backup` | dnsd (`/metrics`), dashboard | `<epoch>\|<bytes>` of the last good backup. Not restored |
+| `store:restoring` | `tools/dns-backup` | dnsd | A restore has not finished: dnsd does not start |
 | `zidx:*` | dnsd (from zone:/ddns:/srp: keyspace events; reconciled on reconnect) | dnsd | Zone name index (schema 1.1): empty non-terminals answered NODATA (RFC 8020), wildcard never applied to an existing name (RFC 4592). Other writers do **not** maintain it — dnsd derives it from their writes |
 
 **Live reload (done — migration Step 6):** each daemon runs a subscriber on a

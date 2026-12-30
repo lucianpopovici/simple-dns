@@ -2662,9 +2662,15 @@ static int store_ok(void) {
     return rc != 0 && !atomic_load(&g_store_lost);
 }
 
+/* A new private key exists only here: tools/dns-backup take --if-wanted looks at this. */
+static void backup_wanted(void) {
+    vk_set("backup:wanted", "1", 0);
+}
+
 /* Would Valkey still have the data after a restart (ADR-007 Add 1)? 1 = yes, 0 = it can
  * lose some or all of it, -1 = it does not say (an ACL without INFO). */
 static atomic_int g_store_durable = -1;
+static atomic_long g_backup_last = 0; /* backup:last: when the last good one was taken */
 
 /* One field of an INFO reply; 0 = not there. */
 static int info_field(const char *info, const char *name, char *out, size_t cap) {
@@ -2680,6 +2686,9 @@ static int info_field(const char *info, const char *name, char *out, size_t cap)
 /* Runs in store_watch_thread only. Logs what has changed since the last time. */
 static void store_durable_check(void) {
     static vkc_reply_t r;
+    char last[64] = "";
+    if (vk_get3("backup:last", last, sizeof(last)) >= 0)
+        atomic_store(&g_backup_last, strtol(last, NULL, 10));
     static char said[512] = "";
     static const char *const sections[] = {"persistence", "memory"};
     char aof[8] = "", wr[8] = "ok", rdb[8] = "ok", max[24] = "0", pol[32] = "", why[512] = "";
@@ -2749,6 +2758,11 @@ static int store_open(void) {
                 "[Store] FATAL: this is not the Valkey that DNS_STORE_ID names (%s, found %s): "
                 "restore the data, or unset it to start with what is there\n",
                 g_store_id, rc ? id : "none");
+        return -1;
+    }
+    if (rc == 0 && vk_get3("store:restoring", sv, sizeof(sv)) == 1) {
+        dns_log(LOG_ERR, "[Store] FATAL: a restore of this Valkey has not finished: run "
+                         "tools/dns-backup restore again\n");
         return -1;
     }
     if (rc == 0) {
@@ -4896,6 +4910,8 @@ static int dnssec_init_key(const char *vk_key, const char *legacy_key, EVP_PKEY 
     if (set == 1)
         dns_log(LOG_INFO, "[DNSSEC] %s %s\n", label,
                 legacy ? "adopted from the legacy key" : "generated and stored");
+    if (set == 1)
+        backup_wanted();
     /* use what is stored, whoever stored it */
     rc = dnssec_load_existing(vk_key, out, tag, alg, is_ksk);
     return rc == KEY_ABSENT ? KEY_UNKNOWN : rc;
@@ -5218,6 +5234,7 @@ static void rollover_start(zone_entry_t *z) {
         dns_log(LOG_ERR, "[Rollover] %s: start transaction failed — not started\n", z->name);
         return;
     }
+    backup_wanted();
     zone_dnssec_reload(z); /* bring the next keys + phase into memory */
     serial_bump_txn_apply(z, &out[3]);
     notify_send();
@@ -5394,6 +5411,7 @@ static void ksk_rollover_start(zone_entry_t *z) {
         dns_log(LOG_ERR, "[Rollover] %s: KSK start transaction failed\n", z->name);
         return;
     }
+    backup_wanted();
     zone_dnssec_reload(z); /* bring the next KSK set + phase into memory */
     serial_bump_txn_apply(z, &out[3]);
     notify_send();
@@ -13868,6 +13886,17 @@ static void handle_metrics(int fd) {
         used += (size_t) ln;
     if (durable >= 0) {
         ln = snprintf(body + used, sizeof(body) - used, "dns_store_durable %d\n", durable);
+        if (ln > 0 && (size_t) ln < sizeof(body) - used)
+            used += (size_t) ln;
+    }
+    long backup = atomic_load(&g_backup_last);
+    if (backup > 0) {
+        ln = snprintf(body + used, sizeof(body) - used,
+                      "# HELP dns_backup_last_timestamp_seconds When the last good backup was "
+                      "taken; absent if never\n"
+                      "# TYPE dns_backup_last_timestamp_seconds gauge\n"
+                      "dns_backup_last_timestamp_seconds %ld\n",
+                      backup);
         if (ln > 0 && (size_t) ln < sizeof(body) - used)
             used += (size_t) ln;
     }

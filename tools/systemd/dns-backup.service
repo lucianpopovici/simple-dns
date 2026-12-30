@@ -1,0 +1,21 @@
+# Runs tools/dns-backup take. Settings: /etc/simple-dns/backup.env, for example
+#   DNS_BACKUP_FILTER=age -r age1...
+#   DNS_SECRETS_FILE=/etc/simple-dns/all.keys
+#   DNS_VALKEY_PASSWORD=...
+[Unit]
+Description=Back up the data of simple-dns
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/simple-dns/backup.env
+ExecStart=/usr/local/bin/dns-backup take /var/backups/simple-dns
+UMask=0077
+ReadWritePaths=/var/backups/simple-dns
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+Nice=10

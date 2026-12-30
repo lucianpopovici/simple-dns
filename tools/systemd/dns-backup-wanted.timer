@@ -1,0 +1,9 @@
+[Unit]
+Description=Look every minute whether simple-dns has a new DNSSEC key to back up
+
+[Timer]
+OnCalendar=minutely
+AccuracySec=10
+
+[Install]
+WantedBy=timers.target

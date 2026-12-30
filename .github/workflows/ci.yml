@@ -691,6 +691,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: make check-store-durable CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
+      - name: Backup and restore (ADR-007 Add 2)
+        if: ${{ !cancelled() }}
+        run: make check-backup CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
       - name: dns-secret — encrypt, rotate, go back
         if: ${{ !cancelled() }}
         run: make check-dns-secret CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB

@@ -10,7 +10,7 @@ Fixes 1–3 do not depend on them.**
 | Fix 2 | An emptied Valkey is not an empty zone, nor a reason for new keys (CSA-KEY-002) | dnsd, libdnswire, certd, eppd, apid | **Done** 2026-12-29 (`make check-store-lost`) |
 | Fix 3 | A secondary gets every record, whole (CSA-PROTO-007) | dnsd, certd | **Done** 2026-12-29 (`make check-xfr-types`) |
 | Add 1 | Valkey configuration for durability, and a check of it | docs, dashboard, dnsd | **Done** 2026-12-30 (`make check-store-durable`) |
-| Add 2 | `tools/dns-backup`: take, check, restore | tools | Specced |
+| Add 2 | `tools/dns-backup`: take, check, restore | tools, dnsd, dashboard | **Done** 2026-12-30 (`make check-backup`) |
 | Add 3 | A zone serial never goes back | dnsd | **Done** 2026-12-30 (`make check-zone-serial`) |
 | Add 4 | DNSSEC keys reach the secondaries | tools | Specced |
 | Add 5 | Failover: Sentinel support in the shared client | libdnswire, dashboard, tools | Specced |
@@ -365,6 +365,23 @@ companion `.txt`, and say so on failure.
 key file, restore into an empty server; the zone answers with the same key tags, a
 secondary that was ahead gets the next change; a restore stopped half-way is refused by
 `dnsd`.
+
+**As implemented**, where it differs:
+
+- Python 3 without modules, not shell: a `DUMP` is binary. The key checks are in C, in a
+  new `dns-secret check` (algorithm, key tag, DS digest of each key), so that no private
+  key passes through the script.
+- `take` checks by default, before the encryption: the server does not need the key that
+  opens its backups. The plain copy is in `/dev/shm`. A backup with a problem is kept, but
+  the exit status is 1, `backup:last` stays, and nothing old is deleted.
+- `restore` does not mind connected daemons: a `dnsd` that lost its store writes nothing
+  and should not be restarted. An empty target is what matters. It sets `store:restoring`
+  first and removes it together with writing `store:id`; `dnsd` does not start while it is
+  there, with or without `DNS_STORE_ID`, and a second `restore` starts over.
+- The step of 100000 is also used if only some of the secondaries answer.
+- The serials of a secondary's store are left alone.
+- An answer with the AA bit is not taken for the parent's DS: `dnsd` answers DS for its own
+  zones from the same keys.
 
 ---
 

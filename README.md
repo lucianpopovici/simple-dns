@@ -361,8 +361,46 @@ of the log or snapshot failed, or records can be evicted. `/metrics` has
 **Serials.** If a zone's serial in Valkey goes back while `dnsd` runs (a failover that lost
 the last changes, a restore), `dnsd` moves it past the last one it gave out, logs a
 warning, and the secondaries transfer the whole zone. So a lower serial cannot be set
-while it runs: stop `dnsd` first. After a restore with `dnsd` stopped, set the serial
-yourself, above the one the secondaries have, and delete `ixfr:<zone>:journal`.
+while it runs: stop `dnsd` first. After a restore with `dnsd` stopped it cannot know:
+`tools/dns-backup restore` moves the serials.
+
+**Backups.** `tools/dns-backup` (Python 3, `valkey-cli`, `valkey-server`) takes one
+consistent copy, encrypts it with a program of your choice, and tests that it loads and
+that its DNSSEC keys match the DS at the parent.
+
+1. On another machine, make a key and keep it there, offline: `age-keygen -o backup.key`.
+   The server only gets the public part, so it cannot read its own backups.
+2. On the server, in `/etc/simple-dns/backup.env`, mode 0600:
+
+   ```
+   DNS_BACKUP_FILTER=age -r age1...
+   DNS_SECRETS_FILE=/etc/simple-dns/all.keys
+   ```
+   (the second line only if secrets are encrypted, see below)
+3. `make tools/dns-secret`, copy `tools/dns-backup` and `tools/dns-secret` to
+   `/usr/local/bin` and `tools/systemd/*` to `/etc/systemd/system`,
+   `mkdir -m 700 /var/backups/simple-dns`, and enable `dns-backup.timer` (every hour) and
+   `dns-backup-wanted.timer` (within a minute of a new DNSSEC key).
+4. **Copy `/var/backups/simple-dns` to another site**; the tool does not do that. It keeps
+   the newest 48 and one a day for 30 days (`--keep`).
+5. Now and then, test one where the private key is:
+   `DNS_BACKUP_UNFILTER="age -d -i backup.key" dns-backup check FILE`
+
+`dns_backup_last_timestamp_seconds` in `/metrics` is the time of the last good one: alert
+if it is more than two hours old. A backup with a problem is kept, but does not count.
+What is in Valkey's own configuration, such as ACLs, is not in it. The check needs as
+much memory as the data itself (`--no-check` to do without).
+
+**Restoring**, into an empty Valkey that is not older than the one of the backup:
+
+```bash
+export DNS_BACKUP_UNFILTER="age -d -i backup.key" DNS_SECRETS_FILE=...   # and DNS_VALKEY_*
+dns-backup restore FILE
+```
+
+It asks the zones' NOTIFY targets for their serials and goes past the highest one. If one
+does not answer, it adds 100000. A `dnsd` that is still running needs no restart. Leave
+the other daemons stopped until it has finished. If it is interrupted, run it again.
 
 The full schema is in the `dns_server.c` header comment; the most-edited keys:
 
@@ -613,7 +651,8 @@ before anything is encrypted with it, and `reseal` checks that for connected dae
    has the class; restart those daemons.
 2. Move it **above** the old one in every file; restart.
 3. `tools/dns-secret reseal CLASS`; `status` must show no `old key`.
-4. Remove the old line; restart.
+4. Remove the old line; restart. Keep it offline for as long as you keep backups from
+   before step 3: they need it.
 
 **Going back**, also before a downgrade: remove `require` lines, restart, then
 `tools/dns-secret disable`. It writes every secret back in plaintext.

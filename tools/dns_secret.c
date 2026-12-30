@@ -48,6 +48,8 @@ static char g_plain[VKC_BUF], g_box[VKC_BUF], g_again[VKC_BUF];
 static void usage(void) {
     fputs("usage: dns-secret keygen CLASS [KEYID]   print a line for a key file\n"
           "       dns-secret status                 list the secrets, never a value\n"
+          "       dns-secret check                  the same, and is each DNSSEC key a key? With\n"
+          "                                         algorithm, key tag and SHA-256 DS digest\n"
           "       dns-secret enable [--force]       encrypt everything; older daemons then stop\n"
           "       dns-secret reseal [--force] [CLASS]\n"
           "                                         encrypt again with the first key of the class\n"
@@ -488,8 +490,55 @@ static int keygen(const char *cls, const char *kid) {
     return 0;
 }
 
-/* NAME CLASS STATE [KEYID [note]], tab-separated: the dashboard reads this. */
-static int status(void) {
+/* The key in g_plain, stored under `name`: its algorithm, key tag and SHA-256 DS digest. */
+static int key_facts(const char *name, int *alg, unsigned *tag, char ds[65]) {
+    BIO *b = BIO_new_mem_buf(g_plain, -1);
+    EVP_PKEY *k = b ? PEM_read_bio_PrivateKey(b, NULL, NULL, NULL) : NULL;
+    BIO_free(b);
+    uint8_t rd[4 + 65], buf[256 + sizeof(rd)], md[32];
+    size_t n = 0;
+    int ok = 0;
+    if (k && EVP_PKEY_base_id(k) == EVP_PKEY_ED25519) {
+        *alg = 15;
+        n = 32;
+        ok = EVP_PKEY_get_raw_public_key(k, rd + 4, &n) == 1 && n == 32;
+    } else if (k && EVP_PKEY_base_id(k) == EVP_PKEY_EC && EVP_PKEY_bits(k) == 256) {
+        uint8_t pt[65]; /* 04 | x | y; a DNSKEY has x | y */
+        *alg = 13;
+        ok = EVP_PKEY_get_octet_string_param(k, "pub", pt, sizeof(pt), &n) == 1 && n == 65;
+        n = 64;
+        if (ok)
+            memcpy(rd + 4, pt + 1, n);
+    }
+    EVP_PKEY_free(k);
+    if (!ok)
+        return 0;
+    rd[0] = 1;
+    rd[1] = strncmp(strrchr(name, ':') + 1, "ksk", 3) == 0; /* 257 or 256 */
+    rd[2] = 3;
+    rd[3] = (uint8_t) *alg;
+    *tag = dnskey_keytag(rd, (int) n + 4);
+    char zone[256] = "";
+    const char *end = strrchr(name, ':');
+    if (end > name + 7 && end - (name + 7) < (long) sizeof(zone))
+        snprintf(zone, sizeof(zone), "%.*s", (int) (end - (name + 7)), name + 7);
+    int o = name_to_wire(zone, buf, 256);
+    for (int i = 0; i < o; i++)
+        buf[i] = (uint8_t) (buf[i] >= 'A' && buf[i] <= 'Z' ? buf[i] + 32 : buf[i]);
+    ds[0] = 0;
+    if (zone[0] && o > 0) { /* a key without a zone in its name is from before zones had keys */
+        memcpy(buf + o, rd, n + 4);
+        if (EVP_Digest(buf, (size_t) o + n + 4, md, NULL, EVP_sha256(), NULL) != 1)
+            return 0;
+        for (int i = 0; i < 32; i++)
+            snprintf(ds + 2 * i, 3, "%02x", md[i]);
+    }
+    return 1;
+}
+
+/* NAME CLASS STATE [KEYID [note]], tab-separated: the dashboard reads this. With `keys`, a
+ * DNSSEC key is NAME CLASS STATE KEYID ALGORITHM TAG DIGEST: tools/dns-backup reads that. */
+static int status(int keys) {
     int minor, problems = 0, major = schema(&minor), sealed = 0, plain = 0;
     names_t l = all_secrets();
     printf("schema:version\t%d.%d\t%s\n", major, minor,
@@ -498,16 +547,28 @@ static int status(void) {
         char kid[SEC_KID_MAX + 1];
         const char *why, *cls = sec_class_name(sec_class_of(l.name[i]));
         vstate_t st = look(l.name[i], kid, &why);
+        int alg = 0;
+        unsigned tag = 0;
+        char ds[65] = "";
+        int facts =
+            keys && sec_class_of(l.name[i]) == SEC_DNSSEC && (st == V_PLAIN || st == V_SEALED);
+        if (facts && !key_facts(l.name[i], &alg, &tag, ds)) {
+            st = V_BAD;
+            why = "not a private key that dnsd can sign with";
+        }
         OPENSSL_cleanse(g_plain, strlen(g_plain));
         if (st == V_ABSENT)
             continue;
         printf("%s\t%s\t", l.name[i], cls);
         if (st == V_EMPTY)
             puts("empty");
-        else if (st == V_PLAIN)
+        else if (st == V_PLAIN && !facts)
             puts("plaintext");
         else if (st == V_BAD)
             printf("unusable\t%s\t%s\n", kid, why);
+        else if (facts)
+            printf("%s\t%s\t%d\t%u\t%s\n", st == V_PLAIN ? "plaintext" : "encrypted", kid, alg, tag,
+                   ds);
         else
             printf("encrypted\t%s%s\n", kid, sealing_kid(l.name[i], kid) ? "" : "\told key");
         fflush(stdout);
@@ -755,12 +816,13 @@ int main(int argc, char **argv) {
     }
     int is_enable = !strcmp(cmd, "enable"), is_reseal = !strcmp(cmd, "reseal"),
         is_disable = !strcmp(cmd, "disable"), is_set = !strcmp(cmd, "set"),
-        is_get = !strcmp(cmd, "get"), is_status = !strcmp(cmd, "status");
+        is_get = !strcmp(cmd, "get"), is_status = !strcmp(cmd, "status"),
+        is_check = !strcmp(cmd, "check");
     if ((force && !is_enable && !is_reseal && !is_disable) || (yes && !is_disable))
         usage();
     if (!strcmp(cmd, "keygen") && n >= 1)
         return keygen(arg[0], arg[1]);
-    if (!(((is_enable || is_disable || is_status) && n == 0) || (is_reseal && n <= 1) ||
+    if (!(((is_enable || is_disable || is_status || is_check) && n == 0) || (is_reseal && n <= 1) ||
           ((is_set || is_get) && n == 1)))
         usage();
     sec_class_t only = is_reseal && n ? sec_class_by_name(arg[0]) : SEC_NONE;
@@ -789,5 +851,5 @@ int main(int argc, char **argv) {
            : is_disable ? disable(force, yes)
            : is_set     ? set(arg[0])
            : is_get     ? show(arg[0])
-                        : status();
+                        : status(is_check);
 }
