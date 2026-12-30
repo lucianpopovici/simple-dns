@@ -358,6 +358,12 @@ maxmemory-policy noeviction
 of the log or snapshot failed, or records can be evicted. `/metrics` has
 `dns_store_durable` (absent if an ACL refuses `INFO`), and the dashboard shows the reason.
 
+**Serials.** If a zone's serial in Valkey goes back while `dnsd` runs (a failover that lost
+the last changes, a restore), `dnsd` moves it past the last one it gave out, logs a
+warning, and the secondaries transfer the whole zone. So a lower serial cannot be set
+while it runs: stop `dnsd` first. After a restore with `dnsd` stopped, set the serial
+yourself, above the one the secondaries have, and delete `ixfr:<zone>:journal`.
+
 The full schema is in the `dns_server.c` header comment; the most-edited keys:
 
 | Key | Purpose |

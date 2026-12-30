@@ -251,7 +251,7 @@ RECORD_TYPES = ["A", "AAAA", "CNAME", "MX", "TXT", "NS", "SRV",
 CONFIG_SCHEMA = [
     # ── Zone ────────────────────────────────────────────────────────────
     ("zone_name",       "Zone Name",         "text",     "example.local",        "zone",   "Authoritative zone FQDN"),
-    ("zone_serial",     "SOA Serial",        "number",   "2024010101",           "zone",   "Auto-incremented on changes"),
+    ("zone_serial",     "SOA Serial",        "number",   "2024010101",           "zone",   "Auto-incremented on changes. A lower value is not accepted while dnsd runs: stop it first"),
     ("soa_mname",       "SOA MNAME",         "text",     "ns1.example.local",    "zone",   "Primary nameserver"),
     ("soa_rname",       "SOA RNAME",         "text",     "hostmaster.example.local", "zone", "Responsible mailbox (use . not @)"),
     ("soa_refresh",     "SOA Refresh",       "number",   "3600",                 "zone",   "Seconds between secondary checks"),

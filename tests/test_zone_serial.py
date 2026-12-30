@@ -9,6 +9,8 @@ Starts its own Valkey servers, so nothing else is touched.
 import os
 import shutil
 import sys
+import threading
+import time
 
 import dns.exception
 import dns.message
@@ -215,6 +217,114 @@ def secondary(exe, v, v2, log):
     p.stop()
 
 
+def went_back(exe, v, v2, log):
+    """Valkey lost changes while dnsd runs: the serials are not given out twice."""
+    print("  -- a serial that goes back (ADR-007 Add 3)")
+    count = {A: "config:zone_serial", B: "config:zone:%s:serial" % B}
+    v2.setup(update_unsigned_allow="127.0.0.1", zone_serial=100,
+             notify_targets="127.0.0.1:%d" % PORT)
+    v2("SET", count[B], 4294967290)  # and across the wrap
+    v2("SET", "zone_table:" + B, (TABLE % (B, B, 1)).rstrip("|") + "|127.0.0.1:%d" % PORT)
+    v2("SET", "config:metrics_port", PORT2 + 1)
+    v2("SET", "config:dot_port", PORT2 + 2)
+    p = K.Dnsd(exe, log + "2", PORT2, PORT2 + 1, DNS_VALKEY_PORT=str(VPORT2))
+    v.setup(zone_role="secondary", primary_host="127.0.0.1", primary_port=PORT2, primary_tls=0,
+            soa_refresh=3600, soa_retry=1)
+    d = K.Dnsd(exe, log, wait=False)
+    until(lambda: rcode("www." + A)[0] == rcode("www." + B)[0] == "NOERROR", 20)
+
+    def lose(zone, tag, damage, n=4):
+        """n changes reach the secondary; Valkey loses them; n others are made at once."""
+        name = lambda what, i: "%s-%s%d.%s" % (tag, what, i, zone)
+        before = {k: v2("LRANGE", k, 0, -1) if "journal" in k else v2("GET", k)
+                  for k in v2("KEYS", "*") if k.startswith(("ixfr:", "ddns:", "config:"))}
+        for i in range(n):
+            update(zone, "%s. 300 IN A 192.0.2.7" % name("lost", i), PORT2)
+        top = soa(zone, PORT2)
+        here = until(lambda: soa(zone) == top and addr(name("lost", n - 1)), 10)
+        low, stop = [], threading.Event()
+
+        def watch():
+            last = top
+            while not stop.is_set():
+                x = soa(zone, PORT2)
+                if x is not None and x != last:
+                    if (x - last) & 0x80000000:
+                        low.append((last, x))
+                    last = x
+        t = threading.Thread(target=watch, daemon=True)
+        t.start()
+        for k in v2("KEYS", "ddns:%s:A:%s-lost*" % (zone, tag)):
+            v2("DEL", k)
+        jk = "ixfr:%s:journal" % zone
+        v2("DEL", jk)
+        for x in before.get(jk, []):
+            v2("RPUSH", jk, x)
+        damage(count[zone], before[count[zone]], top)
+        for i in range(n):
+            update(zone, "%s. 300 IN A 192.0.2.8" % name("new", i), PORT2)
+        ok = until(lambda: all(addr(name("new", i)) and not addr(name("lost", i)) for i in range(n)), 12)
+        stop.set()
+        t.join()
+        now = soa(zone, PORT2)
+        check(here and ok and not low and 0 < (now - top) & 0xffffffff < 100, "%s: the secondary has "
+              "what the primary has now" % tag, (here, ok, low, top, now, soa(zone), p.text()[-900:]))
+        check(int(v2("GET", count[zone])) & 0xffffffff == now, "  and Valkey the same serial",
+              (v2("GET", count[zone]), now))
+
+    def back(key, old, top):
+        v2("SET", key, old)
+
+    def cut_off(key, old, top):
+        v2("CLIENT", "KILL", "TYPE", "pubsub")
+        v2("SET", key, old)
+    lose(A, "restored", back)
+    lose(A, "one-step", lambda key, old, top: v2("SET", key, top - 1))
+    lose(A, "same", lambda key, old, top: v2("SET", key, top - 4))
+    lose(A, "deleted", lambda key, old, top: v2("DEL", key))
+    lose(A, "failover", cut_off)
+    lose(B, "wrap", back)
+    lose(B, "wrap2", back)
+    n = p.text().count("went back to")
+    check(n == 7, "each time it is logged, once", n)
+
+    v2("ACL", "SETUSER", "default", "-incrby")
+    top = soa(A, PORT2)
+    v2("SET", count[A], 5)
+    time.sleep(3.5)
+    check(soa(A, PORT2) == top and p.text().count("cannot be corrected now") == 1,
+          "a Valkey that refuses the correction: the serial stays, one message", soa(A, PORT2))
+    v2("ACL", "SETUSER", "default", "+incrby")
+    check(until(lambda: soa(A, PORT2) == top + 1, 5), "  corrected as soon as it can be")
+
+    n = p.text().count("went back to")
+    v2("DEL", "ixfr:%s:journal" % A)
+    first = soa(A, PORT2)
+
+    def many(k):
+        for i in range(40):
+            if k % 2:
+                v2("INCR", count[A]) if k == 1 else p.ask("www." + A, "A")
+            else:
+                update(A, "many%d-%d.%s. 300 IN A 192.0.2.7" % (k, i, A), PORT2)
+    ts = [threading.Thread(target=many, args=(k,)) for k in (1, 2, 3, 4, 6, 8, 10)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    time.sleep(2)
+    steps = v2("LRANGE", "ixfr:%s:journal" % A, 0, -1)
+    check(p.text().count("went back to") == n and soa(A, PORT2) == first + 240 and len(steps) == 200,
+          "simultaneous changes are not taken for it", (soa(A, PORT2) - first, len(steps)))
+
+    mine = soa(A)
+    v("SET", count[A], 7)
+    time.sleep(2.5)
+    check("went back" not in d.text(), "a secondary corrects nothing: its serial is the primary's", mine)
+    d.stop()
+    p.stop()
+
+
 def main():
     exe = sys.argv[1]
     v = K.Valkey()
@@ -226,6 +336,7 @@ def main():
         secondary(exe, v, v2, log)
         journal(exe, v, log)
         unloaded(exe, v, v2, log)
+        went_back(exe, v, v2, log)
     finally:
         for p in K.running:
             if p.poll() is None:

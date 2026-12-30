@@ -11,7 +11,7 @@ Fixes 1–3 do not depend on them.**
 | Fix 3 | A secondary gets every record, whole (CSA-PROTO-007) | dnsd, certd | **Done** 2026-12-29 (`make check-xfr-types`) |
 | Add 1 | Valkey configuration for durability, and a check of it | docs, dashboard, dnsd | **Done** 2026-12-30 (`make check-store-durable`) |
 | Add 2 | `tools/dns-backup`: take, check, restore | tools | Specced |
-| Add 3 | A zone serial never goes back | dnsd | Specced |
+| Add 3 | A zone serial never goes back | dnsd | **Done** 2026-12-30 (`make check-zone-serial`) |
 | Add 4 | DNSSEC keys reach the secondaries | tools | Specced |
 | Add 5 | Failover: Sentinel support in the shared client | libdnswire, dashboard, tools | Specced |
 | Add 6 | Runbook and drill | README, `make check-dr` | Specced |
@@ -383,6 +383,20 @@ again for other content: a secondary at 107 sees 107 and keeps the old data.
 
 **Acceptance** — in `check-zone-serial`: the counter set back while running; a secondary
 that had the higher serial ends with the new content.
+
+**As implemented:**
+
+- `serial_take()` is the one place that accepts a serial from Valkey. A value is "gone
+  back" if it is lower than the serial that was in memory *before* the command; compared
+  with the one after it, a change made by another thread meanwhile would look the same.
+- `serial_repair()` runs once a second. It uses `INCRBY` by the difference, in one
+  transaction with the `DEL` of the journal, not a compare-and-set: a change made by
+  another daemon at that moment still counts. Until then the old serial is served, no
+  IXFR is sent and nothing is journaled.
+- A serial that is more than 2^31 ahead counts as gone back too (RFC 1982): secondaries
+  would refuse it.
+- `dnsd` knows this only while it runs. After a restore with `dnsd` stopped, the serial is
+  moved by the restore tool (Add 2, step 3).
 
 ---
 
