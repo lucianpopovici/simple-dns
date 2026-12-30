@@ -55,6 +55,11 @@ vk GET store:id        # your DNS_STORE_ID. Empty: go to section 2, now
 vk INFO persistence | grep -E '^(loading|aof_enabled|aof_last_write_status)'
 ```
 
+For a second or so after Valkey is back, a change can still be refused (SERVFAIL, EPP 2400,
+HTTP 503), even right after another one has worked: a connection that failed to reach it
+waits a second before it tries again. Try the change again. If it is still refused after a
+few seconds, read the daemon's log.
+
 If Valkey stops again at once, read its log. "Bad file format reading the append only
 file" after a power failure: copy the directory, then `valkey-check-aof --fix` on the last
 `.incr.aof` file in `appendonlydir`.
