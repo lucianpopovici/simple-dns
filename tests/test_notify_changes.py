@@ -107,10 +107,13 @@ def stale_ack(v, exe, log):
     put(v, "late." + A)
     first, who = notify(5)
     time.sleep(1.2)  # NOTIFYs are sent at most once a second
+    mark = "[NOTIFY] %s sent to 127.0.0.1 (try 1," % A
+    before = d.text().count(mark)
     put(v, "stale." + A)
-    end, sent = time.time() + 1.5, False
-    while time.time() < end:  # the one for the second change, unanswered
-        sent |= notify(max(end - time.time(), 0.01))[0] is not None
+    sent = until(lambda: d.text().count(mark) > before, 15)  # the second change's, unanswered
+    end = time.time() + 3  # it may be sent twice: take all of them, answer none
+    while time.time() < end:
+        notify(max(end - time.time(), 0.01))
     if first:
         fake.sendto(first, who)
     third, _ = notify(9)
