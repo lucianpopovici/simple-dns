@@ -176,8 +176,9 @@ def main():
             return None
 
     def change(name, addr="192.0.2.9"):
-        """An UPDATE on the primary reaches the secondary."""
-        return update("%s.%s. 300 IN A %s" % (name, A, addr)) == "NOERROR" and \
+        """An UPDATE on the primary reaches the secondary. Tried again if refused: for a second
+        after Valkey is back, a connection that failed to reach it still does not try."""
+        return until(lambda: update("%s.%s. 300 IN A %s" % (name, A, addr)) == "NOERROR", 10) and \
             until(lambda: has(d2, "%s.%s" % (name, A)), 15) and serial(d) == serial(d2)
 
     v, s, parent = K.Valkey(), K.Valkey(V2), Parent()
