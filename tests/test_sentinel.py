@@ -146,8 +146,12 @@ def clients(v):
 class Load:
     """Queries, UPDATEs and EPP commands, one after the other in three threads."""
 
+    rounds = 0  # names are new each time: an old one would hide a lost change
+
     def __init__(self, d, names, certs):
         self.d, self.names, self.certs = d, names, certs
+        Load.rounds += 1
+        self.round = Load.rounds
         self.stop, self.bad = threading.Event(), []
         self.updates, self.contacts, self.tried = {}, {}, 0
         self.t = [threading.Thread(target=f, daemon=True) for f in (self.ask, self.change, self.epp)]
@@ -169,7 +173,7 @@ class Load:
         i = 0
         while not self.stop.is_set():
             i += 1
-            n = "u%d.%s" % (i, A)
+            n = "u%d-%d.%s" % (self.round, i, A)
             self.tried += 1
             if update("%s. 300 IN A 192.0.2.9" % n) == "NOERROR":
                 self.updates[n] = time.time()
@@ -179,7 +183,7 @@ class Load:
         c, i = None, 0
         while not self.stop.is_set():
             i += 1
-            n = "C%d" % i
+            n = "C%d-%d" % (self.round, i)
             try:
                 if not c:
                     c = Epp(self.certs)
@@ -228,7 +232,8 @@ def failover(c, d, names, certs, what, act, everyone):
     if old.proc.poll() is not None:
         old.start()
         check(until(lambda: old.role() == "slave", 30), "the old one comes back, as a replica")
-    until(lambda: c.primary() is new, 30)
+    # The old one may be a second primary for a moment after it is back.
+    until(lambda: old.role() == "slave" and c.primary() is new, 30)
     time.sleep(2)
     load.end()
     rest = {v.port: clients(v) for v in c.v if v is not new}
