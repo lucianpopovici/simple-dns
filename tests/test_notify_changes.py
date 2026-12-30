@@ -9,7 +9,9 @@ Valkeys.
 """
 import os
 import shutil
+import socket
 import sys
+import threading
 import time
 
 import dns.exception
@@ -21,6 +23,7 @@ from test_write_failure import HTTP, HTTPS, port_open, start, update
 
 V2, PORT2, METRICS2 = VPORT + 1, PORT + 5, METRICS + 5
 TARGET = "127.0.0.1:%d" % PORT2
+PROXY = PORT + 9  # the secondary transfers through this
 TABLE = "ns1.%s|h.%s|1|3600|3600|604800|300|127.0.0.1|%s"
 
 
@@ -35,6 +38,36 @@ def arrives(d, name, rdtype="A", secs=4):
     t = time.time()
     ok = until(lambda: has(d, name, rdtype), secs)
     return ok, "%.1f s" % (time.time() - t)
+
+
+class Proxy:
+    """TCP to the primary. While `hold` is set, its replies reach the secondary that much later."""
+
+    def __init__(self):
+        self.hold, self.held = 0, threading.Event()
+        self.s = socket.create_server(("127.0.0.1", PROXY))
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        while True:
+            a = self.s.accept()[0]
+            b = socket.create_connection(("127.0.0.1", PORT))
+            for src, dst, reply in ((a, b, False), (b, a, True)):
+                threading.Thread(target=self.pipe, args=(src, dst, reply), daemon=True).start()
+
+    def pipe(self, src, dst, reply):
+        try:
+            while True:
+                x = src.recv(65536)
+                if not x:
+                    break
+                if reply and self.hold:
+                    self.held.set()
+                    time.sleep(self.hold)
+                dst.sendall(x)
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
 
 
 def put(v, name, val="300|192.0.2.1", rdtype="A", zone=A):
@@ -57,7 +90,8 @@ def main():
         v.setup(update_unsigned_allow="127.0.0.1", notify_targets=TARGET, zonemd=1, http_port=HTTP,
                 https_port=HTTPS, http1_port=0, mtls_ca_pem=ca)
         v("SET", "zone_table:" + B, TABLE % (B, B, TARGET))
-        s.setup(zone_role="secondary", primary_host="127.0.0.1", primary_port=PORT, primary_tls=0,
+        proxy = Proxy()
+        s.setup(zone_role="secondary", primary_host="127.0.0.1", primary_port=PROXY, primary_tls=0,
                 soa_refresh=3600, soa_retry=3600)
         s("SET", "config:metrics_port", METRICS2)
         s("SET", "config:dot_port", PORT2 + 2)
@@ -105,6 +139,16 @@ def main():
         sent = d.text().count("[NOTIFY] %s sent" % A) - n
         check(sent <= secs + 4, "  with few NOTIFYs", (sent, "%.1f s" % secs))
         check(d.text().count("[NOTIFY] %s sent" % B) == m, "  and none for the other zone")
+
+        time.sleep(3)
+        proxy.hold = 3
+        put(v, "first." + A)
+        held = proxy.held.wait(10)  # the primary has answered, the secondary is still waiting
+        put(v, "second." + A)
+        time.sleep(2)  # its NOTIFY arrives during that transfer
+        proxy.hold = 0
+        ok, t = arrives(d2, "second." + A, secs=12)
+        check(held and ok, "a change notified during a transfer arrives", (held, t))
 
         for i in range(3):
             v("CLIENT", "KILL", "TYPE", "pubsub")

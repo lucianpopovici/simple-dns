@@ -11926,6 +11926,10 @@ static int xfr_check_loaded(void) {
  * then it has no answers, so not the whole soa_retry. */
 #define XFR_FIRST_RETRY 60
 
+/* xfr_next_check of a zone while the refresh thread pulls it. A kick sets 0 over it, and
+ * the pull that is under way must then not put the refresh timer back. */
+#define XFR_PULLING ((time_t) -1)
+
 static void *xfr_refresh_thread(void *arg) {
     (void) arg;
     time_t last_pass = 0;
@@ -11953,6 +11957,8 @@ static void *xfr_refresh_thread(void *arg) {
             refresh[nz] = g_zones[i].soa_refresh ? g_zones[i].soa_refresh : 3600;
             retry[nz] = g_zones[i].soa_retry ? g_zones[i].soa_retry : 900;
             due[nz] = g_zones[i].xfr_next_check;
+            if (due[nz] == 0 || now >= due[nz])
+                g_zones[i].xfr_next_check = XFR_PULLING;
             nz++;
         }
         pthread_mutex_unlock(&g_zones_mutex);
@@ -11972,7 +11978,8 @@ static void *xfr_refresh_thread(void *arg) {
             pthread_mutex_lock(&g_zones_mutex);
             for (int j = 0; j < g_zone_count; j++)
                 if (strcasecmp(g_zones[j].name, names[i]) == 0) {
-                    g_zones[j].xfr_next_check = next;
+                    if (g_zones[j].xfr_next_check == XFR_PULLING)
+                        g_zones[j].xfr_next_check = next;
                     if (ok)
                         __atomic_store_n(&g_zones[j].xfr_last_ok, time(NULL), __ATOMIC_RELAXED);
                     break;
