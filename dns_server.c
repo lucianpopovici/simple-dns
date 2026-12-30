@@ -12747,7 +12747,13 @@ static void notify_enqueue(const char *zone, const struct sockaddr_in *dst, uint
         count++;
         if (strcasecmp(j->zone, zone) == 0 && j->qtype == qtype &&
             j->dst.sin_addr.s_addr == dst->sin_addr.s_addr && j->dst.sin_port == dst->sin_port) {
-            j->tries = 0; /* re-arm: the zone changed again — notify afresh (§3.5) */
+            /* re-arm: the zone changed again — notify afresh (§3.5). With a new id: the
+             * answer to the one before, maybe already on its way, must not end this one. */
+            uint16_t id = j->id;
+            if (csprng_u16(&id) != 0 || id == j->id)
+                id = (uint16_t) (j->id + 1);
+            j->id = id;
+            j->tries = 0;
             j->next_at = 0;
             pthread_cond_signal(&g_notify_cond);
             pthread_mutex_unlock(&g_notify_mutex);

@@ -15,6 +15,7 @@ import threading
 import time
 
 import dns.exception
+import dns.message
 
 import dnssec_keys as K
 from dnssec_keys import A, B, METRICS, PORT, VPORT, check, until
@@ -74,6 +75,48 @@ def put(v, name, val="300|192.0.2.1", rdtype="A", zone=A):
     """As apid, eppd and certd do it: the record, and one step of the serial."""
     v("SET", "zone:%s:%s:%s" % (zone, rdtype, name), val)
     v("INCR", "config:zone_serial" if zone == A else "config:zone:%s:serial" % zone)
+
+
+def stale_ack(v, exe, log):
+    """An answer to an older NOTIFY does not stand for the one that a later change asks for."""
+    fake = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)  # the secondary, answering late
+    fake.bind(("127.0.0.1", PORT2))
+
+    def notify(secs, ack=False):
+        """The first NOTIFY for A within secs, or the last one of all of them when acking."""
+        end, got = time.time() + secs, (None, None)
+        while time.time() < end:
+            fake.settimeout(max(end - time.time(), 0.01))
+            try:
+                wire, who = fake.recvfrom(4096)
+            except socket.timeout:
+                break
+            m = dns.message.from_wire(wire)
+            answer = dns.message.make_response(m).to_wire()
+            if m.question[0].name.to_text(True) != A:
+                fake.sendto(answer, who)
+                continue
+            got = (answer, who)
+            if not ack:
+                break
+            fake.sendto(answer, who)
+        return got
+
+    d = K.Dnsd(exe, log)
+    notify(5, ack=True)  # those of the start
+    put(v, "late." + A)
+    first, who = notify(5)
+    time.sleep(1.2)  # NOTIFYs are sent at most once a second
+    put(v, "stale." + A)
+    end, sent = time.time() + 1.5, False
+    while time.time() < end:  # the one for the second change, unanswered
+        sent |= notify(max(end - time.time(), 0.01))[0] is not None
+    if first:
+        fake.sendto(first, who)
+    third, _ = notify(9)
+    check(sent and third, "the answer to an older NOTIFY does not end the newer one", (bool(first), sent))
+    fake.close()
+    return d
 
 
 def main():
@@ -161,6 +204,8 @@ def main():
         check(arrives(d2, "down." + A, secs=8)[0], "a change while dnsd was down arrives after its start")
         d.stop()
         d2.stop()
+        d = stale_ack(v, exe["dns_server"], lg + "/primary3")
+        d.stop()
         for f in os.listdir(lg):
             with open(os.path.join(lg, f), errors="replace") as x:
                 t = x.read()
