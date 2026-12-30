@@ -409,6 +409,33 @@ int main(void) {
               "ecs: not echoed unless the server uses it");
     }
 
+    {
+        /* dns_keyset_add: a DNSKEY answer and a signed SOA answer of a secondary */
+        uint8_t k[] = {0,    1,   0x84, 0,  0,  1, 0, 1, 0, 0,  0, 0, /* header */
+                       1,    'z', 0,    0,  48, 0, 1,                 /* question */
+                       0xC0, 12,  0,    48, 0,  1, 0, 0, 0, 60, 0, 6, 1, 0, 3, 13, 9, 9};
+        uint8_t s[] = {0, 1, 0x84, 0,  0,  1,  0, 1, 0, 0, 0, 0,  1, 'z',  0,   0, 6,
+                       0, 1, 0xC0, 12, 0,  46, 0, 1, 0, 0, 0, 60, 0, 18,   0,   6, 13,
+                       1, 0, 0,    0,  60, 0,  0, 0, 0, 0, 0, 0,  0, 0x12, 0x34};
+        dns_keyset_t ks = {0};
+        check(dns_keyset_add(k, sizeof(k), 48, &ks) == 0 && ks.nkey == 1 && ks.len[0] == 6 &&
+                  dns_keyset_add(s, sizeof(s), 6, &ks) == 0 && ks.nsig == 1 && ks.sig[0] == 0x1234,
+              "keyset: the key and the tag of the signature");
+        int bad = 0;
+        for (int n = -1; n < (int) sizeof(k); n++)
+            bad += dns_keyset_add(k, n, 48, &ks) != -1;
+        check(bad == 0, "keyset: an answer cut off anywhere");
+        k[2] = 0x80; /* not authoritative */
+        check(dns_keyset_add(k, sizeof(k), 48, &ks) == -1, "keyset: not without AA");
+        k[2] = 0x84;
+        k[3] = 2;
+        check(dns_keyset_add(k, sizeof(k), 48, &ks) == -1, "keyset: not with an error");
+        k[3] = 0;
+        ks.nkey = KEYSET_MAX;
+        check(dns_keyset_add(k, sizeof(k), 48, &ks) == -1 && ks.nkey == KEYSET_MAX,
+              "keyset: no more keys than it holds");
+    }
+
     printf("%s\n", g_fail ? "FAILURES" : "ALL TESTS PASSED");
     return g_fail;
 }

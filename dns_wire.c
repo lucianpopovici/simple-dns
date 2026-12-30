@@ -3116,39 +3116,42 @@ static int tcp_ask(const char *ip, int port, const char *zone, uint16_t qtype, u
     return n;
 }
 
+int dns_keyset_add(const uint8_t *msg, int n, uint16_t qtype, dns_keyset_t *ks) {
+    char name[256];
+    /* QR and AA, NOERROR: a resolver or a server without the zone says nothing */
+    if (n < 12 || (msg[2] & 0x84) != 0x84 || (msg[3] & 15) || get16(msg, 4) != 1)
+        return -1;
+    int off = name_from_wire(msg, n, 12, name, sizeof(name));
+    if (off < 0 || off + 4 > n)
+        return -1;
+    off += 4;
+    for (int k = get16(msg, 6); k > 0; k--) {
+        if ((off = name_from_wire(msg, n, off, name, sizeof(name))) < 0 || off + 10 > n ||
+            off + 10 + get16(msg, off + 8) > n)
+            return -1;
+        int type = get16(msg, off), len = get16(msg, off + 8);
+        const uint8_t *rd = msg + off + 10;
+        if (qtype == 48 && type == 48) {
+            if (ks->nkey >= KEYSET_MAX || len > (int) sizeof(ks->key[0]))
+                return -1; /* not keys of ours */
+            memcpy(ks->key[ks->nkey], rd, (size_t) len);
+            ks->len[ks->nkey++] = len;
+        } else if (qtype == 6 && type == 46 && len >= 18 && ks->nsig < KEYSET_MAX) {
+            ks->sig[ks->nsig++] = get16(rd, 16);
+        }
+        off += 10 + len;
+    }
+    return 0;
+}
+
 int dns_served_keys(const char *ip, int port, const char *zone, dns_keyset_t *ks) {
     static const uint16_t ask[2] = {48, 6}; /* DNSKEY, SOA */
     uint8_t *msg = malloc(65535);
     int rc = msg ? 0 : -1;
     memset(ks, 0, sizeof(*ks));
     for (int i = 0; rc == 0 && i < 2; i++) {
-        char name[256];
         int n = tcp_ask(ip, port, zone, ask[i], msg, 65535);
-        /* QR and AA, NOERROR: a resolver or a server without the zone says nothing */
-        if (n < 12 || (msg[2] & 0x84) != 0x84 || (msg[3] & 15) || get16(msg, 4) != 1) {
-            rc = -1;
-            break;
-        }
-        int off = name_from_wire(msg, n, 12, name, sizeof(name));
-        off = off < 0 ? -1 : off + 4;
-        for (int k = get16(msg, 6); rc == 0 && k > 0; k--) {
-            if (off < 0 || (off = name_from_wire(msg, n, off, name, sizeof(name))) < 0 ||
-                off + 10 > n || off + 10 + get16(msg, off + 8) > n) {
-                rc = -1;
-                break;
-            }
-            int type = get16(msg, off), len = get16(msg, off + 8);
-            const uint8_t *rd = msg + off + 10;
-            if (i == 0 && type == 48 && ks->nkey < KEYSET_MAX && len <= (int) sizeof(ks->key[0])) {
-                memcpy(ks->key[ks->nkey], rd, (size_t) len);
-                ks->len[ks->nkey++] = len;
-            } else if (i == 0 && type == 48) {
-                rc = -1; /* not keys of ours */
-            } else if (i == 1 && type == 46 && len >= 18 && ks->nsig < KEYSET_MAX) {
-                ks->sig[ks->nsig++] = get16(rd, 16);
-            }
-            off += 10 + len;
-        }
+        rc = dns_keyset_add(msg, n, ask[i], ks); /* n < 0: no answer */
     }
     free(msg);
     return rc;

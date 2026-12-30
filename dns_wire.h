@@ -897,6 +897,10 @@ typedef struct {
 /* Asks a server (numeric address) over TCP for the DNSKEYs of `zone` and for its signed
  * SOA; at most about 2 s for each step. 0, or -1 if it does not answer for the zone. */
 int dns_served_keys(const char *ip, int port, const char *zone, dns_keyset_t *ks);
+/* The parser of dns_served_keys(): one answer to the DNSKEY (qtype 48) or the SOA (6)
+ * question, `n` bytes from a server that is not trusted. Adds to `ks`, which starts
+ * zeroed. 0, or -1 if it is not an authoritative answer or is malformed. */
+int dns_keyset_add(const uint8_t *msg, int n, uint16_t qtype, dns_keyset_t *ks);
 /* 1 = the same keys, and signatures by the same ones; 0 = other keys, -1 = the same keys,
  * but others sign. */
 int dns_keyset_same(const dns_keyset_t *want, const dns_keyset_t *got);
