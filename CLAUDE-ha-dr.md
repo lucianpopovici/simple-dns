@@ -1,8 +1,8 @@
 # Valkey failure, failover and restore (ADR-007)
 
 Implementation spec for `CLAUDE-architecture.md` ADR-007. Anchors are against `main` @
-`6051a24` (2026-12-29). **Status: D1 and D3–D6 accepted by the owner 2026-12-30, and
-built. Open: D2 and with it Add 5 (Sentinel).**
+`6051a24` (2026-12-29). **Status: D1–D6 accepted by the owner 2026-12-30. All built
+except Add 5 (Sentinel).**
 
 | Item | Feature | Component | Status |
 |-----:|---------|-----------|--------|
@@ -81,7 +81,7 @@ So: durability and a tested restore first, failover second.
 
 ## Decisions
 
-Accepted 2026-12-30: D1, D3, D4, D5, D6. Not decided: D2.
+All accepted 2026-12-30.
 
 ### D1 — query availability comes from secondaries, not from Valkey replication
 
@@ -89,15 +89,27 @@ Each public name server has its own Valkey. Do not put a `dnsd` in front of a Va
 replica of another site: `REPLICAOF` copies every secret and setting, and one bad write
 or `FLUSHALL` reaches all sites within milliseconds. Transfers carry zone data only.
 
-### D2 — Sentinel, inside the shared client (proposed)
+### D2 — Sentinel, inside the shared client
 
 `vkc_connect_once` (`dns_wire.c`) is the one place where every C daemon and tool
-connects. It asks Sentinel for the primary and checks the role. Rejected: HAProxy or a
+connects, except `simple_dns.c`: that reference program has a client of its own and gets
+no Sentinel support. It asks Sentinel for the primary and checks the role. Rejected: HAProxy or a
 floating address (another component on every host, which needs the same role check, and
 drops nothing when it moves), and Valkey Cluster (no need to shard, and `MULTI` across
 slots would break ADR-004).
 
-Valkey's documentation asks for three Sentinels on three hosts. Two hosts cannot do it.
+Decided with it:
+
+- **Three hosts, each with a Valkey and a Sentinel**: a primary and two replicas. Valkey's
+  documentation asks for three Sentinels on three hosts; two hosts cannot do it. Two
+  replicas, so that a cut-off primary can be made to stop taking writes
+  (`min-replicas-to-write 1`) without one failed replica stopping them too.
+- **Critical writes wait for a replica**, always, when Sentinel is configured. For one of
+  the two: waiting for both would stop these writes whenever one replica is down.
+- **No Sentinel answers: stay with the last known primary**, as long as it still says that
+  it is one. Losing the Sentinels must not take a healthy Valkey out of use.
+- **A VPN between the hosts.** Valkey traffic is not encrypted, and it carries the password
+  and registry data.
 
 ### D3 — an emptied store: SERVFAIL, and no new keys
 
@@ -113,8 +125,6 @@ file is encrypted as a whole. The tool runs `DNS_BACKUP_FILTER` (for example
 cryptography of our own.
 
 ### D5 — targets
-
-The column "With Sentinel" applies only if D2 is accepted.
 
 | | One Valkey | With Sentinel |
 |---|---|---|
@@ -461,8 +471,8 @@ peer unreachable the rollover waits.
 ## Add 5: Sentinel support
 
 **Configuration.** `DNS_VALKEY_SENTINELS=host:port,host:port,host:port` and
-`DNS_VALKEY_PRIMARY` (default `dns`). Not set: everything as today. `DNS_VALKEY_HOST` and
-`_PORT` are then ignored. `DNS_VALKEY_SENTINEL_PASSWORD` if Sentinel has one.
+`DNS_VALKEY_PRIMARY` (default `dns`). Not set: everything as today. If set, `DNS_VALKEY_HOST`
+and `_PORT` are ignored. `DNS_VALKEY_SENTINEL_PASSWORD` if Sentinel has one.
 
 **In `vkc_connect_once`:**
 
@@ -470,8 +480,12 @@ peer unreachable the rollover waits.
    one that answered first for next time (shared by the process, under a mutex).
 2. Connect, `AUTH`, then `ROLE`. Not `master` → close, treat as a failed connect. The
    back-off (1 s) applies to the whole sequence.
-3. A reply that starts with `READONLY`, to any command, drops the connection: the next
-   call resolves again. In `vkc_parse`, so that no caller has to know.
+   No Sentinel answers → use the last address that passed this check, and check it again.
+   None yet (just started) → a failed connect. Log the change to and from this state once.
+3. A reply that starts with `READONLY` or `NOREPLICAS`, to any command, drops the
+   connection: the next call resolves again. In `vkc_parse`, so that no caller has to know.
+   `NOREPLICAS` is what a cut-off primary answers to a write; its `ROLE` is still `master`.
+   The write itself is reported as failed (Fix 1).
 4. Addresses only, no names, from Sentinel: a chroot may have no resolver.
 
 Existing behaviour then does the rest: a failed write is reported (Fix 1), queries are
@@ -480,22 +494,39 @@ nothing published in between is missed. `notify-keyspace-events` is set by each 
 on the server that it reaches, so a promoted replica gets it too.
 
 - **Writes that must not be lost.** After storing a key pair, a rollover state or an EPP
-  object, send `WAIT <n> 1000` with `config:store_min_replicas` (default 0 = do not wait).
-  Too few acknowledgements: a rollover does not go on; EPP answers 2400 and says in the
-  log that the object may exist.
-- **Split brain.** Recommend `min-replicas-to-write 1` and `min-replicas-max-lag 10` with
-  two replicas: a cut-off primary stops taking writes after 10 s. With one replica this
-  refuses writes whenever that replica is down; say so.
+  object, send `WAIT 1 1000` on the same connection. Always with Sentinel, never without;
+  no setting. No acknowledgement: a rollover does not go on; EPP answers 2400 and says in
+  the log that the object may exist (`WAIT` does not undo the write). An acknowledged
+  write survives the loss of the primary. It can still be lost if the replica that has it
+  fails at the same time.
+- **Split brain.** `min-replicas-to-write 1` and `min-replicas-max-lag 10` on all three: a
+  cut-off primary stops taking writes after about 10 s. Those it took before that are lost
+  when it rejoins. Also limits what the last known primary can do when no Sentinel
+  answers. Both replicas down: no writes at all; say so in `RUNBOOK.md`. Extend the check
+  of the Valkey settings (Add 1): with Sentinel, warn if either is not set.
+- **Password.** All three servers need the same one, as `requirepass` and `primaryauth`:
+  each can become the primary.
+- `simple_dns.c`: not supported (D2); say so in `README.md`.
+- `RUNBOOK.md`: planned failover, and restore with Sentinel (stop the Sentinels, restore
+  one server, let the others copy it, start the Sentinels). Replicas do not replace the
+  backup: they copy a deletion too.
 - Python: the same logic once, in a module used by the dashboard, `asnfeedd` and
   `policy-bind`. Shell tools get the address from `tools/vk-primary`.
 - Containers with mapped ports need `sentinel announce-ip` and `announce-port`.
 
-**Acceptance** — `make check-sentinel`: three Sentinels, primary and replica, every C
-daemon under light load. Kill the primary; bring it back; `SENTINEL FAILOVER`. No name
+**Acceptance** — `make check-sentinel`: three Sentinels, a primary and two replicas,
+every C daemon except `simple_dns` under light load. Kill the primary; bring it back;
+`SENTINEL FAILOVER`. No name
 that was asked before gets SERVFAIL or a denial; every UPDATE answered NOERROR is in the
 store at the end, except those within the replication gap, which are counted and printed;
 writes work again within `down-after` + 5 s; all daemons are on the new primary, also
-after the old one has returned; no daemon restarted.
+after the old one has returned; no daemon restarted. No critical write that was reported
+as done is missing.
+
+Then, each on its own: all Sentinels stopped → reads and writes go on, also after a
+dropped connection; one replica stopped → everything works; both stopped → writes are
+refused and reported, queries are answered; without the Sentinel settings → no `ROLE`, no
+`WAIT`, nothing changes.
 
 ---
 
