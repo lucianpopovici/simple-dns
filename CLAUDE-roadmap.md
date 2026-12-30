@@ -608,7 +608,7 @@ Spec: `CLAUDE-ha-dr.md` (ADR-007). Behind the security-sensitive change gate.
 | 4 | **Done** — Durable Valkey settings, and a check of them | Add 1 | — |
 | 5 | **Done** — A serial never goes back | Add 3 | — |
 | 6 | **Done** — `tools/dns-backup` | Add 2 | 2, 5 |
-| 7 | Runbook and drill | Add 6 | 3, 6 |
+| 7 | **Done** — Runbook and drill | Add 6 | 3, 6 |
 | 8 | **Done** — DNSSEC keys to the secondaries | Add 4 | 3 |
 | 9 | Sentinel | Add 5 | 1, 2, 5 |
 

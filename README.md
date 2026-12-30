@@ -318,6 +318,8 @@ writes nothing (`dns_store_lost 1` in `/metrics`). Restore the data, `store:id` 
 it goes on by itself. Do not restart it before: it still has the keys in memory, for as
 long as it runs.
 
+**When something is broken, go to [RUNBOOK.md](RUNBOOK.md).**
+
 **Valkey settings.** Valkey holds everything: zones, keys, the registry. With its
 defaults, a crash or a reboot loses the changes since the last snapshot, so put this into
 its configuration file:
@@ -486,8 +488,10 @@ none. A damaged value, or a read that fails, is logged and left alone:
   overrides it for one zone, and the environment variable `DNS_DNSSEC_KEY_ERROR`
   overrides both. `/metrics`: `dnssec_key_error{zone="…"}`.
 
-To get a new key on purpose, delete the old one. A new KSK needs a new DS at the
-parent.
+To replace a key on purpose, start a rollover (`zsk_rollover_request`,
+`ksk_rollover_request`). If a key is deleted from Valkey, a running `dnsd` goes on with the
+one in memory and logs an error; only the next start makes a new one. A new KSK needs a new
+DS at the parent.
 
 `dnsd` picks the most specific zone for each query by longest-suffix match; that
 zone supplies the SOA, NSEC/NSEC3 denial, and signing keys. mDNS-only records

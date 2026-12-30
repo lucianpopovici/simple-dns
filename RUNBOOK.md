@@ -1,0 +1,267 @@
+# When something is broken
+
+One section for each case: what you see, what to do, how to know that it worked. Print
+this, or keep a copy that does not depend on your own DNS. `make check-dr` runs the marked
+command blocks as they stand here, so they work.
+
+**Three rules**
+
+1. **Do not restart `dnsd` when Valkey has lost its data.** It still has the DNSSEC keys in
+   memory, and goes on by itself when the data is back.
+2. **You have time.** The secondaries answer queries without the primary for `soa_expire`
+   (`config:soa_expire`, usually 604800 = 7 days). Only changes have to wait.
+3. **Copy first, then repair.** Never let a repair overwrite the last copy of something.
+
+**Have ready, offline:** the backups, the `age` key that opens them, `all.keys` (if
+secrets are encrypted), the value of `DNS_STORE_ID`, and the login at the parent
+(registrar).
+
+**What is wrong?**
+
+| You see | Go to |
+|---|---|
+| Changes fail, `dnsd` logs that Valkey is unreachable | [1](#1-valkey-is-down) |
+| `dns_store_lost 1`, or "Valkey has lost its data" | [2](#2-valkey-came-back-empty) |
+| The primary's host is gone | [3](#3-the-host-is-gone) |
+| No usable backup, or the primary stays away for longer | [4](#4-make-a-secondary-the-primary) |
+| Wrong or missing records on every server | [5](#5-a-bad-change-is-everywhere) |
+| "was deleted from Valkey", or validation fails everywhere | [6](#6-a-dnssec-key-is-lost) |
+| Secrets cannot be opened, "no key for it" | [7](#7-the-key-file-is-lost) |
+
+**First, in the shell you use:** the address of the Valkey that you repair.
+
+<!-- drill: setup -->
+```bash
+export DNS_VALKEY_HOST=${DNS_VALKEY_HOST:-127.0.0.1} DNS_VALKEY_PORT=${DNS_VALKEY_PORT:-6379}
+# with a password: export DNS_VALKEY_PASSWORD=... REDISCLI_AUTH=...
+vk() { valkey-cli -h "$DNS_VALKEY_HOST" -p "$DNS_VALKEY_PORT" "$@"; }
+```
+
+---
+
+## 1. Valkey is down
+
+**You see:** `dnsd` answers names that were asked before from memory, and SERVFAIL for the
+others; resolvers then ask a secondary. Changes are refused (SERVFAIL, EPP 2400, HTTP 503).
+
+**Do:** start Valkey again. Do not restart `dnsd`: without Valkey it does not start, and
+the answers from memory are gone.
+
+**It worked if**
+
+<!-- drill: is-it-back -->
+```bash
+vk GET store:id        # your DNS_STORE_ID. Empty: go to section 2, now
+vk INFO persistence | grep -E '^(loading|aof_enabled|aof_last_write_status)'
+```
+
+If Valkey stops again at once, read its log. "Bad file format reading the append only
+file" after a power failure: copy the directory, then `valkey-check-aof --fix` on the last
+`.incr.aof` file in `appendonlydir`.
+
+---
+
+## 2. Valkey came back empty
+
+**You see:** `dns_store_lost 1` in `/metrics`. `dnsd` answers SERVFAIL for its zones and
+writes nothing; `eppd` answers 2400, `apid` 503.
+
+**Do not:** restart `dnsd`; stop Valkey with `systemctl stop` (that can save the empty
+data over the good file).
+
+**a) Look for the data on the disk**, and copy it before anything else:
+
+<!-- drill: save-files -->
+```bash
+dir=$(vk CONFIG GET dir | tail -1)
+cp -a "$dir" "${KEEP:-/root}/valkey-$(date +%Y%m%dT%H%M%S)"
+ls -la "$dir" "$dir"/appendonlydir
+```
+
+The usual reason: `appendonly yes` was put into the configuration file without switching
+it on in the running server. Then Valkey reads only the (empty) append-only log, and the
+data is still in `dump.rdb`. If that file is large and has a good date:
+
+<!-- drill: stop-nosave -->
+```bash
+vk SHUTDOWN NOSAVE
+```
+
+Set `appendonly no` in the configuration file, start Valkey, and run the commands of
+section 1. When the data is there, switch the log on as in README, "Valkey settings".
+
+**b) Otherwise, restore the newest backup** into the empty Valkey:
+
+<!-- drill: restore -->
+```bash
+export DNS_BACKUP_UNFILTER="${DNS_BACKUP_UNFILTER:-age -d -i backup.key}"
+# if secrets are encrypted: export DNS_SECRETS_FILE=/path/to/all.keys
+dns-backup restore "$FILE"
+```
+
+It refuses if Valkey is not empty, checks the backup first, and moves the serials past
+those of the secondaries. If it is interrupted, run it again.
+
+**It worked if** `dns_store_lost` is 0, `dnsd` logs "the data is back", and
+
+<!-- drill: check-signed -->
+```bash
+dig @"$SERVER" -p "${DNS_PORT:-53}" "$ZONE" DNSKEY +short | grep '^257'   # the same keys as before
+dig @"$SERVER" -p "${DNS_PORT:-53}" "$ZONE" SOA +short                    # the serial went up
+```
+
+gives the same serial on every server a few seconds later. Tell the people who made
+changes after the backup: those are lost.
+
+---
+
+## 3. The host is gone
+
+**You see:** nothing from the primary. The secondaries answer; changes are not possible.
+
+**Do:**
+
+1. Set up a new host with the same version of `simple-dns`, and Valkey with the settings
+   from the README. Its version must not be older than the one in the backup's `.txt`.
+2. Put the key files (`DNS_SECRETS_FILE` of each daemon) back from the offline copy.
+3. Set Valkey's password and ACLs again; they are not in the backup.
+4. Restore, as in section 2 b.
+5. Start `dnsd` with `DNS_STORE_ID` set, then the other daemons.
+6. If the address has changed: the secondaries' `config:primary_host`, their
+   `config:axfr_allow` if they list it, the NS and glue records, and the parent.
+
+**It worked if** the commands at the end of section 2 give the same answers for the
+primary and a secondary.
+
+---
+
+## 4. Make a secondary the primary
+
+When there is no usable backup, or the primary stays away longer than you can wait. A
+secondary has the zones, and the DNSSEC keys if `dns-secret copy` runs. **It does not have**
+the registry (`epp:*`), leases, certificates and accounts, or the primary's settings.
+
+**Make sure that the old primary stays off.** Two primaries give out the same serials for
+different content.
+
+On the secondary, with `DNS_VALKEY_*` set to its Valkey:
+
+<!-- drill: promote -->
+```bash
+vk --scan --pattern "dnssec:$ZONE:*sk"      # ksk and zsk must be there if the zone is signed
+vk SET config:zone_role primary
+vk DEL config:primary_host
+```
+
+Set what a primary needs: `config:notify_targets` (the other secondaries),
+`config:axfr_allow`, `config:tsig_*`, `config:update_*`. Restart its `dnsd`. On each other
+secondary set `config:primary_host` to it, and restart. If the DNSSEC keys are not there,
+go to section 6 before you start it.
+
+**It worked if** a change on it reaches the other secondaries. Then set up backups there
+today. The old host comes back only as a secondary, with an empty Valkey.
+
+---
+
+## 5. A bad change is everywhere
+
+A wrong script, a deleted zone, a bad bulk change. The secondaries have it too.
+
+Restore a backup from before into a scratch server, and take only the zone from there:
+
+<!-- drill: rollback -->
+```bash
+export ZONE="${ZONE:?}" SCRATCH=16399
+valkey-server --port $SCRATCH --bind 127.0.0.1 --save '' --daemonize yes --dir "$(mktemp -d)"
+sleep 1
+DNS_VALKEY_HOST=127.0.0.1 DNS_VALKEY_PORT=$SCRATCH dns-backup restore "$FILE"
+old() { valkey-cli -p $SCRATCH "$@"; }
+old --scan --pattern "zone:$ZONE:*" | sort > /tmp/then
+vk --scan --pattern "zone:$ZONE:*" | sort > /tmp/now
+diff /tmp/then /tmp/now                  # < is missing now, > is new since then
+```
+
+If that looks right, on the primary:
+
+<!-- drill: rollback-apply -->
+```bash
+comm -13 /tmp/then /tmp/now | tr '\n' '\0' | xargs -0 -r -n 100 valkey-cli -h "$DNS_VALKEY_HOST" -p "$DNS_VALKEY_PORT" DEL
+tr '\n' '\0' < /tmp/then | xargs -0 -r -n 100 valkey-cli -p $SCRATCH MIGRATE "$DNS_VALKEY_HOST" "$DNS_VALKEY_PORT" "" 0 5000 COPY REPLACE KEYS
+if [ "$(vk GET config:zone_name)" = "$ZONE" ]; then vk INCR config:zone_serial; else vk INCR "config:zone:$ZONE:serial"; fi
+old SHUTDOWN NOSAVE
+```
+
+`MIGRATE` sends from the scratch server; with a password on the live one, put
+`AUTH <password>` before `KEYS`. This also takes back the good changes to the zone since
+then. To take back single records, use only their lines in `/tmp/then`.
+
+**It worked if** the records are right on the primary, and a few seconds later on a
+secondary.
+
+---
+
+## 6. A DNSSEC key is lost
+
+**You see:** "was deleted from Valkey" in the log: `dnsd` still signs with it from memory,
+until it is restarted. Or `dnsd` does not start, or resolvers say that validation fails.
+
+**a) Get it back.** In this order: a secondary (if `dns-secret copy` runs), then a backup
+(section 5, with `dnssec:$ZONE:` in place of `zone:$ZONE:`, without the serial).
+
+From a secondary, with `SECONDARY` and `SECONDARY_PORT` set to its Valkey. That one sends
+the keys itself, so `DNS_VALKEY_HOST` must be an address that it can reach, not 127.0.0.1:
+
+<!-- drill: keys-back -->
+```bash
+from() { valkey-cli -h "$SECONDARY" -p "${SECONDARY_PORT:-6379}" "$@"; }
+from --scan --pattern "dnssec:$ZONE:*" | tr '\n' '\0' |
+  xargs -0 -r valkey-cli -h "$SECONDARY" -p "${SECONDARY_PORT:-6379}" \
+    MIGRATE "$DNS_VALKEY_HOST" "$DNS_VALKEY_PORT" "" 0 5000 COPY REPLACE KEYS
+dns-secret check | grep "^dnssec:$ZONE:"     # key tags in the 6th column: compare with the DS
+```
+
+**b) If there is no copy anywhere,** the zone needs new keys. The order matters: with a DS
+at the parent that matches no key, the zone fails for everybody who validates.
+
+1. Remove the DS at the parent.
+2. Wait until it is gone everywhere: ask the parent's own servers, then wait for the TTL
+   that the DS had (often 1 day).
+3. Stop `dnsd`, delete what is left of `dnssec:<zone>:*` on the primary and on every
+   secondary, start `dnsd`. It makes new keys. (On a new, empty Valkey: `DNS_STORE_ID`
+   must not be set for this first start.)
+4. Run `dns-secret copy`, and check that every server has the same DNSKEYs.
+5. Publish the new DS at the parent: `dig @SERVER ZONE CDS +short`.
+
+**It worked if** `dig ZONE SOA +dnssec` at a public validating resolver has the `ad` flag.
+
+---
+
+## 7. The key file is lost
+
+`DNS_SECRETS_FILE` (`all.keys`) is gone, and Valkey's secrets are encrypted. **Do not
+restart anything:** the running daemons still have their keys.
+
+1. Look at every host: each daemon has its own file with some of the classes, and every
+   secondary's `dnsd` has the `dnssec` key. Put `all.keys` together again from them.
+2. If a class is really lost, make a new key for it (`dns-secret keygen CLASS NEWID`), put
+   it in every file, and replace what it protected:
+
+| Class | Replace |
+|---|---|
+| `dnssec` | New keys, as in section 6 b |
+| `tls`, `acme` | Delete `cert:current` and `acme:*`; `certd` gets a new account and certificate. Set the other TLS keys again |
+| `auth` | New TSIG, DDNS and cookie secrets with `dns-secret set`, and at the other ends too |
+| `token` | A new token key; all policy tokens have to be issued again |
+
+Old backups need the old file. Take a new backup now, and put the new file offline.
+
+---
+
+## Practice
+
+- **Every quarter,** with the newest real backup, on another machine:
+  `dns-backup check FILE`. Better: do section 3 once, up to starting `dnsd`, on a machine
+  that no secondary knows.
+- **After each change** of hosts, passwords or keys: is the offline copy still right?
+- `make check-dr` runs sections 1 to 6 a with two servers and a client that validates.
+  Nothing it gets may be wrong, and it must always get an answer.

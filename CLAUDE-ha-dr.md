@@ -14,7 +14,7 @@ Fixes 1–3 do not depend on them.**
 | Add 3 | A zone serial never goes back | dnsd | **Done** 2026-12-30 (`make check-zone-serial`) |
 | Add 4 | DNSSEC keys reach the secondaries | tools | **Done** 2026-12-30 (`make check-key-sync`) |
 | Add 5 | Failover: Sentinel support in the shared client | libdnswire, dashboard, tools | Specced |
-| Add 6 | Runbook and drill | README, `make check-dr` | Specced |
+| Add 6 | Runbook and drill | `RUNBOOK.md`, `make check-dr`, dnsd | **Done** 2026-12-30 |
 
 Order: Fixes 1–3, then Adds 1–3 and 6, then 4, then 5. **The fixes are live bugs; release
 them on their own, first.** Failover (Add 5) comes last on purpose: without Fix 2 it turns
@@ -517,6 +517,15 @@ is the real deadline of a restore.
 destroyed, restore, a change, and a validating client that asks both servers all along.
 Nothing it gets may be bogus, or deny a name that exists. In production: every quarter,
 with the newest real backup, through `check` at least.
+
+**As implemented:** a file of its own, `RUNBOOK.md`, to print or keep elsewhere. The drill
+takes the marked command blocks out of it and runs them, so the two cannot drift apart.
+Added: a secondary becomes the primary; keys back from a secondary. Not played through:
+new keys and DS at the parent (6 b), a lost key file (7), and Sentinel maintenance, which
+comes with Add 5.
+
+Found on the way: `dnsd` made a new key at once when one was deleted from Valkey under it,
+although it still had the old one in memory. It now keeps that one and logs an error.
 
 ---
 

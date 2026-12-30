@@ -4865,10 +4865,11 @@ static int secret_to_store(const char *vk_key, char *val, size_t valsz, int was_
     return rc;
 }
 
-/* Load one of a zone's current keys; make one only if Valkey says there is none.
+/* Load one of a zone's current keys; make one only if Valkey says there is none
+ * and the zone has none in use.
  * An absent per-zone key first adopts legacy_key (pre-multi-zone layout). */
 static int dnssec_init_key(const char *vk_key, const char *legacy_key, EVP_PKEY **out,
-                           uint16_t *tag, int alg, int is_ksk, const char *label) {
+                           uint16_t *tag, int alg, int is_ksk, int in_use, const char *label) {
     int rc = dnssec_load_existing(vk_key, out, tag, alg, is_ksk);
     if (rc != KEY_ABSENT)
         return rc;
@@ -4898,6 +4899,13 @@ static int dnssec_init_key(const char *vk_key, const char *legacy_key, EVP_PKEY 
     if (!legacy) {
         if (!store_ok()) /* absent with everything else */
             return KEY_UNKNOWN;
+        if (in_use) { /* another KSK would match no DS: the one in memory stays */
+            dns_log(LOG_ERR,
+                    "[DNSSEC] %s was deleted from Valkey. It is still in use, but only in memory: "
+                    "put %s back before a restart (RUNBOOK.md)\n",
+                    label, vk_key);
+            return KEY_UNKNOWN;
+        }
         dns_log(LOG_INFO, "[DNSSEC] Generating %s...\n", label);
         if (dnssec_generate_pem(alg, pem, sizeof(pem)) != 0) {
             dns_log(LOG_ERR, "[DNSSEC] %s: key generation failed\n", label);
@@ -4985,7 +4993,7 @@ static int zone_roll_load(const zone_entry_t *z, int is_ksk, int *phase, time_t 
 /* Read a zone's complete key state from Valkey into k. The primary zone
  * (== g_zone_name) falls back to the legacy un-prefixed dnssec:* keys so an
  * existing single-zone deployment keeps its established DS/keytags. */
-static int zone_keys_load(const zone_entry_t *z, zone_keys_t *k) {
+static int zone_keys_load(const zone_entry_t *z, zone_keys_t *k, int in_use) {
     int primary = (strcasecmp(z->name, g_zone_name) == 0);
     struct {
         const char *suffix, *what;
@@ -5005,7 +5013,7 @@ static int zone_keys_load(const zone_entry_t *z, zone_keys_t *k) {
         snprintf(legacy, sizeof(legacy), "dnssec:%s", want[i].suffix);
         snprintf(label, sizeof(label), "%.255s %s", z->name, want[i].what);
         int rc = dnssec_init_key(key, primary ? legacy : NULL, want[i].key, want[i].tag,
-                                 want[i].alg, want[i].is_ksk, label);
+                                 want[i].alg, want[i].is_ksk, in_use, label);
         if (rc < 0)
             bad = rc;
     }
@@ -5047,9 +5055,9 @@ static int zone_dnssec_reload(zone_entry_t *z) {
         return KEY_UNKNOWN;
     nk->refs = 1;
     pthread_mutex_lock(&load_mutex);
-    int rc = zone_keys_load(z, nk);
     zone_keys_t *cur = zone_keys_get(z);
     int loaded = cur != &g_no_keys && !cur->bad;
+    int rc = zone_keys_load(z, nk, loaded && cur->ksk);
     if (rc < 0 && loaded) {
         dns_log(LOG_ERR, "[DNSSEC] %s: keys not reloaded — still using the ones in memory\n",
                 z->name);

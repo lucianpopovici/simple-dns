@@ -699,6 +699,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: make check-key-sync CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
+      - name: Disaster drill (RUNBOOK.md, ADR-007 Add 6)
+        if: ${{ !cancelled() }}
+        run: make check-dr CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
       - name: dns-secret — encrypt, rotate, go back
         if: ${{ !cancelled() }}
         run: make check-dns-secret CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
