@@ -11,6 +11,7 @@ import os
 import random
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -51,7 +52,8 @@ class Server:
     def start(self, aof="yes"):
         with open(self.dir + ".conf", "w") as f:
             f.write("port %d\nbind 127.0.0.1\ndir %s\nappendonly %s\nsave 3600 1\n" % (self.v.port, self.dir, aof))
-        self.p = subprocess.Popen([self.exe, self.dir + ".conf"], stdout=subprocess.DEVNULL)
+        self.p = subprocess.Popen([self.exe, self.dir + ".conf"], stdout=subprocess.DEVNULL,
+                                  start_new_session=True)
         K.running.append(self.p)
 
         def up():
@@ -62,8 +64,21 @@ class Server:
         until(up, 10)
 
     def kill(self):
-        self.p.kill()
+        """With its children: one that rewrites the AOF would go on writing into the
+        directory."""
+        try:
+            os.killpg(self.p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
         self.p.wait()
+
+        def gone():
+            try:
+                os.killpg(self.p.pid, 0)
+            except ProcessLookupError:
+                return True
+            return False
+        until(gone, 10)
 
     def destroy(self):
         self.kill()
