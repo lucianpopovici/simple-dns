@@ -430,7 +430,8 @@ static int vk_get(const char *, char *, int);
 static int vk_get3(const char *, char *, int);
 static int vk_setnx(const char *, const char *);
 static uint32_t xfr_get_serial(const char *);
-static void xfr_note_serial(const char *, uint32_t);
+static void xfr_note_serial(const char *, uint32_t, uint32_t);
+static uint32_t xfr_get_serial(const char *zone);
 static int vk_read_secret(const char *, char *, size_t, int *);
 static int vk_list_keys_strict(const char *, char ***);
 static int vk_list_keys(const char *, char ***);
@@ -515,6 +516,14 @@ typedef struct {
      * timer); xfr_next_check = epoch the refresh thread should next pull. */
     time_t xfr_last_ok;
     time_t xfr_next_check;
+    /* A rollover goes on only when every server of the zone has the same keys */
+    struct {
+        int phase;            /* the one that this is about */
+        time_t ok_since;      /* all of them, without a break; 0 = not now */
+        time_t told;          /* when it was logged last */
+    } peers[2];               /* ZSK, KSK */
+    atomic_int peers_waiting; /* how many do not, for /metrics */
+    atomic_int serial_behind; /* the counter in Valkey went back: serial_repair() */
     /* 1<<32 | the serial that the secondaries were last notified of; 0 = none yet */
     _Atomic uint64_t notify_serial;
     uint16_t xfr_skip_type[XFR_SKIP_TYPES]; /* transferred, but not stored */
@@ -564,6 +573,9 @@ static pthread_mutex_t g_soa_mutex = PTHREAD_MUTEX_INITIALIZER;
  * NOTIFY: a reload rewrites the globals. Guarded by g_zones_mutex. */
 static char g_legacy_zone[256], g_legacy_notify[1024];
 static uint32_t zone_serial_now(const zone_entry_t *z);
+static void ixfr_journal_key(char *out, size_t cap, const char *zone);
+static int g_zone_secondary;
+static atomic_int g_serials_live = 0; /* serials have been given out: they must not go back */
 static void xfr_zone_added(void);
 
 /* Forward declaration: defined near the rest of the NOTIFY subsystem, but
@@ -761,7 +773,9 @@ static int zone_upsert(const char *name, const char *mname, const char *rname, u
     ZU_STR(soa_mname, mname && mname[0] ? mname : "");
     ZU_STR(soa_rname, rname && rname[0] ? rname : "");
     pthread_mutex_lock(&g_soa_mutex);
-    ZU_NUM(soa_serial, serial);
+    if (added || g_zone_secondary || !atomic_load(&g_serials_live) ||
+        !serial_lt(serial, z->soa_serial))
+        ZU_NUM(soa_serial, serial);
     ZU_NUM(soa_refresh, refresh);
     ZU_NUM(soa_retry, retry);
     ZU_NUM(soa_expire, expire);
@@ -2560,22 +2574,23 @@ static void zones_load_from_valkey(void) {
         /* zone_table's serial is only the initial value; the live one is the
          * counter. Reading zone_table alone reset the in-memory serial on every
          * zone_table:* change and every subscriber catch-up (check-ixfr-client). */
+        uint32_t was = xfr_get_serial(zname);
         uint32_t zserial = zone_serial_load(zname, f[2] ? (uint32_t) strtoul(f[2], NULL, 10) : 1);
         if (strcasecmp(zname, g_zone_name) == 0) {
             primary_listed = 1;
-            pthread_mutex_lock(&g_soa_mutex);
-            g_soa_serial = zserial;
-            pthread_mutex_unlock(&g_soa_mutex);
         }
         zone_upsert(zname, f[0] ? f[0] : "", f[1] ? f[1] : "", zserial,
                     f[3] ? (uint32_t) atoi(f[3]) : 3600, f[4] ? (uint32_t) atoi(f[4]) : 900,
                     f[5] ? (uint32_t) atoi(f[5]) : 604800, f[6] ? (uint32_t) atoi(f[6]) : 300,
                     f[9] ? (uint32_t) atoi(f[9]) : 0, f[7] ? f[7] : NULL, f[8] ? f[8] : NULL);
+        xfr_note_serial(zname, zserial, was ? was : zserial);
         free(zkeys[i]);
     }
     free(zkeys);
-    if (g_zone_name[0] && !primary_listed)
-        xfr_note_serial(g_zone_name, zone_serial_load(g_zone_name, zone_serial_now(NULL)));
+    if (g_zone_name[0] && !primary_listed) {
+        uint32_t was = zone_serial_now(NULL);
+        xfr_note_serial(g_zone_name, zone_serial_load(g_zone_name, was), was);
+    }
 }
 /* Atomically increment and return new integer value */
 static long vk_incr(const char *key) {
@@ -2654,9 +2669,15 @@ static int store_ok(void) {
     return rc != 0 && !atomic_load(&g_store_lost);
 }
 
+/* A new private key exists only here: tools/dns-backup take --if-wanted looks at this. */
+static void backup_wanted(void) {
+    vk_set("backup:wanted", "1", 0);
+}
+
 /* Would Valkey still have the data after a restart (ADR-007 Add 1)? 1 = yes, 0 = it can
  * lose some or all of it, -1 = it does not say (an ACL without INFO). */
 static atomic_int g_store_durable = -1;
+static atomic_long g_backup_last = 0; /* backup:last: when the last good one was taken */
 
 /* One field of an INFO reply; 0 = not there. */
 static int info_field(const char *info, const char *name, char *out, size_t cap) {
@@ -2672,6 +2693,9 @@ static int info_field(const char *info, const char *name, char *out, size_t cap)
 /* Runs in store_watch_thread only. Logs what has changed since the last time. */
 static void store_durable_check(void) {
     static vkc_reply_t r;
+    char last[64] = "";
+    if (vk_get3("backup:last", last, sizeof(last)) >= 0)
+        atomic_store(&g_backup_last, strtol(last, NULL, 10));
     static char said[512] = "";
     static const char *const sections[] = {"persistence", "memory"};
     char aof[8] = "", wr[8] = "ok", rdb[8] = "ok", max[24] = "0", pol[32] = "", why[512] = "";
@@ -2741,6 +2765,11 @@ static int store_open(void) {
                 "[Store] FATAL: this is not the Valkey that DNS_STORE_ID names (%s, found %s): "
                 "restore the data, or unset it to start with what is there\n",
                 g_store_id, rc ? id : "none");
+        return -1;
+    }
+    if (rc == 0 && vk_get3("store:restoring", sv, sizeof(sv)) == 1) {
+        dns_log(LOG_ERR, "[Store] FATAL: a restore of this Valkey has not finished: run "
+                         "tools/dns-backup restore again\n");
         return -1;
     }
     if (rc == 0) {
@@ -2945,13 +2974,12 @@ static void config_load_from_valkey(void) {
     GU("soa_minimum", g_soa_minimum);
     GU("soa_ttl", g_soa_ttl);
     {
-        uint32_t was = zone_serial_now(NULL), now = was;
+        uint32_t was = xfr_get_serial(g_zone_name);
+        was = was ? was : zone_serial_now(NULL);
+        uint32_t now = was;
         GU("zone_serial", now);
-        if (now != was) {
-            pthread_mutex_lock(&g_soa_mutex);
-            g_soa_serial = now;
-            pthread_mutex_unlock(&g_soa_mutex);
-        }
+        if (now != was)
+            xfr_note_serial(g_zone_name, now, was);
     }
     G("tsig_key_name", g_tsig_key_name);
     G("nsid", g_nsid);
@@ -3221,8 +3249,91 @@ static void zonemd_update(zone_entry_t *z, uint32_t new_serial);
 /* Bump a zone's SOA serial.  The persistent counter lives at
  * config:zone:<zone>:serial; the primary zone keeps the legacy
  * config:zone_serial key for backward compatibility. */
+/* The counter of `z` in Valkey was read, or stepped, and gave `ns`. `floor` is the lowest
+ * value that it can have had: the serial in memory from before the command (plus 1 for a
+ * step). Below that, Valkey has lost changes: a failover, or a restore while we run. The
+ * serials from there on were given out before, for other content, and a secondary that
+ * has one of them would miss the changes (ADR-007 Add 3). Then ours is kept, serial_repair()
+ * moves the counter past it, and 0 is returned. */
+static int serial_take(zone_entry_t *z, uint32_t ns, uint32_t floor) {
+    int guard = z && !g_zone_secondary && atomic_load(&g_serials_live);
+    if (guard && serial_lt(ns, floor)) {
+        atomic_store(&z->serial_behind, 1);
+        return 0;
+    }
+    int primary = !z || strcasecmp(z->name, g_zone_name) == 0;
+    pthread_mutex_lock(&g_soa_mutex);
+    if (guard && serial_lt(ns, z->soa_serial))
+        ns = z->soa_serial; /* another thread has seen a later one meanwhile */
+    if (z)
+        z->soa_serial = ns;
+    if (primary)
+        g_soa_serial = ns;
+    pthread_mutex_unlock(&g_soa_mutex);
+    return 1;
+}
+
+/* Once a second, on a primary: move each counter that went back past what was given out.
+ * The IXFR journal goes too: it does not say what was lost. */
+static void serial_repair(void) {
+    static vkc_reply_t out[2];
+    static int failed = 0;
+    if (g_zone_secondary || atomic_load(&g_store_lost))
+        return;
+    pthread_mutex_lock(&g_zones_mutex);
+    int n = g_zone_count;
+    pthread_mutex_unlock(&g_zones_mutex);
+    for (int i = 0; i < n; i++) {
+        zone_entry_t *z = &g_zones[i];
+        if (!atomic_load(&z->serial_behind))
+            continue;
+        char key[600], jkey[256], v[32] = "", step[24];
+        uint32_t given = zone_serial_now(z), next = given + 1 ? given + 1 : 1;
+        zone_serial_key(z->name, key, sizeof(key));
+        ixfr_journal_key(jkey, sizeof(jkey), z->name);
+        int ok = vk_get3(key, v, sizeof(v)) >= 0;
+        long long cur = strtoll(v, NULL, 10);
+        if (!serial_lt((uint32_t) cur, next))
+            next = (uint32_t) cur; /* changes have moved it past ours already */
+        /* a step, not a SET: a change made by another daemon meanwhile still counts */
+        snprintf(step, sizeof(step), "%lld", (long long) next - cur);
+        pthread_mutex_lock(&g_vk_mutex);
+        if (ok && valkey_ensure(&vk) >= 0) {
+            vkc_txn_t t;
+            vkc_txn_begin(&t, &vk);
+            vkc_txn_queue(&t, 3, "INCRBY", key, step);
+            vkc_txn_queue(&t, 2, "DEL", jkey);
+            ok = vkc_txn_commit(&t, out) == 2 && out[0].type == 3;
+        } else {
+            ok = 0;
+        }
+        pthread_mutex_unlock(&g_vk_mutex);
+        if (!ok) {
+            if (!failed)
+                dns_log(LOG_ERR,
+                        "[Serial] %s: the serial in Valkey went back to %lld, but %u was given "
+                        "out, and it cannot be corrected now; trying again\n",
+                        z->name, cur, given);
+            failed = 1;
+            continue;
+        }
+        failed = 0;
+        next = (uint32_t) out[0].integer;
+        atomic_store(&z->serial_behind, 0);
+        serial_take(z, next, given);
+        zonemd_update(z, next);
+        dns_log(LOG_WARNING,
+                "[Serial] %s: the serial in Valkey went back to %lld, but %u was given out: it "
+                "is %u now, and the secondaries transfer the whole zone\n",
+                z->name, cur, given, next);
+    }
+}
+
+/* Steps the serial of `z` and returns the new one, or 0 if there is none to journal: the
+ * counter had gone back. */
 static uint32_t serial_bump(zone_entry_t *z) {
     char ikey[320];
+    uint32_t was = zone_serial_now(z);
     int primary = (!z || strcasecmp(z->name, g_zone_name) == 0);
     if (primary)
         safe_strcpy(ikey, "config:zone_serial", sizeof(ikey));
@@ -3230,12 +3341,8 @@ static uint32_t serial_bump(zone_entry_t *z) {
         snprintf(ikey, sizeof(ikey), "config:zone:%s:serial", z->name);
     long ns = vk_incr(ikey);
     if (ns > 0) {
-        pthread_mutex_lock(&g_soa_mutex);
-        if (z)
-            z->soa_serial = (uint32_t) ns;
-        if (primary)
-            g_soa_serial = (uint32_t) ns;
-        pthread_mutex_unlock(&g_soa_mutex);
+        if (!serial_take(z, (uint32_t) ns, was + 1))
+            return 0;
         zonemd_update(z, (uint32_t) ns);
         return (uint32_t) ns;
     }
@@ -3268,7 +3375,9 @@ static uint32_t serial_bump(zone_entry_t *z) {
  * of a crash between the two is indistinguishable from today's existing
  * non-journaled-type gaps, already handled by ixfr_journal_fetch's
  * fall-back-to-AXFR. */
+static _Thread_local uint32_t t_serial_was; /* before the step that is queued */
 static void serial_bump_txn_queue(vkc_txn_t *t, zone_entry_t *z) {
+    t_serial_was = zone_serial_now(z);
     char ikey[320];
     int primary = (!z || strcasecmp(z->name, g_zone_name) == 0);
     if (primary)
@@ -3285,13 +3394,8 @@ static uint32_t serial_bump_txn_apply(zone_entry_t *z, vkc_reply_t *r) {
     if (r->type != 3)
         return 0;
     uint32_t ns = (uint32_t) r->integer;
-    int primary = (!z || strcasecmp(z->name, g_zone_name) == 0);
-    pthread_mutex_lock(&g_soa_mutex);
-    if (z)
-        z->soa_serial = ns;
-    if (primary)
-        g_soa_serial = ns;
-    pthread_mutex_unlock(&g_soa_mutex);
+    if (!serial_take(z, ns, t_serial_was + 1))
+        return 0;
     zonemd_update(z, ns);
     return ns;
 }
@@ -3302,8 +3406,9 @@ static uint32_t serial_bump_txn_apply(zone_entry_t *z, vkc_reply_t *r) {
  * replicated has a serial of its own, so an IXFR journal entry still holds one. */
 typedef struct {
     zone_entry_t *z;
-    int op;   /* index of the INCR in the batch */
-    char jop; /* 'A', 'D', or 0 = not journaled */
+    int op;       /* index of the INCR in the batch */
+    uint32_t was; /* the zone's serial before the batch */
+    char jop;     /* 'A', 'D', or 0 = not journaled */
     char *name, *val;
 } upd_bump_t;
 typedef struct {
@@ -3357,6 +3462,8 @@ static void upd_bump(upd_t *u, zone_entry_t *z, char jop, const char *name, cons
 static int upd_commit(upd_t *u, const char *who) {
     /* What the changes were based on could not be read. */
     int ok = !t_vk_failed;
+    for (int i = 0; i < u->nbumps; i++)
+        u->bumps[i].was = zone_serial_now(u->bumps[i].z);
     if (ok) {
         pthread_mutex_lock(&g_vk_mutex);
         ok = vkc_batch_commit(&u->b, &vk, g_valkey_host, g_valkey_port, g_valkey_pass);
@@ -3372,17 +3479,16 @@ static int upd_commit(upd_t *u, const char *who) {
     for (int i = 0; i < u->nbumps; i++) {
         upd_bump_t *e = &u->bumps[i];
         uint32_t ns = (uint32_t) u->b.ops[e->op].result;
-        int last = 1;
+        int last = 1, first = 0;
+        while (u->bumps[first].z != e->z)
+            first++;
+        int back = serial_lt((uint32_t) u->b.ops[u->bumps[first].op].result, e->was + 1);
         for (int k = i + 1; last && k < u->nbumps; k++)
             last = u->bumps[k].z != e->z;
-        if (last) {
-            pthread_mutex_lock(&g_soa_mutex);
-            e->z->soa_serial = ns;
-            if (strcasecmp(e->z->name, g_zone_name) == 0)
-                g_soa_serial = ns;
-            pthread_mutex_unlock(&g_soa_mutex);
+        if (last && serial_take(e->z, ns, back ? ns + 1 : ns))
             zonemd_update(e->z, ns);
-        }
+        if (back) /* a journal entry would hide what is lost */
+            continue;
         if (e->jop)
             ixfr_journal_append(e->z->name, ns, e->jop, e->name, e->val);
     }
@@ -3928,6 +4034,7 @@ static int serial_key_apply(const char *key) {
         return 0;
     }
     char v[32] = "";
+    uint32_t was = xfr_get_serial(zn);
     if (!vk_get(key, v, sizeof(v)) || !v[0])
         return 1; /* deleted / unreadable: keep the current serial */
     uint32_t ns = (uint32_t) strtoul(v, NULL, 10);
@@ -3940,13 +4047,10 @@ static int serial_key_apply(const char *key) {
             break;
         }
     pthread_mutex_unlock(&g_zones_mutex);
-    pthread_mutex_lock(&g_soa_mutex);
-    if (z)
-        z->soa_serial = ns;
-    if (primary)
-        g_soa_serial = ns;
-    pthread_mutex_unlock(&g_soa_mutex);
-    if (z)
+    int taken = 1;
+    if (z || primary)
+        taken = serial_take(z, ns, was);
+    if (z && taken)
         zonemd_seed_if_stale(z);
     catalog_scan_all();
     dns_log(LOG_DEBUG, "[Reload] serial of %s is now %u\n", zn, ns);
@@ -4092,6 +4196,7 @@ static void *store_watch_thread(void *arg) {
         if (n % 10 == 0)
             store_durable_check();
         sleep(1);
+        serial_repair();
         int lost = atomic_load(&g_store_lost);
         if (store_check() == 1 && lost) {
             pthread_mutex_lock(&g_keyspace_fd_mutex);
@@ -4760,10 +4865,11 @@ static int secret_to_store(const char *vk_key, char *val, size_t valsz, int was_
     return rc;
 }
 
-/* Load one of a zone's current keys; make one only if Valkey says there is none.
+/* Load one of a zone's current keys; make one only if Valkey says there is none
+ * and the zone has none in use.
  * An absent per-zone key first adopts legacy_key (pre-multi-zone layout). */
 static int dnssec_init_key(const char *vk_key, const char *legacy_key, EVP_PKEY **out,
-                           uint16_t *tag, int alg, int is_ksk, const char *label) {
+                           uint16_t *tag, int alg, int is_ksk, int in_use, const char *label) {
     int rc = dnssec_load_existing(vk_key, out, tag, alg, is_ksk);
     if (rc != KEY_ABSENT)
         return rc;
@@ -4793,6 +4899,13 @@ static int dnssec_init_key(const char *vk_key, const char *legacy_key, EVP_PKEY 
     if (!legacy) {
         if (!store_ok()) /* absent with everything else */
             return KEY_UNKNOWN;
+        if (in_use) { /* another KSK would match no DS: the one in memory stays */
+            dns_log(LOG_ERR,
+                    "[DNSSEC] %s was deleted from Valkey. It is still in use, but only in memory: "
+                    "put %s back before a restart (RUNBOOK.md)\n",
+                    label, vk_key);
+            return KEY_UNKNOWN;
+        }
         dns_log(LOG_INFO, "[DNSSEC] Generating %s...\n", label);
         if (dnssec_generate_pem(alg, pem, sizeof(pem)) != 0) {
             dns_log(LOG_ERR, "[DNSSEC] %s: key generation failed\n", label);
@@ -4812,6 +4925,8 @@ static int dnssec_init_key(const char *vk_key, const char *legacy_key, EVP_PKEY 
     if (set == 1)
         dns_log(LOG_INFO, "[DNSSEC] %s %s\n", label,
                 legacy ? "adopted from the legacy key" : "generated and stored");
+    if (set == 1)
+        backup_wanted();
     /* use what is stored, whoever stored it */
     rc = dnssec_load_existing(vk_key, out, tag, alg, is_ksk);
     return rc == KEY_ABSENT ? KEY_UNKNOWN : rc;
@@ -4878,7 +4993,7 @@ static int zone_roll_load(const zone_entry_t *z, int is_ksk, int *phase, time_t 
 /* Read a zone's complete key state from Valkey into k. The primary zone
  * (== g_zone_name) falls back to the legacy un-prefixed dnssec:* keys so an
  * existing single-zone deployment keeps its established DS/keytags. */
-static int zone_keys_load(const zone_entry_t *z, zone_keys_t *k) {
+static int zone_keys_load(const zone_entry_t *z, zone_keys_t *k, int in_use) {
     int primary = (strcasecmp(z->name, g_zone_name) == 0);
     struct {
         const char *suffix, *what;
@@ -4898,7 +5013,7 @@ static int zone_keys_load(const zone_entry_t *z, zone_keys_t *k) {
         snprintf(legacy, sizeof(legacy), "dnssec:%s", want[i].suffix);
         snprintf(label, sizeof(label), "%.255s %s", z->name, want[i].what);
         int rc = dnssec_init_key(key, primary ? legacy : NULL, want[i].key, want[i].tag,
-                                 want[i].alg, want[i].is_ksk, label);
+                                 want[i].alg, want[i].is_ksk, in_use, label);
         if (rc < 0)
             bad = rc;
     }
@@ -4940,9 +5055,9 @@ static int zone_dnssec_reload(zone_entry_t *z) {
         return KEY_UNKNOWN;
     nk->refs = 1;
     pthread_mutex_lock(&load_mutex);
-    int rc = zone_keys_load(z, nk);
     zone_keys_t *cur = zone_keys_get(z);
     int loaded = cur != &g_no_keys && !cur->bad;
+    int rc = zone_keys_load(z, nk, loaded && cur->ksk);
     if (rc < 0 && loaded) {
         dns_log(LOG_ERR, "[DNSSEC] %s: keys not reloaded — still using the ones in memory\n",
                 z->name);
@@ -5134,6 +5249,7 @@ static void rollover_start(zone_entry_t *z) {
         dns_log(LOG_ERR, "[Rollover] %s: start transaction failed — not started\n", z->name);
         return;
     }
+    backup_wanted();
     zone_dnssec_reload(z); /* bring the next keys + phase into memory */
     serial_bump_txn_apply(z, &out[3]);
     notify_send();
@@ -5310,6 +5426,7 @@ static void ksk_rollover_start(zone_entry_t *z) {
         dns_log(LOG_ERR, "[Rollover] %s: KSK start transaction failed\n", z->name);
         return;
     }
+    backup_wanted();
     zone_dnssec_reload(z); /* bring the next KSK set + phase into memory */
     serial_bump_txn_apply(z, &out[3]);
     notify_send();
@@ -5434,6 +5551,100 @@ static void ksk_rollover_finish(zone_entry_t *z) {
 }
 
 /* Drive each zone's rollover state machine one step (time- and request-based). */
+/* The keys that this server publishes for a zone, and those that sign its records. */
+static void own_keyset(const zone_keys_t *k, dns_keyset_t *ks) {
+    int commit = k->roll_phase == ROLL_COMMIT, roll = k->roll_phase != ROLL_NONE;
+    int kroll = k->ksk_roll_phase != KROLL_NONE;
+    const struct {
+        EVP_PKEY *key;
+        int alg, is_ksk, on;
+    } all[KEYSET_MAX] = {
+        {k->ksk, DNS_ALG_ECDSAP256SHA256, 1, 1},
+        {k->ksk_ed, DNS_ALG_ED25519, 1, 1},
+        {k->ksk_next, DNS_ALG_ECDSAP256SHA256, 1, kroll},
+        {k->ksk_ed_next, DNS_ALG_ED25519, 1, kroll},
+        {k->zsk, DNS_ALG_ECDSAP256SHA256, 0, 1},
+        {k->zsk_ed, DNS_ALG_ED25519, 0, 1},
+        {k->zsk_next, DNS_ALG_ECDSAP256SHA256, 0, roll},
+        {k->zsk_ed_next, DNS_ALG_ED25519, 0, roll},
+    };
+    memset(ks, 0, sizeof(*ks));
+    for (int i = 0; i < KEYSET_MAX; i++) {
+        if (!all[i].on || !all[i].key)
+            continue;
+        int n = dnskey_rdata_for(all[i].key, all[i].alg, all[i].is_ksk, ks->key[ks->nkey],
+                                 sizeof(ks->key[0]));
+        if (n < 0)
+            continue;
+        ks->len[ks->nkey] = n;
+        if (i == (commit ? 6 : 4) || i == (commit ? 7 : 5))
+            ks->sig[ks->nsig++] = keytag(ks->key[ks->nkey], n);
+        ks->nkey++;
+    }
+}
+
+/* May the rollover of `z` leave its phase, which began at `since` and has to last `hold`
+ * seconds (ADR-007 Add 4)? A resolver takes the keys from one server of the zone and an
+ * answer from another, so the time counts only from when every NOTIFY target has the same
+ * keys, and signs with the same ones, as we do: they get them by `dns-secret copy`.
+ * config:zone:<z>:roll_wait_peers = 0 switches this off. */
+static int roll_may_go_on(zone_entry_t *z, int is_ksk, int phase, time_t since, long hold) {
+    time_t now = time(NULL), *ok_since = &z->peers[is_ksk].ok_since, *told = &z->peers[is_ksk].told;
+    char targets[1024] = "", why[512] = "";
+    if (roll_cfg(z->name, "roll_wait_peers", 1) != 0) {
+        pthread_mutex_lock(&g_zones_mutex);
+        safe_strcpy(targets, z->notify_targets, sizeof(targets));
+        if (!targets[0] && strcasecmp(z->name, g_legacy_zone) == 0)
+            safe_strcpy(targets, g_legacy_notify, sizeof(targets));
+        pthread_mutex_unlock(&g_zones_mutex);
+    }
+    if (z->peers[is_ksk].phase != phase) {
+        z->peers[is_ksk].phase = phase;
+        *ok_since = *told = 0;
+    }
+    dns_keyset_t want, got;
+    zone_keys_t *k = zone_keys_get(z);
+    own_keyset(k, &want);
+    zone_keys_put(k);
+    int waiting = 0;
+    char *sp = NULL;
+    for (char *t = strtok_r(targets, ", ", &sp); t; t = strtok_r(NULL, ", ", &sp)) {
+        int port = 53, same = 0;
+        char *colon = strchr(t, ':');
+        if (colon) {
+            *colon = 0;
+            port = atoi(colon + 1);
+        }
+        int rc = dns_served_keys(t, port, z->name, &got);
+        if (rc == 0 && (same = dns_keyset_same(&want, &got)) == 1)
+            continue;
+        waiting++;
+        size_t l = strlen(why);
+        snprintf(why + l, sizeof(why) - l, "%s%s:%d %s", l ? ", " : "", t, port,
+                 rc < 0          ? "does not answer for it"
+                 : got.nkey == 0 ? "has no keys"
+                 : same < 0      ? "signs with another key"
+                                 : "has other keys");
+    }
+    atomic_store(&z->peers_waiting, waiting);
+    if (waiting) {
+        *ok_since = 0;
+        if (now - since >= hold && now - *told >= 3600) { /* it could go on now */
+            dns_log(LOG_WARNING,
+                    "[Rollover] %s: the %s rollover waits: %s. Run dns-secret copy (README), or "
+                    "set config:zone:%s:roll_wait_peers to 0\n",
+                    z->name, is_ksk ? "KSK" : "ZSK", why, z->name);
+            *told = now;
+        }
+        return 0;
+    }
+    if (!*ok_since)
+        *ok_since = targets[0] ? now : since;
+    if (*ok_since > since)
+        since = *ok_since;
+    return now - since >= hold;
+}
+
 static void rollover_tick(void) {
     time_t now = time(NULL);
     pthread_mutex_lock(&g_zones_mutex);
@@ -5445,6 +5656,8 @@ static void rollover_tick(void) {
             continue; /* deprovisioned catalog member — no key rollover */
         if (zone_dnssec_ensure(z) < 0)
             continue; /* keys unreadable: this was the retry */
+        if (g_zone_secondary)
+            continue; /* its keys, and the phase, are copies: the primary decides */
         zone_keys_t *zk = zone_keys_get(z);
         int phase = zk->roll_phase;
         time_t since = zk->roll_since, created = zk->zsk_created;
@@ -5472,10 +5685,11 @@ static void rollover_tick(void) {
                 }
             }
         } else if (phase == ROLL_PUBLISH) {
-            if ((now - since) >= roll_cfg(z->name, "rollover_publish_hold", 3600))
+            if (roll_may_go_on(z, 0, phase, since,
+                               roll_cfg(z->name, "rollover_publish_hold", 3600)))
                 rollover_to_commit(z);
         } else if (phase == ROLL_COMMIT) {
-            if ((now - since) >= roll_cfg(z->name, "rollover_commit_hold", 3600))
+            if (roll_may_go_on(z, 0, phase, since, roll_cfg(z->name, "rollover_commit_hold", 3600)))
                 rollover_finish(z);
         }
 
@@ -5486,6 +5700,8 @@ static void rollover_tick(void) {
         time_t ksince = zk->ksk_roll_since, kcreated = zk->ksk_created;
         int zsk_idle = (zk->roll_phase == ROLL_NONE);
         zone_keys_put(zk);
+        if (zsk_idle && kphase == KROLL_NONE)
+            atomic_store(&z->peers_waiting, 0);
         if (kphase == KROLL_NONE) {
             long req = roll_cfg(z->name, "ksk_rollover_request", 0);
             char sk[360], sv[64] = "";
@@ -5505,10 +5721,10 @@ static void rollover_tick(void) {
                 }
             }
         } else if (kphase == KROLL_DOUBLE) {
-            if ((now - ksince) >= roll_cfg(z->name, "ksk_publish_hold", 3600))
+            if (roll_may_go_on(z, 1, kphase, ksince, roll_cfg(z->name, "ksk_publish_hold", 3600)))
                 ksk_rollover_to_retire(z);
         } else if (kphase == KROLL_RETIRE) {
-            if ((now - ksince) >= roll_cfg(z->name, "ksk_commit_hold", 3600))
+            if (roll_may_go_on(z, 1, kphase, ksince, roll_cfg(z->name, "ksk_commit_hold", 3600)))
                 ksk_rollover_finish(z);
         }
     }
@@ -10907,7 +11123,7 @@ static int xfr_read_full(int fd, SSL *ssl, uint8_t *buf, int n) {
 }
 
 /* Is a transferred record of this type kept? Every zone:* type that is served is, except
- * ZONEMD: it covers the DNSKEYs, and a secondary signs with its own, so it computes its
+ * ZONEMD: it covers the DNSKEYs, which this server may not have yet, so it computes its
  * own digest too (config:zonemd). */
 static int xfr_type_kept(uint16_t type) {
     for (size_t i = 0; i < sizeof(k_served_types) / sizeof(k_served_types[0]); i++)
@@ -11122,20 +11338,16 @@ static char *xfr_set_value(uint16_t type, const xfr_set_t *t) {
     return v;
 }
 
-/* Take `serial` as the one `zone` is served with. */
-static void xfr_note_serial(const char *zone, uint32_t serial) {
+/* Take `serial` as the one `zone` is served with (see serial_take). */
+static void xfr_note_serial(const char *zone, uint32_t serial, uint32_t floor) {
     zone_entry_t *z = NULL;
     pthread_mutex_lock(&g_zones_mutex);
     for (int i = 0; i < g_zone_count; i++)
         if (strcasecmp(g_zones[i].name, zone) == 0)
             z = &g_zones[i];
     pthread_mutex_unlock(&g_zones_mutex); /* a slot is never freed */
-    pthread_mutex_lock(&g_soa_mutex);
-    if (z)
-        z->soa_serial = serial;
-    if (strcasecmp(zone, g_zone_name) == 0)
-        g_soa_serial = serial;
-    pthread_mutex_unlock(&g_soa_mutex);
+    if (z || strcasecmp(zone, g_zone_name) == 0)
+        serial_take(z, serial, floor);
 }
 
 /* xfr:<zone>:serial records which serial the last transfer left complete in the
@@ -11213,7 +11425,7 @@ static int xfr_commit(const char *zone, uint32_t serial) {
     snprintf(mark, sizeof(mark), "v2:%u", serial);
     if (!vk_set(key, buf, 0) || !xfr_mark(zone, mark))
         return 0;
-    xfr_note_serial(zone, serial);
+    xfr_note_serial(zone, serial, serial);
     xfr_set_loaded(zone);
     return 1;
 }
@@ -12053,7 +12265,8 @@ static void *axfr_thread(void *arg) {
     /* RFC 1982 serial arithmetic: a raw `<` mis-decides across the 2^32 wrap
      * (e.g. our serial wrapped to a small value while the client still holds a
      * large older one), needlessly forcing AXFR. serial_lt orders correctly. */
-    if (c.ixfr && c.ixfr_serial > 0 && serial_lt(c.ixfr_serial, axfr_envelope_serial)) {
+    if (c.ixfr && c.ixfr_serial > 0 && !(t_zone && atomic_load(&t_zone->serial_behind)) &&
+        serial_lt(c.ixfr_serial, axfr_envelope_serial)) {
         char *entries[IXFR_JOURNAL_MAX];
         int ne = ixfr_journal_fetch(zname, c.ixfr_serial, axfr_envelope_serial, entries,
                                     IXFR_JOURNAL_MAX);
@@ -12534,7 +12747,13 @@ static void notify_enqueue(const char *zone, const struct sockaddr_in *dst, uint
         count++;
         if (strcasecmp(j->zone, zone) == 0 && j->qtype == qtype &&
             j->dst.sin_addr.s_addr == dst->sin_addr.s_addr && j->dst.sin_port == dst->sin_port) {
-            j->tries = 0; /* re-arm: the zone changed again — notify afresh (§3.5) */
+            /* re-arm: the zone changed again — notify afresh (§3.5). With a new id: the
+             * answer to the one before, maybe already on its way, must not end this one. */
+            uint16_t id = j->id;
+            if (csprng_u16(&id) != 0 || id == j->id)
+                id = (uint16_t) (j->id + 1);
+            j->id = id;
+            j->tries = 0;
             j->next_at = 0;
             pthread_cond_signal(&g_notify_cond);
             pthread_mutex_unlock(&g_notify_mutex);
@@ -13790,12 +14009,32 @@ static void handle_metrics(int fd) {
         if (ln > 0 && (size_t) ln < sizeof(body) - used)
             used += (size_t) ln;
     }
+    long backup = atomic_load(&g_backup_last);
+    if (backup > 0) {
+        ln = snprintf(body + used, sizeof(body) - used,
+                      "# HELP dns_backup_last_timestamp_seconds When the last good backup was "
+                      "taken; absent if never\n"
+                      "# TYPE dns_backup_last_timestamp_seconds gauge\n"
+                      "dns_backup_last_timestamp_seconds %ld\n",
+                      backup);
+        if (ln > 0 && (size_t) ln < sizeof(body) - used)
+            used += (size_t) ln;
+    }
     ln = snprintf(body + used, sizeof(body) - used,
                   "# HELP dns_xfr_skipped_records Records of the primary that could not be stored\n"
                   "# TYPE dns_xfr_skipped_records gauge\n");
     if (ln > 0 && (size_t) ln < sizeof(body) - used)
         used += (size_t) ln;
     pthread_mutex_lock(&g_zones_mutex);
+    for (int i = 0; i < g_zone_count; i++) {
+        int waiting = atomic_load(&g_zones[i].peers_waiting);
+        if (!waiting)
+            continue;
+        ln = snprintf(body + used, sizeof(body) - used,
+                      "dns_rollover_waiting_servers{zone=\"%s\"} %d\n", g_zones[i].name, waiting);
+        if (ln > 0 && (size_t) ln < sizeof(body) - used)
+            used += (size_t) ln;
+    }
     for (int i = 0; i < g_zone_count; i++)
         for (int k = 0; k < XFR_SKIP_TYPES; k++) {
             if (!g_zones[i].xfr_skip_n[k])
@@ -14545,6 +14784,7 @@ int main(int argc, char **argv) {
             dns_log(LOG_ERR, "[Reload] Failed to start keyspace watcher\n");
     }
     pthread_t stid;
+    atomic_store(&g_serials_live, 1);
     if (pthread_create(&stid, NULL, store_watch_thread, NULL) == 0)
         pthread_detach(stid);
     if (g_rcache) {

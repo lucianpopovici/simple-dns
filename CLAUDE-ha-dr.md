@@ -10,11 +10,11 @@ Fixes 1–3 do not depend on them.**
 | Fix 2 | An emptied Valkey is not an empty zone, nor a reason for new keys (CSA-KEY-002) | dnsd, libdnswire, certd, eppd, apid | **Done** 2026-12-29 (`make check-store-lost`) |
 | Fix 3 | A secondary gets every record, whole (CSA-PROTO-007) | dnsd, certd | **Done** 2026-12-29 (`make check-xfr-types`) |
 | Add 1 | Valkey configuration for durability, and a check of it | docs, dashboard, dnsd | **Done** 2026-12-30 (`make check-store-durable`) |
-| Add 2 | `tools/dns-backup`: take, check, restore | tools | Specced |
-| Add 3 | A zone serial never goes back | dnsd | Specced |
-| Add 4 | DNSSEC keys reach the secondaries | tools | Specced |
+| Add 2 | `tools/dns-backup`: take, check, restore | tools, dnsd, dashboard | **Done** 2026-12-30 (`make check-backup`) |
+| Add 3 | A zone serial never goes back | dnsd | **Done** 2026-12-30 (`make check-zone-serial`) |
+| Add 4 | DNSSEC keys reach the secondaries | tools | **Done** 2026-12-30 (`make check-key-sync`) |
 | Add 5 | Failover: Sentinel support in the shared client | libdnswire, dashboard, tools | Specced |
-| Add 6 | Runbook and drill | README, `make check-dr` | Specced |
+| Add 6 | Runbook and drill | `RUNBOOK.md`, `make check-dr`, dnsd | **Done** 2026-12-30 |
 
 Order: Fixes 1–3, then Adds 1–3 and 6, then 4, then 5. **The fixes are live bugs; release
 them on their own, first.** Failover (Add 5) comes last on purpose: without Fix 2 it turns
@@ -275,7 +275,8 @@ over AXFR and IXFR; TXT of 255, 256 and 3700 bytes; a BIND primary as well.
 - The primary was at fault too: values were cut at 511 bytes, a PTR or SRP change was
   missing from an IXFR (it now falls back to AXFR), and a transfer during which Valkey
   failed looked complete (it is now broken off).
-- ZONEMD is not copied: it covers the DNSKEYs, and those are the secondary's own (Add 4).
+- ZONEMD is not copied: it covers the DNSKEYs, and the secondary may not have the same ones at
+  that moment (Add 4).
 - One record can have 4096 bytes of rdata, an RRset about 4 KB (8 KB of hex). An answer
   still has to fit in 4096 bytes, so a signed TXT ends at about 3800. An RRset that is too
   long is left out, logged and counted; the rest of the zone is transferred.
@@ -366,6 +367,23 @@ key file, restore into an empty server; the zone answers with the same key tags,
 secondary that was ahead gets the next change; a restore stopped half-way is refused by
 `dnsd`.
 
+**As implemented**, where it differs:
+
+- Python 3 without modules, not shell: a `DUMP` is binary. The key checks are in C, in a
+  new `dns-secret check` (algorithm, key tag, DS digest of each key), so that no private
+  key passes through the script.
+- `take` checks by default, before the encryption: the server does not need the key that
+  opens its backups. The plain copy is in `/dev/shm`. A backup with a problem is kept, but
+  the exit status is 1, `backup:last` stays, and nothing old is deleted.
+- `restore` does not mind connected daemons: a `dnsd` that lost its store writes nothing
+  and should not be restarted. An empty target is what matters. It sets `store:restoring`
+  first and removes it together with writing `store:id`; `dnsd` does not start while it is
+  there, with or without `DNS_STORE_ID`, and a second `restore` starts over.
+- The step of 100000 is also used if only some of the secondaries answer.
+- The serials of a secondary's store are left alone.
+- An answer with the AA bit is not taken for the parent's DS: `dnsd` answers DS for its own
+  zones from the same keys.
+
 ---
 
 ## Add 3: a zone serial never goes back
@@ -383,6 +401,20 @@ again for other content: a secondary at 107 sees 107 and keeps the old data.
 
 **Acceptance** — in `check-zone-serial`: the counter set back while running; a secondary
 that had the higher serial ends with the new content.
+
+**As implemented:**
+
+- `serial_take()` is the one place that accepts a serial from Valkey. A value is "gone
+  back" if it is lower than the serial that was in memory *before* the command; compared
+  with the one after it, a change made by another thread meanwhile would look the same.
+- `serial_repair()` runs once a second. It uses `INCRBY` by the difference, in one
+  transaction with the `DEL` of the journal, not a compare-and-set: a change made by
+  another daemon at that moment still counts. Until then the old serial is served, no
+  IXFR is sent and nothing is journaled.
+- A serial that is more than 2^31 ahead counts as gone back too (RFC 1982): secondaries
+  would refuse it.
+- `dnsd` knows this only while it runs. After a restore with `dnsd` stopped, the serial is
+  moved by the restore tool (Add 2, step 3).
 
 ---
 
@@ -405,6 +437,20 @@ asks the peer's `dnsd` for its DNSKEY tags and compares.
 **Acceptance** — `make check-key-sync`: a ZSK and a KSK rollover with two servers and
 short timers; a validator that alternates between them never sees a bogus answer; with one
 peer unreachable the rollover waits.
+
+**As implemented**, where it differs:
+
+- `dns-secret copy SECONDARY…`, not a tool of its own: the code that opens a sealed key and
+  knows its public side is there. It refuses a target that is not a secondary, a source
+  without `store:id`, and an incomplete or damaged set of keys.
+- A look at the DNSKEY RRset is not enough: it is the same in the publish and the commit
+  phase. `dnsd` also compares the key tags that sign the SOA. The question goes over TCP
+  (`dns_served_keys()` in `libdnswire`, used by both).
+- The hold time counts from when all of them had the keys, not from the start of the phase.
+  That is kept in memory: a restart makes a phase longer, never shorter.
+- A secondary with the keys went on with the rollover by itself, since the engine ran on it
+  too. It no longer does.
+- Without keys a secondary answers unsigned (it never makes its own).
 
 ---
 
@@ -471,6 +517,15 @@ is the real deadline of a restore.
 destroyed, restore, a change, and a validating client that asks both servers all along.
 Nothing it gets may be bogus, or deny a name that exists. In production: every quarter,
 with the newest real backup, through `check` at least.
+
+**As implemented:** a file of its own, `RUNBOOK.md`, to print or keep elsewhere. The drill
+takes the marked command blocks out of it and runs them, so the two cannot drift apart.
+Added: a secondary becomes the primary; keys back from a secondary. Not played through:
+new keys and DS at the parent (6 b), a lost key file (7), and Sentinel maintenance, which
+comes with Add 5.
+
+Found on the way: `dnsd` made a new key at once when one was deleted from Valkey under it,
+although it still had the old one in memory. It now keeps that one and logs an error.
 
 ---
 

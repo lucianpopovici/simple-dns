@@ -318,6 +318,8 @@ writes nothing (`dns_store_lost 1` in `/metrics`). Restore the data, `store:id` 
 it goes on by itself. Do not restart it before: it still has the keys in memory, for as
 long as it runs.
 
+**When something is broken, go to [RUNBOOK.md](RUNBOOK.md).**
+
 **Valkey settings.** Valkey holds everything: zones, keys, the registry. With its
 defaults, a crash or a reboot loses the changes since the last snapshot, so put this into
 its configuration file:
@@ -358,6 +360,50 @@ maxmemory-policy noeviction
 of the log or snapshot failed, or records can be evicted. `/metrics` has
 `dns_store_durable` (absent if an ACL refuses `INFO`), and the dashboard shows the reason.
 
+**Serials.** If a zone's serial in Valkey goes back while `dnsd` runs (a failover that lost
+the last changes, a restore), `dnsd` moves it past the last one it gave out, logs a
+warning, and the secondaries transfer the whole zone. So a lower serial cannot be set
+while it runs: stop `dnsd` first. After a restore with `dnsd` stopped it cannot know:
+`tools/dns-backup restore` moves the serials.
+
+**Backups.** `tools/dns-backup` (Python 3, `valkey-cli`, `valkey-server`) takes one
+consistent copy, encrypts it with a program of your choice, and tests that it loads and
+that its DNSSEC keys match the DS at the parent.
+
+1. On another machine, make a key and keep it there, offline: `age-keygen -o backup.key`.
+   The server only gets the public part, so it cannot read its own backups.
+2. On the server, in `/etc/simple-dns/backup.env`, mode 0600:
+
+   ```
+   DNS_BACKUP_FILTER=age -r age1...
+   DNS_SECRETS_FILE=/etc/simple-dns/all.keys
+   ```
+   (the second line only if secrets are encrypted, see below)
+3. `make tools/dns-secret`, copy `tools/dns-backup` and `tools/dns-secret` to
+   `/usr/local/bin` and `tools/systemd/*` to `/etc/systemd/system`,
+   `mkdir -m 700 /var/backups/simple-dns`, and enable `dns-backup.timer` (every hour) and
+   `dns-backup-wanted.timer` (within a minute of a new DNSSEC key).
+4. **Copy `/var/backups/simple-dns` to another site**; the tool does not do that. It keeps
+   the newest 48 and one a day for 30 days (`--keep`).
+5. Now and then, test one where the private key is:
+   `DNS_BACKUP_UNFILTER="age -d -i backup.key" dns-backup check FILE`
+
+`dns_backup_last_timestamp_seconds` in `/metrics` is the time of the last good one: alert
+if it is more than two hours old. A backup with a problem is kept, but does not count.
+What is in Valkey's own configuration, such as ACLs, is not in it. The check needs as
+much memory as the data itself (`--no-check` to do without).
+
+**Restoring**, into an empty Valkey that is not older than the one of the backup:
+
+```bash
+export DNS_BACKUP_UNFILTER="age -d -i backup.key" DNS_SECRETS_FILE=...   # and DNS_VALKEY_*
+dns-backup restore FILE
+```
+
+It asks the zones' NOTIFY targets for their serials and goes past the highest one. If one
+does not answer, it adds 100000. A `dnsd` that is still running needs no restart. Leave
+the other daemons stopped until it has finished. If it is interrupted, run it again.
+
 The full schema is in the `dns_server.c` header comment; the most-edited keys:
 
 | Key | Purpose |
@@ -383,6 +429,7 @@ The full schema is in the `dns_server.c` header comment; the most-edited keys:
 | `config:zsk_validity` (or `config:zone:<zone>:zsk_validity`) | ZSK lifetime in seconds; `dnsd` auto-starts a rollover when the active ZSK is older. `0`/unset = no automatic rollover. |
 | `config:zone:<zone>:zsk_rollover_request` | Manual trigger: set to a fresh value (e.g. an epoch) to start a ZSK rollover for that zone now. Edge-triggered. |
 | `config:rollover_publish_hold` / `config:rollover_commit_hold` | Hold times (seconds) for the publish and commit phases (defaults 3600 each; per-zone overridable via `config:zone:<zone>:*`). Size publish ≥ DNSKEY TTL and commit ≥ max record TTL. |
+| `config:roll_wait_peers` (or `config:zone:<zone>:roll_wait_peers`) | `1` (default): a rollover goes on only when every NOTIFY target has the same DNSSEC keys. `0` = do not look. |
 | `config:ksk_validity` (or `config:zone:<zone>:ksk_validity`) | KSK lifetime in seconds; `dnsd` auto-starts a Double-Signature KSK rollover (RFC 6781 §4.1.2) when the active KSK is older. `0`/unset = no automatic rollover. |
 | `config:zone:<zone>:ksk_rollover_request` | Manual trigger to start a KSK rollover for that zone now (edge-triggered). Not started while a ZSK rollover is mid-flight. |
 | `config:ksk_publish_hold` / `config:ksk_commit_hold` | KSK hold times (seconds, defaults 3600; per-zone overridable). `ksk_publish_hold` covers the parent publishing DS(new) + propagation (advance early once you've confirmed the parent has DS(new)); `ksk_commit_hold` covers the old DS expiring from caches. |
@@ -420,7 +467,7 @@ owning zone in the key:
   first transfer has completed, the zone is answered with SERVFAIL
 * A secondary keeps every record type that `dnsd` serves. Others (HINFO, RP, ...) are
   logged and counted in `/metrics` (`dns_xfr_skipped_records`). ZONEMD is not copied: a
-  secondary signs with its own keys, so it computes its own (`config:zonemd`). A value of
+  secondary computes its own (`config:zonemd`). A value of
   the form `ttl|\#|<hex>|...` is rdata in hex, for what the ordinary form cannot hold
 * Per-zone DNSSEC keys: `dnssec:<zone>:{zsk,zsk_ed25519,ksk,ksk_ed25519}`
 * Per-zone ZSK-rollover state (written by `dnsd`): `dnssec:<zone>:zsk_created`
@@ -441,8 +488,10 @@ none. A damaged value, or a read that fails, is logged and left alone:
   overrides it for one zone, and the environment variable `DNS_DNSSEC_KEY_ERROR`
   overrides both. `/metrics`: `dnssec_key_error{zone="…"}`.
 
-To get a new key on purpose, delete the old one. A new KSK needs a new DS at the
-parent.
+To replace a key on purpose, start a rollover (`zsk_rollover_request`,
+`ksk_rollover_request`). If a key is deleted from Valkey, a running `dnsd` goes on with the
+one in memory and logs an error; only the next start makes a new one. A new KSK needs a new
+DS at the parent.
 
 `dnsd` picks the most specific zone for each query by longest-suffix match; that
 zone supplies the SOA, NSEC/NSEC3 denial, and signing keys. mDNS-only records
@@ -509,6 +558,36 @@ dig @127.0.0.1 -p 5353 example.local AXFR -y "hmac-sha256:tsig-key:$KEY_B64"
 ```
 
 AXFR over DoT works on `:8853` for encrypted transfers.
+
+### Signed zones on secondaries
+
+`dnsd` signs when it answers, and a zone transfer carries no signatures. **A secondary
+needs the primary's DNSSEC keys. Without them it answers unsigned, and validating
+resolvers reject that if the zone has a DS.** A secondary that cannot sign with the same
+keys (a hosting service, BIND or Knot as set up by default) can serve only unsigned zones.
+
+`dns-secret copy` gives the keys to the secondaries that run `dnsd`. Run it on the primary,
+every minute:
+
+1. Encrypt the keys on the primary and on each secondary, with the same `dnssec` key (see
+   "Encrypting private keys"). Otherwise it refuses to send them over a network
+   (`--plain` allows it, for a VPN).
+2. The primary must reach each secondary's Valkey, and its DNS port over TCP.
+3. Copy `tools/dns-secret` to `/usr/local/bin` and `tools/systemd/dns-key-copy.*` to
+   `/etc/systemd/system`, list the secondaries in `/etc/simple-dns/key-copy.env`, mode
+   0600, and enable `dns-key-copy.timer`:
+
+   ```
+   SECONDARIES=192.0.2.2 192.0.2.3:6379,192.0.2.3:53
+   DNS_SECRETS_FILE=/etc/simple-dns/dnssec.keys
+   ```
+
+It also asks each secondary over DNS whether it uses the keys, and fails if not.
+
+A rollover waits until every NOTIFY target publishes the same keys and signs with the same
+ones; each phase then lasts its full time. While it waits, `dnsd` logs which server is
+behind, and `/metrics` has `dns_rollover_waiting_servers`. If a NOTIFY target is not a
+server of the zone, or never signs, set `config:zone:<zone>:roll_wait_peers` to `0`.
 
 ### Certificates
 
@@ -607,7 +686,8 @@ before anything is encrypted with it, and `reseal` checks that for connected dae
    has the class; restart those daemons.
 2. Move it **above** the old one in every file; restart.
 3. `tools/dns-secret reseal CLASS`; `status` must show no `old key`.
-4. Remove the old line; restart.
+4. Remove the old line; restart. Keep it offline for as long as you keep backups from
+   before step 3: they need it.
 
 **Going back**, also before a downgrade: remove `require` lines, restart, then
 `tools/dns-secret disable`. It writes every secret back in plaintext.

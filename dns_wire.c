@@ -27,6 +27,7 @@
 #include <openssl/crypto.h>
 #include <openssl/x509.h> /* tls_server_ctx_from_pem */
 #include <openssl/pem.h>
+#include <openssl/rand.h>
 #include <openssl/bio.h>
 #include <openssl/ec.h> /* verify_ecdsa_p256 */
 #include <openssl/ecdsa.h>
@@ -3053,4 +3054,128 @@ int schema_version_check(const char *stored) {
     if (minor != SCHEMA_VERSION_MINOR)
         return SCHEMA_MINOR_DIFF;
     return SCHEMA_OK;
+}
+
+/* ── Which DNSSEC keys a server uses for a zone ───────────────────────────── */
+
+static int tcp_all(int fd, uint8_t *buf, int n, int out) {
+    for (int done = 0; done < n;) {
+        ssize_t r = out ? send(fd, buf + done, (size_t) (n - done), MSG_NOSIGNAL)
+                        : recv(fd, buf + done, (size_t) (n - done), 0);
+        if (r <= 0)
+            return -1;
+        done += (int) r;
+    }
+    return 0;
+}
+
+/* One question over TCP, with the DO bit. Length of the answer in msg, or -1. */
+static int tcp_ask(const char *ip, int port, const char *zone, uint16_t qtype, uint8_t *msg,
+                   int cap) {
+    struct sockaddr_in a4 = {.sin_family = AF_INET, .sin_port = htons((uint16_t) port)};
+    struct sockaddr_in6 a6 = {.sin6_family = AF_INET6, .sin6_port = htons((uint16_t) port)};
+    int v6 = strchr(ip, ':') != NULL, n = -1;
+    if (inet_pton(v6 ? AF_INET6 : AF_INET, ip, v6 ? (void *) &a6.sin6_addr : &a4.sin_addr) != 1)
+        return -1;
+    uint8_t q[320] = {0};
+    uint8_t *m = q + 2;
+    uint8_t rnd[2];
+    if (RAND_bytes(rnd, 2) != 1)
+        return -1;
+    uint16_t id = get16(rnd, 0);
+    put16(m, 0, id);
+    put16(m, 4, 1);  /* one question */
+    put16(m, 10, 1); /* OPT */
+    int l = name_to_wire(zone, m + 12, 256);
+    if (l < 0)
+        return -1;
+    l += 12;
+    put16(m, l, qtype);
+    put16(m, l + 2, 1);
+    l += 4;
+    put16(m, l + 1, 41); /* root name, OPT, 4096 bytes, DO */
+    put16(m, l + 3, 4096);
+    m[l + 7] = 0x80;
+    l += 11;
+    put16(q, 0, (uint16_t) l);
+    int fd = socket(v6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0);
+    if (fd < 0)
+        return -1;
+    struct timeval tv = {2, 0};
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)); /* for connect() too */
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    uint8_t len[2];
+    if (connect(fd, v6 ? (struct sockaddr *) &a6 : (struct sockaddr *) &a4,
+                v6 ? sizeof(a6) : sizeof(a4)) == 0 &&
+        tcp_all(fd, q, l + 2, 1) == 0 && tcp_all(fd, len, 2, 0) == 0) {
+        n = get16(len, 0);
+        if (n < 12 || n > cap || tcp_all(fd, msg, n, 0) != 0 || get16(msg, 0) != id)
+            n = -1;
+    }
+    close(fd);
+    return n;
+}
+
+int dns_keyset_add(const uint8_t *msg, int n, uint16_t qtype, dns_keyset_t *ks) {
+    char name[256];
+    /* QR and AA, NOERROR: a resolver or a server without the zone says nothing */
+    if (n < 12 || (msg[2] & 0x84) != 0x84 || (msg[3] & 15) || get16(msg, 4) != 1)
+        return -1;
+    int off = name_from_wire(msg, n, 12, name, sizeof(name));
+    if (off < 0 || off + 4 > n)
+        return -1;
+    off += 4;
+    for (int k = get16(msg, 6); k > 0; k--) {
+        if ((off = name_from_wire(msg, n, off, name, sizeof(name))) < 0 || off + 10 > n ||
+            off + 10 + get16(msg, off + 8) > n)
+            return -1;
+        int type = get16(msg, off), len = get16(msg, off + 8);
+        const uint8_t *rd = msg + off + 10;
+        if (qtype == 48 && type == 48) {
+            if (ks->nkey >= KEYSET_MAX || len > (int) sizeof(ks->key[0]))
+                return -1; /* not keys of ours */
+            memcpy(ks->key[ks->nkey], rd, (size_t) len);
+            ks->len[ks->nkey++] = len;
+        } else if (qtype == 6 && type == 46 && len >= 18 && ks->nsig < KEYSET_MAX) {
+            ks->sig[ks->nsig++] = get16(rd, 16);
+        }
+        off += 10 + len;
+    }
+    return 0;
+}
+
+int dns_served_keys(const char *ip, int port, const char *zone, dns_keyset_t *ks) {
+    static const uint16_t ask[2] = {48, 6}; /* DNSKEY, SOA */
+    uint8_t *msg = malloc(65535);
+    int rc = msg ? 0 : -1;
+    memset(ks, 0, sizeof(*ks));
+    for (int i = 0; rc == 0 && i < 2; i++) {
+        int n = tcp_ask(ip, port, zone, ask[i], msg, 65535);
+        rc = dns_keyset_add(msg, n, ask[i], ks); /* n < 0: no answer */
+    }
+    free(msg);
+    return rc;
+}
+
+int dns_keyset_same(const dns_keyset_t *want, const dns_keyset_t *got) {
+    if (want->nkey != got->nkey)
+        return 0;
+    for (int i = 0; i < want->nkey; i++) {
+        int k = 0;
+        while (k < got->nkey && (got->len[k] != want->len[i] ||
+                                 memcmp(got->key[k], want->key[i], (size_t) want->len[i]) != 0))
+            k++;
+        if (k == got->nkey)
+            return 0;
+    }
+    if (want->nsig != got->nsig)
+        return -1;
+    for (int i = 0; i < want->nsig; i++) {
+        int k = 0;
+        while (k < got->nsig && got->sig[k] != want->sig[i])
+            k++;
+        if (k == got->nsig)
+            return -1;
+    }
+    return 1;
 }

@@ -1,0 +1,19 @@
+# Gives the secondaries the DNSSEC keys: runs dns-secret copy on the primary.
+# Settings: /etc/simple-dns/key-copy.env, for example
+#   SECONDARIES=192.0.2.2 192.0.2.3:6379,192.0.2.3:53
+#   DNS_SECRETS_FILE=/etc/simple-dns/dnssec.keys
+#   DNS_VALKEY_PASSWORD=...
+[Unit]
+Description=Copy the DNSSEC keys of simple-dns to its secondaries
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/simple-dns/key-copy.env
+ExecStart=/usr/local/bin/dns-secret copy $SECONDARIES
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_INET AF_INET6

@@ -884,4 +884,25 @@ enum {
  * Returns one of the SCHEMA_* codes above (pure function — no I/O). */
 int schema_version_check(const char *stored);
 
+/* ── Which DNSSEC keys a server uses for a zone ───────────────────────────── */
+
+#define KEYSET_MAX 8 /* two algorithms, KSK and ZSK, current and next */
+typedef struct {
+    int nkey, nsig;
+    int len[KEYSET_MAX];
+    uint8_t key[KEYSET_MAX][68]; /* DNSKEY rdata */
+    uint16_t sig[KEYSET_MAX];    /* key tags of the signatures over the SOA */
+} dns_keyset_t;
+
+/* Asks a server (numeric address) over TCP for the DNSKEYs of `zone` and for its signed
+ * SOA; at most about 2 s for each step. 0, or -1 if it does not answer for the zone. */
+int dns_served_keys(const char *ip, int port, const char *zone, dns_keyset_t *ks);
+/* The parser of dns_served_keys(): one answer to the DNSKEY (qtype 48) or the SOA (6)
+ * question, `n` bytes from a server that is not trusted. Adds to `ks`, which starts
+ * zeroed. 0, or -1 if it is not an authoritative answer or is malformed. */
+int dns_keyset_add(const uint8_t *msg, int n, uint16_t qtype, dns_keyset_t *ks);
+/* 1 = the same keys, and signatures by the same ones; 0 = other keys, -1 = the same keys,
+ * but others sign. */
+int dns_keyset_same(const dns_keyset_t *want, const dns_keyset_t *got);
+
 #endif /* DNS_WIRE_H */

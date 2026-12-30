@@ -101,7 +101,7 @@ unreachable the server opens a config portal on `CONFIG_PORT` (default 8080).
 | `eppd.c` | **`eppd`** — EPP registry front-end (RFC 5730/5734/5731/5732/5733, Phase 1+2 done; Phase 3 extensions open). Registrar mTLS sessions; writes `epp:*` + delegation `zone:*` (NS/A/AAAA/DS) records; RFC 3915 RGP lifecycle + RFC 5731 transfer. Own `make eppd`/`make check-eppd`/`make fuzz-eppd`. |
 | `simple_dns.c` | Smaller reference implementation; links `libdnswire` (Step 1 decision), uses non-compressing `append_rr_plain`. |
 | `tests/` | Unit tests: `make check-dnssec` (DNSSEC known-answer + negative), `make check-wire` (name parser). |
-| `fuzz/` | libFuzzer harnesses + corpora: `make fuzz-wire` (`name_from_wire`), `make fuzz-dnsd` (dnsd's `dns_process` + TSIG/SIG(0) parsers), `make fuzz-response`, `fuzz-tlv`, `fuzz-doq`, `fuzz-eppd` (60s smokes; need clang). |
+| `fuzz/` | libFuzzer harnesses + corpora: `make fuzz-wire` (`name_from_wire`), `make fuzz-keys` (`dns_keyset_add`, a secondary's answers), `make fuzz-dnsd` (dnsd's `dns_process` + TSIG/SIG(0) parsers), `make fuzz-response`, `fuzz-tlv`, `fuzz-doq`, `fuzz-eppd` (60s smokes; need clang). |
 | `dashboard/app.py` | Flask control-plane UI; talks to Valkey directly. |
 | `Makefile` | Build/sign/install. |
 | `keys/` | Code-signing key material. **Do not read, modify, or commit anything here.** |
@@ -633,6 +633,9 @@ HTTP front-ends. Define and enforce this.
 | `stats:asnfeed:<source>:*` | asnfeedd (its only writes; 7 day TTL) | dashboard | `build_epoch`, `built`, `checked`, `error`, and for `live` `session` |
 | `schema:version` | dnsd (seeds on absent; raises an older minor) | dnsd, mdnsd, resolverd, certd, apid, doqd, eppd | ADR-003 schema-version contract (`major.minor`) |
 | `store:id` | dnsd (once, `SETNX`) | dnsd, eppd, apid, certd | 128 random bits, hex. Tells an emptied or another Valkey from an empty zone (CSA-KEY-002). Never deleted; part of every backup and restored **last** |
+| `backup:wanted` | dnsd (new private key stored) | `tools/dns-backup` (deletes it) | `take --if-wanted` runs only if it exists |
+| `backup:last` | `tools/dns-backup` | dnsd (`/metrics`), dashboard | `<epoch>\|<bytes>` of the last good backup. Not restored |
+| `store:restoring` | `tools/dns-backup` | dnsd | A restore has not finished: dnsd does not start |
 | `zidx:*` | dnsd (from zone:/ddns:/srp: keyspace events; reconciled on reconnect) | dnsd | Zone name index (schema 1.1): empty non-terminals answered NODATA (RFC 8020), wildcard never applied to an existing name (RFC 4592). Other writers do **not** maintain it — dnsd derives it from their writes |
 
 **Live reload (done — migration Step 6):** each daemon runs a subscriber on a

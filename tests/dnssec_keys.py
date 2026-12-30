@@ -201,8 +201,11 @@ def safety(exe, certd):
         v("ACL", "SETUSER", "default", "+get")
         check(v("GET", ka) == good, "  and the stored key is unchanged")
         v("DEL", ka)
-        check(until(lambda: d.tags(A) != tags, 5) and v("GET", ka) not in (None, good),
-              "a deleted key is still replaced by a new one")
+        check(until(lambda: "was deleted from Valkey" in d.text(), 5) and d.tags(A) == tags and
+              v("GET", ka) is None, "a deleted key is not replaced while dnsd runs")
+        d.stop()
+        d = Dnsd(exe, log)
+        check(d.tags(A) != tags and v("GET", ka) not in (None, good), "  the next start makes a new one")
         v("SET", ka, good)
         until(lambda: d.tags(A) == tags, 5)
         d.stop()

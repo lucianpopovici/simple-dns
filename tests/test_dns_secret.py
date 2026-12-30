@@ -166,7 +166,7 @@ def main():
         for k, x in extra.items():
             v("SET", k, x)
         p = t.popen("enable", stdin=subprocess.DEVNULL)
-        until(lambda: (v("GET", "dnssec:z300.test:ksk") or "").startswith("enc:"), 20)
+        until(lambda: (v("GET", "dnssec:z300.test:ksk") or "").startswith("enc:"), 20, 0.005)
         p.send_signal(signal.SIGKILL)
         p.communicate()
         rc, st, out = t.status()

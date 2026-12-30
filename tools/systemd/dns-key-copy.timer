@@ -1,0 +1,9 @@
+[Unit]
+Description=Copy the DNSSEC keys of simple-dns to its secondaries every minute
+
+[Timer]
+OnCalendar=minutely
+AccuracySec=10
+
+[Install]
+WantedBy=timers.target

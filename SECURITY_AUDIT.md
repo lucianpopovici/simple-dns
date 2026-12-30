@@ -969,6 +969,13 @@ SERVFAIL, writes nothing and makes no keys; `eppd` answers 2400, `apid` 503, and
 does not renew. A daemon that is *started* can only tell if `DNS_STORE_ID` is set.
 `make check-store-lost`.
 
+#### CSA-KEY-003 — A key deleted from Valkey is replaced under a running `dnsd`  [Medium] [Fixed 2026-12-30]
+
+If `dnssec:<zone>:ksk` was deleted, by mistake or by a script, a running primary made a new
+KSK at once and signed with it, although the old one was still in memory. The new one
+matches no DS, so the zone was bogus. `dnsd` now goes on with the key in memory and logs an
+error. It makes a key only for a zone that has none in use. `make check-dr`.
+
 #### CSA-PROTO-007 — A secondary drops record types and cuts long TXT records  [High] [Fixed 2026-12-29]
 
 A `dnsd` secondary stored A, AAAA, NS, CNAME, DNAME, MX, TXT and SRV and dropped the rest

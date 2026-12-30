@@ -151,7 +151,7 @@ VERSION_FLAGS := -DBUILD_VERSION='"$(GIT_SHA)"' -DBUILD_DATE='"$(BUILD_DATE)"'
 # Phony targets
 # =============================================================================
 .PHONY: all prod debug clean sign sign-openssl verify install uninstall \
-        check check-cds check-catalog check-scan-equivalence check-axfr-concurrency check-resolverd check-resolverd-cache check-resolverd-cache-race check-resolverd-pog check-resolverd-cookie check-dnssec check-dnssec-live check-dnssec-validate check-ent check-tcp-plain check-resolverd-stress check-resolverd-tsan check-client-identity check-xfr-tsig-required check-xfr-tsig-interop check-zone-serial check-record-cache check-write-failure check-store-lost check-xfr-types check-notify-changes check-store-durable check-secret-write check-dns-secret check-qlog-escape check-sandbox-threads check-resolverd-acl check-resolverd-proxy check-relay-pool check-apid-concurrency check-mdnsd-lookup check-dashboard-csrf check-sidecar-sandbox check-oob-reads check-dashboard-throttle check-dashboard-secrets check-notify-secondary check-reload-serial check-reload-tsan check-dnsd-serve-stale check-valkey-reconnect check-rrsig-signer check-dnssec-key-safety check-dnssec-reload-race check-axfr check-ixfr check-ixfr-wrap check-ixfr-client check-xfr-client check-xfr-refresh check-xfr-tsig check-dot-mtls check-ddns-acl check-ddns-sweeper check-notify check-ptr check-role check-sig0 check-update-auth check-srp check-forwarder check-lb check-lb-health check-wire check-conformance check-frag check-negttl check-svcb check-zonemd check-csync check-dnsxl check-rr-rotate check-enum check-enum-provision check-apid-auth check-classless-atomic check-rollover-txn check-txn-atomicity check-2317 check-zoneversion check-xot check-parent-notify check-error-reporting check-id-server check-ari check-acme-challenges check-caa check-star check-dns0x20 check-serve-stale check-aggressive-nsec check-ede check-ddr check-dns64 check-dp check-dso check-doq check-doq-behaviour check-eppd fuzz-wire fuzz-response fuzz-dnsd fuzz-tlv fuzz-doq fuzz-eppd gen-signing-key help ossl-sanity doqd-ossl-sanity apid-deps-sanity check-apid-http2 fuzz-apid-h2 check-policy fuzz-policy check-secret check-secret-live fuzz-secret policy-tools check-policy-store check-sync-policy check-policy-dnsd check-policy-resolverd check-policy-identity check-policy-geo bgp-tools check-bgp-asn check-asnfeedd fuzz-mrt check-doh3 fuzz-doh3 doh3d doh3d_debug doh3d-deps-sanity \
+        check check-cds check-catalog check-scan-equivalence check-axfr-concurrency check-resolverd check-resolverd-cache check-resolverd-cache-race check-resolverd-pog check-resolverd-cookie check-dnssec check-dnssec-live check-dnssec-validate check-ent check-tcp-plain check-resolverd-stress check-resolverd-tsan check-client-identity check-xfr-tsig-required check-xfr-tsig-interop check-zone-serial check-record-cache check-write-failure check-store-lost check-xfr-types check-notify-changes check-store-durable check-backup check-key-sync check-dr check-secret-write check-dns-secret check-qlog-escape check-sandbox-threads check-resolverd-acl check-resolverd-proxy check-relay-pool check-apid-concurrency check-mdnsd-lookup check-dashboard-csrf check-sidecar-sandbox check-oob-reads check-dashboard-throttle check-dashboard-secrets check-notify-secondary check-reload-serial check-reload-tsan check-dnsd-serve-stale check-valkey-reconnect check-rrsig-signer check-dnssec-key-safety check-dnssec-reload-race check-axfr check-ixfr check-ixfr-wrap check-ixfr-client check-xfr-client check-xfr-refresh check-xfr-tsig check-dot-mtls check-ddns-acl check-ddns-sweeper check-notify check-ptr check-role check-sig0 check-update-auth check-srp check-forwarder check-lb check-lb-health check-wire check-conformance check-frag check-negttl check-svcb check-zonemd check-csync check-dnsxl check-rr-rotate check-enum check-enum-provision check-apid-auth check-classless-atomic check-rollover-txn check-txn-atomicity check-2317 check-zoneversion check-xot check-parent-notify check-error-reporting check-id-server check-ari check-acme-challenges check-caa check-star check-dns0x20 check-serve-stale check-aggressive-nsec check-ede check-ddr check-dns64 check-dp check-dso check-doq check-doq-behaviour check-eppd fuzz-wire fuzz-response fuzz-dnsd fuzz-tlv fuzz-doq fuzz-eppd gen-signing-key help ossl-sanity doqd-ossl-sanity apid-deps-sanity check-apid-http2 fuzz-apid-h2 check-policy fuzz-policy check-secret check-secret-live fuzz-secret fuzz-keys policy-tools check-policy-store check-sync-policy check-policy-dnsd check-policy-resolverd check-policy-identity check-policy-geo bgp-tools check-bgp-asn check-asnfeedd fuzz-mrt check-doh3 fuzz-doh3 doh3d doh3d_debug doh3d-deps-sanity \
         certd certd_debug mdnsd mdnsd_debug apid apid_debug resolverd resolverd_debug doqd doqd_debug eppd eppd_debug
 
 # Fail fast, with an actionable message, if the OpenSSL paths are wrong —
@@ -1041,6 +1041,24 @@ check-store-durable: $(BIN_DEBUG) tests/test_store_durable.py tests/dnssec_keys.
 	@python3 -c 'import dns.query' 2>/dev/null || { echo "  SKIP  python3 dnspython not installed"; exit $(if $(filter 1,$(CHECK_STRICT)),1,0); }; \
 	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_store_durable.py .
 
+# Take, check and restore a backup (ADR-007 Add 2). Own Valkeys; age is optional.
+check-backup: $(BIN_DEBUG) tools/dns-secret tools/dns-backup tests/test_backup.py tests/test_write_failure.py tests/dnssec_keys.py
+	@echo "  CHECK  dns-backup: take under load, check, damage, restore, serials (own Valkey, dnspython, h2)"
+	@python3 -c 'import dns.query, h2' 2>/dev/null || { echo "  SKIP  python3 dnspython/h2 not installed"; exit $(if $(filter 1,$(CHECK_STRICT)),1,0); }; \
+	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_backup.py ./$(BIN_DEBUG)
+
+# The secondaries sign with the primary's keys (ADR-007 Add 4). About 2 minutes. Own Valkeys.
+check-key-sync: $(BIN_DEBUG) tools/dns-secret tests/test_key_sync.py tests/dnssec_keys.py
+	@echo "  CHECK  dns-secret copy, and rollovers with two servers and caching validators (own Valkey, dnspython)"
+	@python3 -c 'import dns.dnssec, cryptography' 2>/dev/null || { echo "  SKIP  python3 dnspython/cryptography not installed"; exit $(if $(filter 1,$(CHECK_STRICT)),1,0); }; \
+	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_key_sync.py ./$(BIN_DEBUG)
+
+# RUNBOOK.md, played through (ADR-007 Add 6). Own Valkeys.
+check-dr: $(BIN_DEBUG) tools/dns-secret tools/dns-backup RUNBOOK.md tests/test_dr.py tests/test_backup.py tests/test_write_failure.py tests/dnssec_keys.py
+	@echo "  CHECK  disaster drill: the commands of RUNBOOK.md, with clients that validate (own Valkey, dnspython, h2)"
+	@python3 -c 'import dns.dnssec, cryptography, h2' 2>/dev/null || { echo "  SKIP  python3 dnspython/cryptography/h2 not installed"; exit $(if $(filter 1,$(CHECK_STRICT)),1,0); }; \
+	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_dr.py ./$(BIN_DEBUG)
+
 # Starts its own Valkey.
 check-zone-serial: $(BIN_DEBUG) tests/test_zone_serial.py tests/dnssec_keys.py
 	@echo "  CHECK  serials move forward; an empty secondary loads the zone (own Valkey, dnspython)"
@@ -1067,6 +1085,15 @@ fuzz-secret: fuzz/fuzz_secret.c $(SECRET_SRC) $(SECRET_HDR) | ossl-sanity
 	      -o fuzz/fuzz_secret fuzz/fuzz_secret.c \
 	      -L$(OSSL_LIB) -lcrypto -Wl,-rpath,$(OSSL_LIB)
 	./fuzz/fuzz_secret fuzz/corpus_secret -max_total_time=60 -max_len=1024 \
+	      -timeout=10 -print_final_stats=1
+
+fuzz-keys: fuzz/fuzz_keys.c $(WIRE_SRC) $(WIRE_HDR) | ossl-sanity
+	@echo "  CC [FUZZ]  fuzz_keys (answers of a secondary; clang, ASan+UBSan+libFuzzer)"
+	clang -g -O1 -fsanitize=fuzzer,address,undefined -I. -I$(OSSL_INC) \
+	      -o fuzz/fuzz_keys fuzz/fuzz_keys.c $(WIRE_SRC) \
+	      -L$(OSSL_LIB) -lssl -lcrypto -Wl,-rpath,$(OSSL_LIB)
+	mkdir -p fuzz/corpus_keys
+	./fuzz/fuzz_keys fuzz/corpus_keys -max_total_time=60 -max_len=2048 \
 	      -timeout=10 -print_final_stats=1
 
 fuzz-policy: fuzz/fuzz_policy.c policy.c policy.h $(WIRE_SRC) $(WIRE_HDR) | ossl-sanity
@@ -4363,6 +4390,9 @@ help:
 	@echo "  make check-xfr-types  Every record type over AXFR and IXFR, from dnsd and BIND (own Valkey)"
 	@echo "  make check-notify-changes  Every change is notified, whoever makes it (own Valkey)"
 	@echo "  make check-store-durable  dnsd says when Valkey can lose data (own Valkey)"
+	@echo "  make check-backup  tools/dns-backup: take, check, restore (own Valkey)"
+	@echo "  make check-key-sync  dns-secret copy, and rollovers with two servers (own Valkey)"
+	@echo "  make check-dr  Disaster drill: the commands of RUNBOOK.md (own Valkey)"
 	@echo "  make check-record-cache  Record cache: no command when warm, no change hidden (own Valkey)"
 	@echo "  make check-zone-serial  Serials move forward; empty secondaries load (own Valkey)"
 	@echo "  make check-xfr-tsig-interop  Signed transfers with dnspython, dig, BIND, Knot, NSD (own Valkey)"
@@ -4407,6 +4437,7 @@ help:
 	@echo "  make check-dso       mdnsd RFC 8490 DSO + RFC 8765 Push Notifications (needs Valkey + openssl + python3)"
 	@echo "  make check-doq       doqd RFC 9250 DNS-over-QUIC: framing KAT + live query + TLSA + disabled-negative (needs Valkey + kdig +quic + openssl)"
 	@echo "  make fuzz-doq        libFuzzer 60s smoke on doqd's stream-framing parser (needs clang)"
+	@echo "  make fuzz-keys       libFuzzer 60s smoke on the parser of a secondary's DNSKEY/SOA answers"
 	@echo "  make clean        Remove build artefacts"
 	@echo "  make gen-signing-key  Generate OpenSSL Ed25519 code-signing key pair"
 	@echo "  make help         This message"
