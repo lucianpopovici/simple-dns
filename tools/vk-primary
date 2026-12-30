@@ -1,0 +1,25 @@
+#!/usr/bin/env python3
+"""Print the Valkey to use, as "host port": the primary that Sentinel names, or
+DNS_VALKEY_HOST and _PORT if DNS_VALKEY_SENTINELS is not set.
+
+  set -- $(tools/vk-primary) && valkey-cli -h "$1" -p "$2" PING
+
+Exit status 1 = there is no primary now.
+"""
+import os
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path[:0] = [HERE, os.path.join(HERE, "..", "dashboard")]
+import valkey_sentinel  # noqa: E402
+
+try:
+    if valkey_sentinel.enabled():
+        at = valkey_sentinel.primary(os.environ.get("DNS_VALKEY_PASSWORD", ""),
+                                     os.environ.get("DNS_VALKEY_USER", ""))
+    else:
+        at = (os.environ.get("DNS_VALKEY_HOST") or "127.0.0.1",
+              os.environ.get("DNS_VALKEY_PORT") or "6379")
+except OSError as e:
+    sys.exit("vk-primary: %s" % e)
+print(*at)

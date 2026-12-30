@@ -14,6 +14,9 @@ Give a hook its own user, limited to these keys:
 
   ACL SETUSER policy-hook on >PASSWORD resetkeys ~policy:bind:* \
       -@all +set +get +del +pttl +scan
+
+With Sentinel (DNS_VALKEY_SENTINELS): +role as well, and dashboard/valkey_sentinel.py has
+to be there, or next to this file.
 """
 import argparse
 import ipaddress
@@ -28,12 +31,20 @@ VALUE = re.compile(r"[^;=\x00-\x20\x7f]{1,63}\Z")
 
 class Valkey:
     def __init__(self):
-        self.s = socket.create_connection(
-            (os.getenv("DNS_VALKEY_HOST", "127.0.0.1"),
-             int(os.getenv("DNS_VALKEY_PORT", "6379"))), timeout=5)
-        self.f = self.s.makefile("rb")
         password = os.getenv("DNS_VALKEY_PASSWORD", "")
         user = os.getenv("DNS_VALKEY_USER", "")
+        at = (os.getenv("DNS_VALKEY_HOST", "127.0.0.1"),
+              int(os.getenv("DNS_VALKEY_PORT", "6379")))
+        if os.getenv("DNS_VALKEY_SENTINELS"):
+            here = os.path.dirname(os.path.realpath(__file__))
+            sys.path[:0] = [here, os.path.join(here, "..", "dashboard")]
+            import valkey_sentinel
+            try:
+                at = valkey_sentinel.primary(password, user)
+            except OSError as e:
+                sys.exit("policy-bind: %s" % e)
+        self.s = socket.create_connection(at, timeout=5)
+        self.f = self.s.makefile("rb")
         if password:
             self.call("AUTH", user, password) if user else self.call("AUTH", password)
 

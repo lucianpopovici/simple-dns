@@ -2339,6 +2339,16 @@ static int vk_setnx(const char *key, const char *val) {
     free(r);
     return rc;
 }
+
+/* With Sentinel: does a replica have everything that is stored? A key or a step of a
+ * rollover that a failover could undo must not be built on. */
+static int vk_confirm_all(void) {
+    pthread_mutex_lock(&g_vk_mutex);
+    int ok = valkey_ensure(&vk) >= 0 && vkc_confirm(&vk);
+    pthread_mutex_unlock(&g_vk_mutex);
+    return ok;
+}
+
 /* PERF-003: a query's record reads, issued as ONE pipelined round trip.
  * build_query_resp prefetches the keys its resolution may read (delegation
  * NS candidates; for A/AAAA the ddns/zone/srp address, CNAME and wildcard
@@ -2608,6 +2618,7 @@ static long vk_incr(const char *key) {
  * Boot file
  * ======================================================================= */
 static void boot_load(void) {
+    vkc_log = dns_log;
     safe_strcpy(g_valkey_host, cfgenv("DNS_VALKEY_HOST", "127.0.0.1"), sizeof(g_valkey_host));
     g_valkey_port = atoi(cfgenv("DNS_VALKEY_PORT", "6379"));
     safe_strcpy(g_valkey_pass, cfgenv("DNS_VALKEY_PASSWORD", ""), sizeof(g_valkey_pass));
@@ -2718,8 +2729,26 @@ static void store_durable_check(void) {
             info_field(r.str, "maxmemory", max, sizeof(max));
         }
     }
+    /* A primary that is cut off must stop taking writes (ADR-007 Add 5). */
+    static const char *const need[] = {"min-replicas-to-write", "min-replicas-max-lag"};
+    int guarded = 1;
+    for (int i = 0; i < 2 && known && vkc_sentinel_on(); i++) {
+        pthread_mutex_lock(&g_vk_mutex);
+        int rc = vkc_call_to(&vk, g_valkey_host, g_valkey_port, g_valkey_pass, 1, &r, 3, "CONFIG",
+                             "GET", need[i]);
+        if (rc == 0 && r.type == 5 && r.count == 2) {
+            rc = vkc_parse(&vk, &r) < 0 || vkc_parse(&vk, &r) < 0 ? -1 : 0;
+            if (rc == 0 && strcmp(r.str, "0") == 0)
+                guarded = 0;
+        }
+        if (rc < 0)
+            vkc_drop(&vk);
+        pthread_mutex_unlock(&g_vk_mutex);
+        if (rc < 0)
+            return;
+    }
     if (known)
-        snprintf(why, sizeof(why), "%s%s%s%s",
+        snprintf(why, sizeof(why), "%s%s%s%s%s",
                  strcmp(aof, "1") != 0 ? " AOF is off (appendonly no): a restart loses the last "
                                          "changes, or everything;"
                                        : "",
@@ -2727,7 +2756,10 @@ static void store_durable_check(void) {
                  strcmp(rdb, "ok") != 0 ? " its last RDB save failed;" : "",
                  strcmp(max, "0") != 0 && strcmp(pol, "noeviction") != 0
                      ? " it deletes records when memory is full (maxmemory-policy);"
-                     : "");
+                     : "",
+                 !guarded ? " a primary that is cut off goes on taking writes "
+                            "(min-replicas-to-write);"
+                          : "");
     else
         safe_strcpy(why, "?", sizeof(why));
     atomic_store(&g_store_durable, known ? !why[0] : -1);
@@ -4152,7 +4184,7 @@ static void *rcache_watch_thread(void *arg) {
         }
         /* ["psubscribe", pattern, count] acknowledges; then come
          * ["pmessage", pattern, "__keyspace@<db>__:<key>", event]. */
-        while (ok && vkc_parse(&sub, &r) == 0 && r.type != 1) {
+        while (ok && vkc_wait_event(&sub) == 0 && vkc_parse(&sub, &r) == 0 && r.type != 1) {
             if (r.type != 5)
                 continue;
             int msg = 0;
@@ -4289,7 +4321,7 @@ static void *keyspace_watch_thread(void *arg) {
          * skipped. */
         for (;;) {
             vkc_reply_t hdr;
-            if (vkc_parse(&sub, &hdr) < 0)
+            if (vkc_wait_event(&sub) < 0 || vkc_parse(&sub, &hdr) < 0)
                 break; /* disconnect */
             if (hdr.type != 5 || hdr.count < 1)
                 continue;
@@ -4870,6 +4902,12 @@ static int secret_to_store(const char *vk_key, char *val, size_t valsz, int was_
  * An absent per-zone key first adopts legacy_key (pre-multi-zone layout). */
 static int dnssec_init_key(const char *vk_key, const char *legacy_key, EVP_PKEY **out,
                            uint16_t *tag, int alg, int is_ksk, int in_use, const char *label) {
+    static atomic_int unconfirmed = 0; /* a new key that no replica may have */
+    if (atomic_load(&unconfirmed)) {
+        if (!vk_confirm_all())
+            return KEY_UNKNOWN;
+        atomic_store(&unconfirmed, 0);
+    }
     int rc = dnssec_load_existing(vk_key, out, tag, alg, is_ksk);
     if (rc != KEY_ABSENT)
         return rc;
@@ -4927,6 +4965,12 @@ static int dnssec_init_key(const char *vk_key, const char *legacy_key, EVP_PKEY 
                 legacy ? "adopted from the legacy key" : "generated and stored");
     if (set == 1)
         backup_wanted();
+    if (!vk_confirm_all()) {
+        atomic_store(&unconfirmed, 1);
+        dns_log(LOG_ERR, "[DNSSEC] %s: no replica of Valkey has confirmed it — not used yet\n",
+                label);
+        return KEY_UNKNOWN;
+    }
     /* use what is stored, whoever stored it */
     rc = dnssec_load_existing(vk_key, out, tag, alg, is_ksk);
     return rc == KEY_ABSENT ? KEY_UNKNOWN : rc;
@@ -5645,6 +5689,20 @@ static int roll_may_go_on(zone_entry_t *z, int is_ksk, int phase, time_t since, 
     return now - since >= hold;
 }
 
+/* The next step only when no failover can undo the last one any more. */
+static int roll_confirmed(const zone_entry_t *z) {
+    static atomic_int waiting = 0;
+    int ok = vk_confirm_all();
+    if (!ok && !atomic_exchange(&waiting, 1))
+        dns_log(LOG_ERR,
+                "[Rollover] %s: no replica of Valkey confirms what is stored — the next "
+                "step waits\n",
+                z->name);
+    else if (ok)
+        atomic_store(&waiting, 0);
+    return ok;
+}
+
 static void rollover_tick(void) {
     time_t now = time(NULL);
     pthread_mutex_lock(&g_zones_mutex);
@@ -5676,7 +5734,7 @@ static void rollover_tick(void) {
             int manual = (req > 0 && req != seen);
             long validity = roll_cfg(z->name, "zsk_validity", 0); /* 0 = no auto-roll */
             int age_due = (validity > 0 && (now - created) >= validity);
-            if (manual || age_due) {
+            if ((manual || age_due) && roll_confirmed(z)) {
                 rollover_start(z);
                 if (manual) {
                     char b[32];
@@ -5686,10 +5744,13 @@ static void rollover_tick(void) {
             }
         } else if (phase == ROLL_PUBLISH) {
             if (roll_may_go_on(z, 0, phase, since,
-                               roll_cfg(z->name, "rollover_publish_hold", 3600)))
+                               roll_cfg(z->name, "rollover_publish_hold", 3600)) &&
+                roll_confirmed(z))
                 rollover_to_commit(z);
         } else if (phase == ROLL_COMMIT) {
-            if (roll_may_go_on(z, 0, phase, since, roll_cfg(z->name, "rollover_commit_hold", 3600)))
+            if (roll_may_go_on(z, 0, phase, since,
+                               roll_cfg(z->name, "rollover_commit_hold", 3600)) &&
+                roll_confirmed(z))
                 rollover_finish(z);
         }
 
@@ -5712,7 +5773,7 @@ static void rollover_tick(void) {
             int manual = (req > 0 && req != seen);
             long validity = roll_cfg(z->name, "ksk_validity", 0); /* 0 = no auto-roll */
             int age_due = (validity > 0 && (now - kcreated) >= validity);
-            if ((manual || age_due) && zsk_idle) {
+            if ((manual || age_due) && zsk_idle && roll_confirmed(z)) {
                 ksk_rollover_start(z);
                 if (manual) {
                     char b[32];
@@ -5721,10 +5782,12 @@ static void rollover_tick(void) {
                 }
             }
         } else if (kphase == KROLL_DOUBLE) {
-            if (roll_may_go_on(z, 1, kphase, ksince, roll_cfg(z->name, "ksk_publish_hold", 3600)))
+            if (roll_may_go_on(z, 1, kphase, ksince, roll_cfg(z->name, "ksk_publish_hold", 3600)) &&
+                roll_confirmed(z))
                 ksk_rollover_to_retire(z);
         } else if (kphase == KROLL_RETIRE) {
-            if (roll_may_go_on(z, 1, kphase, ksince, roll_cfg(z->name, "ksk_commit_hold", 3600)))
+            if (roll_may_go_on(z, 1, kphase, ksince, roll_cfg(z->name, "ksk_commit_hold", 3600)) &&
+                roll_confirmed(z))
                 ksk_rollover_finish(z);
         }
     }
@@ -14494,7 +14557,10 @@ int main(int argc, char **argv) {
     memset(&vk, 0, sizeof(vk));
     vk.fd = -1;
     boot_load();
-    dns_log(LOG_INFO, "[Boot] Connecting to Valkey %s:%d...\n", g_valkey_host, g_valkey_port);
+    if (vkc_sentinel_on())
+        dns_log(LOG_INFO, "[Boot] Connecting to Valkey, the primary that Sentinel names...\n");
+    else
+        dns_log(LOG_INFO, "[Boot] Connecting to Valkey %s:%d...\n", g_valkey_host, g_valkey_port);
     for (int btry = 0; valkey_connect(&vk) != 0; btry++) {
         if (btry >= 30) {
             dns_log(LOG_ERR, "[Boot] FATAL: Valkey unreachable at %s:%d\n", g_valkey_host,

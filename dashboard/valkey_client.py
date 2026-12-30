@@ -3,6 +3,7 @@ valkey_client.py — Minimal synchronous RESP2 client for Valkey/Redis.
 No external dependencies; uses only stdlib socket.
 Thread-safe via per-call connection pooling.
 """
+import os
 import socket
 import threading
 from typing import Any
@@ -18,9 +19,10 @@ class ValkeyError(Exception):
 
 class _Conn:
     def __init__(self, host: str, port: int, password: str = ""):
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.sock.settimeout(5)
-        self.sock.connect((host, port))
+        if os.environ.get("DNS_VALKEY_SENTINELS"):  # host and port are not used then
+            import valkey_sentinel
+            host, port = valkey_sentinel.primary(password)
+        self.sock = socket.create_connection((host, port), timeout=5)
         self._buf = b""
         if password:
             self._cmd("AUTH", password)

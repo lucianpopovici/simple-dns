@@ -1,8 +1,8 @@
 # Valkey failure, failover and restore (ADR-007)
 
 Implementation spec for `CLAUDE-architecture.md` ADR-007. Anchors are against `main` @
-`6051a24` (2026-12-29). **Status: D1–D6 accepted by the owner 2026-12-30. All built
-except Add 5 (Sentinel).**
+`6051a24` (2026-12-29). **Status: D1–D6 accepted by the owner 2026-12-30. All
+built.**
 
 | Item | Feature | Component | Status |
 |-----:|---------|-----------|--------|
@@ -13,7 +13,7 @@ except Add 5 (Sentinel).**
 | Add 2 | `tools/dns-backup`: take, check, restore | tools, dnsd, dashboard | **Done** 2026-12-30 (`make check-backup`) |
 | Add 3 | A zone serial never goes back | dnsd | **Done** 2026-12-30 (`make check-zone-serial`) |
 | Add 4 | DNSSEC keys reach the secondaries | tools | **Done** 2026-12-30 (`make check-key-sync`) |
-| Add 5 | Failover: Sentinel support in the shared client | libdnswire, dashboard, tools | Specced |
+| Add 5 | Failover: Sentinel support in the shared client | libdnswire, dashboard, tools | **Done 2026-12-30** |
 | Add 6 | Runbook and drill | `RUNBOOK.md`, `make check-dr`, dnsd | **Done** 2026-12-30 |
 
 Order: Fixes 1–3, then Adds 1–3 and 6, then 4, then 5. **The fixes are live bugs; release
@@ -507,8 +507,7 @@ on the server that it reaches, so a promoted replica gets it too.
 - **Password.** All three servers need the same one, as `requirepass` and `primaryauth`:
   each can become the primary.
 - `simple_dns.c`: not supported (D2); say so in `README.md`.
-- `RUNBOOK.md`: planned failover, and restore with Sentinel (stop the Sentinels, restore
-  one server, let the others copy it, start the Sentinels). Replicas do not replace the
+- `RUNBOOK.md`: planned failover, and restore with Sentinel. Replicas do not replace the
   backup: they copy a deletion too.
 - Python: the same logic once, in a module used by the dashboard, `asnfeedd` and
   `policy-bind`. Shell tools get the address from `tools/vk-primary`.
@@ -527,6 +526,26 @@ Then, each on its own: all Sentinels stopped → reads and writes go on, also af
 dropped connection; one replica stopped → everything works; both stopped → writes are
 refused and reported, queries are answered; without the Sentinel settings → no `ROLE`, no
 `WAIT`, nothing changes.
+
+**As implemented** — where it differs from the above, and what the tests showed:
+
+- **A planned `SENTINEL FAILOVER` loses acknowledged writes.** The old primary stays a
+  primary for about 10 s, and the replica that is not promoted yet still confirms its
+  writes. So the runbook first stops writes (`CLIENT PAUSE 15000 WRITE`).
+- **One connection that notices moves all of them.** A primary that hangs, or whose host
+  is gone, costs each connection its 4 s timeout, one after the other. Now the first one
+  that finds another primary makes the others reconnect (`vkc_primary_changed`), the
+  subscribers too (`vkc_wait_event`). All connections have TCP keepalive.
+- `vkc_confirm` sends a `PUBLISH` before the `WAIT`: `WAIT` alone covers only what the same
+  connection wrote. ACL users need `+role +wait +publish` and the channel `store:confirm`.
+- A rollover asks for the confirmation *before* each step, so that a step never builds on
+  one that a failover can undo. A new key pair is not used before it is confirmed.
+- After `READONLY` or `NOREPLICAS` a connection is dropped at most once a second.
+- `certd` connects only when it has something to do, so it moves then.
+- A list in `DNS_VALKEY_SENTINELS` that cannot be read: no connection at all, not the fixed
+  address, which could be a replica.
+- Restore needs no stop of the Sentinels: `dns-backup restore` writes to the primary.
+- `dns-secret copy` and `sync-policy.sh` reach the *other* servers directly, as before.
 
 ---
 
