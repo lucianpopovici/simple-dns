@@ -612,8 +612,8 @@ Spec: `CLAUDE-ha-dr.md` (ADR-007). Behind the security-sensitive change gate.
 | 8 | **Done** — DNSSEC keys to the secondaries | Add 4 | 3 |
 | 9 | Sentinel | Add 5 | 1, 2, 5 |
 
-**Release steps 1–3 on their own, before the rest.** Step 9 needs three hosts. Open owner
-decisions: D1–D6; steps 1–5 do not depend on them.
+**Release steps 1–3 on their own, before the rest.** Step 9 needs three hosts. D1 and
+D3–D6 were accepted 2026-12-30. Open owner decision: D2, for step 9.
 
 ---
 

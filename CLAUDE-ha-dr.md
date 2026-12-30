@@ -1,8 +1,8 @@
 # Valkey failure, failover and restore (ADR-007)
 
 Implementation spec for `CLAUDE-architecture.md` ADR-007. Anchors are against `main` @
-`6051a24` (2026-12-29). **Status: specced 2026-12-29. D1–D6 are proposals for the owner;
-Fixes 1–3 do not depend on them.**
+`6051a24` (2026-12-29). **Status: D1 and D3–D6 accepted by the owner 2026-12-30, and
+built. Open: D2 and with it Add 5 (Sentinel).**
 
 | Item | Feature | Component | Status |
 |-----:|---------|-----------|--------|
@@ -79,7 +79,9 @@ So: durability and a tested restore first, failover second.
 
 ---
 
-## Decisions (proposed)
+## Decisions
+
+Accepted 2026-12-30: D1, D3, D4, D5, D6. Not decided: D2.
 
 ### D1 — query availability comes from secondaries, not from Valkey replication
 
@@ -87,7 +89,7 @@ Each public name server has its own Valkey. Do not put a `dnsd` in front of a Va
 replica of another site: `REPLICAOF` copies every secret and setting, and one bad write
 or `FLUSHALL` reaches all sites within milliseconds. Transfers carry zone data only.
 
-### D2 — Sentinel, inside the shared client
+### D2 — Sentinel, inside the shared client (proposed)
 
 `vkc_connect_once` (`dns_wire.c`) is the one place where every C daemon and tool
 connects. It asks Sentinel for the primary and checks the role. Rejected: HAProxy or a
@@ -111,6 +113,8 @@ file is encrypted as a whole. The tool runs `DNS_BACKUP_FILTER` (for example
 cryptography of our own.
 
 ### D5 — targets
+
+The column "With Sentinel" applies only if D2 is accepted.
 
 | | One Valkey | With Sentinel |
 |---|---|---|
