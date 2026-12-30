@@ -90,7 +90,7 @@ def run(vk, tmp):
     hashes = {"config:dashboard_password_hash": "scrypt:hash-A",
               "config:eppd_registrar_pw:reg1": "scrypt:hash-B"}
     setting = {"config:zone_name": ZONE, "config:zone_serial": "100", "config:soa_refresh": "3600",
-               "config:nsid": "ns1", "schema:version": "1.2",
+               "config:nsid": "ns1", "schema:version": "1.3",
                "zone:%s:A:www.%s" % (ZONE, ZONE): "300|192.0.2.1"}
     check(len(fixed) == 12, "(12 fixed names in secret.c)", fixed)
     for k, x in list(secret.items()) + list(hashes.items()) + list(setting.items()):

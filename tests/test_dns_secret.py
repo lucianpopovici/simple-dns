@@ -158,7 +158,7 @@ def main():
         v("SET", "acme:account_key", good)
         v("SET", "schema:version", "3.0")
         refused("a newer schema", "schema:version is '3.0'")
-        v("SET", "schema:version", "1.2")
+        v("SET", "schema:version", "1.3")
         tags = d.tags(A)
 
         print("  -- enable: interrupted")
@@ -172,7 +172,7 @@ def main():
         rc, st, out = t.status()
         half = sum(x[0] == "encrypted" for x in st.values())
         check(rc == 1 and 0 < half < len(plain) + len(extra) and "run enable again" in out and
-              v("GET", "schema:version") == "2.2", "killed after %d: schema 2.x, status says so" % half)
+              v("GET", "schema:version") == "2.3", "killed after %d: schema 2.x, status says so" % half)
         check(d.tags(A) == tags and validates(d, A) and validates(d, B), "dnsd serves on")
         d.stop()
         d = Dnsd(dnsd, log, DNS_SECRETS_FILE=kf)
@@ -272,7 +272,7 @@ def main():
         rc, out = t("disable", "--yes")
         now = {k: v("GET", k) for k in plain}
         rc2, st, _ = t.status()
-        check(rc == 0 and rc2 == 0 and v("GET", "schema:version") == "1.2" and now == plain and
+        check(rc == 0 and rc2 == 0 and v("GET", "schema:version") == "1.3" and now == plain and
               all(x[0] in ("plaintext", "empty") for n, x in st.items() if n != "schema:version"),
               "every value is back as it was, schema 1.x",
               (out, [k for k in plain if now[k] != plain[k]]))
@@ -282,7 +282,7 @@ def main():
         d.stop()
         v("SET", "cert:current", "enc:v1:k2:AAAA")
         rc, st, out = t.status()
-        check(rc == 1 and "schema:version is 1.2" in out and st["cert:current"][0] == "unusable",
+        check(rc == 1 and "schema:version is 1.3" in out and st["cert:current"][0] == "unusable",
               "status reports encrypted values on schema 1.x", out)
 
         text = "".join(outputs)

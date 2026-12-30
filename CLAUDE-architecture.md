@@ -43,7 +43,7 @@ encoding and the compatibility rule.
 ## Context
 
 The decomposition's true API is **not** `libdnswire` — it is the Valkey
-key/value formats. `certd` writes `zone:TXT:_acme-challenge…` and `tls:cert`;
+key/value formats. `certd` writes `zone:<zone>:TXT:_acme-challenge…` and `tls:cert`;
 `eppd` writes `zone:NS/DS/…`; `dnsd` reads them; `resolverd` shares `cache:`.
 Today these are pipe-delimited strings across many namespaces (`config:`,
 `zone:`, `zone_table:`, `ddns:`, `dnssec:`, `ixfr:journal`, `stale:`, `cache:`,
@@ -350,14 +350,16 @@ parent action — protect it accordingly.
 
 # ADR-007: Valkey HA, persistence, and disaster recovery
 
-**Status:** Proposed
+**Status:** Proposed; specced 2026-12-29 in `CLAUDE-ha-dr.md`, which replaces the
+recommendations below where they differ: durability and restore come before failover,
+and queries are kept up by secondaries, not by Valkey replication.
 
 ## Context
 
 A single Valkey is a SPOF for both **availability** and **durability**, holding
 zones, certs, DNSSEC keys, and (future) EPP registry objects. Unreviewed:
 replication/failover, persistence (RDB/AOF — possibly off), and
-backup/restore/DR. The `stale:` shadow keys give partial resilience but no DR
+backup/restore/DR. The in-process stale table gives partial resilience but no DR
 design. If Valkey loses data, you lose the zone *and* the keys.
 
 ## Decision

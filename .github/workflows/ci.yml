@@ -671,6 +671,26 @@ jobs:
         if: ${{ !cancelled() }}
         run: make check-secret-write CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
+      - name: A change that is not stored is answered as failed (CSA-DATA-001)
+        if: ${{ !cancelled() }}
+        run: make check-write-failure CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
+      - name: Valkey loses its data (CSA-KEY-002)
+        if: ${{ !cancelled() }}
+        run: make check-store-lost CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
+      - name: Every record type reaches a secondary (CSA-PROTO-007)
+        if: ${{ !cancelled() }}
+        run: make check-xfr-types CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
+      - name: Secondaries are notified of every change
+        if: ${{ !cancelled() }}
+        run: make check-notify-changes CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
+      - name: Valkey settings that keep the data (ADR-007 Add 1)
+        if: ${{ !cancelled() }}
+        run: make check-store-durable CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
       - name: dns-secret — encrypt, rotate, go back
         if: ${{ !cancelled() }}
         run: make check-dns-secret CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB

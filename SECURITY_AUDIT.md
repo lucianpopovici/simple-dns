@@ -946,6 +946,40 @@ retries the first transfer at least every 60 s. Related: a zone added at run tim
 up to an hour for its first transfer, and a full transfer deleted all records before
 writing the new ones, so names were denied meanwhile. `make check-zone-serial`.
 
+#### CSA-DATA-001 — A write that failed is reported as success  [High] [Fixed 2026-12-29]
+
+With Valkey down or read-only, `dnsd` answered an UPDATE with NOERROR and stored nothing;
+`eppd` answered 1000 and `apid` 200 or 201. An UPDATE that turned out to be malformed or
+partly forbidden had already applied its first changes. In `eppd`, a certificate binding
+that could not be read counted as "not bound". All writes of a request are now one
+transaction, and success is answered only after it. `make check-write-failure`.
+
+#### CSA-PROTO-008 — `dnsd` never served the DNS-01 challenge of `certd`  [Medium] [Fixed 2026-12-29]
+
+`certd` wrote it to `zone:TXT:<name>`; `dnsd` reads `zone:<zone>:TXT:<name>`. No CA that
+checks could validate it; the stub CA of the tests does not. It is now stored in the
+zone, with a step of its serial, so that secondaries get it. `make check-write-failure`.
+
+#### CSA-KEY-002 — An emptied Valkey becomes a signed denial, and a new KSK  [High] [Fixed 2026-12-29]
+
+If Valkey lost its data, a running `dnsd` denied every name of its zones, signed, and one
+that was started made new keys, so the zone was bogus until the parent had a new DS. The
+data now has an id, `store:id`. While it is missing or another one, `dnsd` answers
+SERVFAIL, writes nothing and makes no keys; `eppd` answers 2400, `apid` 503, and `certd`
+does not renew. A daemon that is *started* can only tell if `DNS_STORE_ID` is set.
+`make check-store-lost`.
+
+#### CSA-PROTO-007 — A secondary drops record types and cuts long TXT records  [High] [Fixed 2026-12-29]
+
+A `dnsd` secondary stored A, AAAA, NS, CNAME, DNAME, MX, TXT and SRV and dropped the rest
+without a log line: CAA, PTR, TLSA and SSHFP were denied. Of a TXT record it kept the
+first 255 bytes, of several MX, TXT or SRV records at one name only the last. As a
+primary, `dnsd` cut any value at 511 bytes, left SRP registrations out of an AXFR and PTR
+and SRP changes out of an IXFR, and sent a transfer as complete when Valkey failed in the
+middle of it. Its ZONEMD did not cover NS, DS and CSYNC, so it did not verify. All
+records are now sent and stored whole; what cannot be stored is logged and counted
+(`dns_xfr_skipped_records`). `make check-xfr-types`.
+
 #### CSA-WEB-003 — The dashboard shows private keys and secrets, and can turn a serial back  [Medium] [Fixed 2026-12-29]
 
 Needs a logged-in session, so this is about what a shared screen, a browser cache or a

@@ -137,7 +137,8 @@ static const char *cfgenv(const char *k, const char *def) {
 static vkc_conn_t vk = {.fd = -1};
 static pthread_mutex_t g_vk_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-static int vk_set(const char *key, const char *val, uint32_t ttl) {
+__attribute__((warn_unused_result)) static int vk_set(const char *key, const char *val,
+                                                      uint32_t ttl) {
     pthread_mutex_lock(&g_vk_mutex);
     if (vkc_ensure_to(&vk, g_valkey_host, g_valkey_port, g_valkey_pass) < 0) {
         pthread_mutex_unlock(&g_vk_mutex);
@@ -161,20 +162,17 @@ static int vk_set(const char *key, const char *val, uint32_t ttl) {
     pthread_mutex_unlock(&g_vk_mutex);
     return r.type == 0;
 }
+/* A read of this request failed: an empty result says nothing. */
+static __thread int t_vk_err;
+
 static int vk_get(const char *key, char *out, int olen) {
-    pthread_mutex_lock(&g_vk_mutex);
-    if (vkc_ensure_to(&vk, g_valkey_host, g_valkey_port, g_valkey_pass) < 0) {
-        pthread_mutex_unlock(&g_vk_mutex);
-        return 0;
-    }
     vkc_reply_t r;
-    if (vkc_call_to(&vk, g_valkey_host, g_valkey_port, g_valkey_pass, 1, &r, 2, "GET", key) < 0) {
-        vkc_drop(&vk);
-        pthread_mutex_unlock(&g_vk_mutex);
-        return 0;
-    }
+    pthread_mutex_lock(&g_vk_mutex);
+    int rc = vkc_call_to(&vk, g_valkey_host, g_valkey_port, g_valkey_pass, 1, &r, 2, "GET", key);
     pthread_mutex_unlock(&g_vk_mutex);
-    if (r.type != 2)
+    if (rc < 0 || r.type == 1)
+        t_vk_err = 1;
+    if (rc < 0 || r.type != 2)
         return 0;
     safe_strcpy(out, r.str, olen);
     return 1;
@@ -189,20 +187,29 @@ static int vk_set_secret(const char *key, const char *plain) {
     sec_vk_t v = {&vk, &g_vk_mutex, g_valkey_host, g_valkey_port, g_valkey_pass, dns_log};
     return sec_vk_set(&v, key, plain);
 }
-static int vk_del(const char *key) {
+/* CSA-KEY-002: a Valkey that was emptied, or is another one, is not an empty control plane.
+ * DNS_STORE_ID names the one to expect; else it is the first one seen. */
+static char g_store_id[VKC_STORE_IDLEN] = "";
+static int store_lost(void) {
     pthread_mutex_lock(&g_vk_mutex);
-    if (vkc_ensure_to(&vk, g_valkey_host, g_valkey_port, g_valkey_pass) < 0) {
-        pthread_mutex_unlock(&g_vk_mutex);
-        return 0;
-    }
-    vkc_reply_t r;
-    if (vkc_call_to(&vk, g_valkey_host, g_valkey_port, g_valkey_pass, 1, &r, 2, "DEL", key) < 0) {
-        vkc_drop(&vk);
-        pthread_mutex_unlock(&g_vk_mutex);
-        return 0;
-    }
+    int rc = vkc_store_check(g_store_id, &vk, g_valkey_host, g_valkey_port, g_valkey_pass);
     pthread_mutex_unlock(&g_vk_mutex);
-    return r.type == 3 ? (int) r.integer : 0;
+    if (rc == 0)
+        dns_log(LOG_ERR, "[Store] this Valkey does not have the data of store %s: answering 503\n",
+                g_store_id);
+    return rc == 0;
+}
+static int store_open(void) {
+    safe_strcpy(g_store_id, cfgenv("DNS_STORE_ID", ""), sizeof(g_store_id));
+    return store_lost() ? -1 : 0;
+}
+/* Number of keys deleted, or -1 on failure. */
+static int vk_del(const char *key) {
+    vkc_reply_t r;
+    pthread_mutex_lock(&g_vk_mutex);
+    int rc = vkc_call_to(&vk, g_valkey_host, g_valkey_port, g_valkey_pass, 1, &r, 2, "DEL", key);
+    pthread_mutex_unlock(&g_vk_mutex);
+    return rc == 0 && r.type == 3 ? (int) r.integer : -1;
 }
 
 /* Resolve the most-specific configured zone (zone_table:<z>) that `name`
@@ -219,6 +226,10 @@ static void resolve_zone(const char *name, char *out, int outsz) {
         int n = vkc_scan_keys(&vk, "zone_table:*", keys, MAX_ZONES_LIST); /* SCAN, ADR-004 */
         if (n > 0)
             nz = n;
+        else if (n < 0)
+            t_vk_err = 1;
+    } else {
+        t_vk_err = 1;
     }
     pthread_mutex_unlock(&g_vk_mutex);
     char zns[MAX_ZONES_LIST][256];
@@ -257,7 +268,8 @@ static void zone_serial_key(const char *zn, char *out, size_t outsz) {
  * transaction — a management-API client can never observe the new serial
  * without the new record, or vice versa. Returns 1 on success, 0 on failure
  * (already logged at LOG_ERR). */
-static int txn_set_and_bump(const char *zn, const char *key, const char *val, uint32_t ttl) {
+__attribute__((warn_unused_result)) static int txn_set_and_bump(const char *zn, const char *key,
+                                                                const char *val, uint32_t ttl) {
     char ikey[320];
     zone_serial_key(zn, ikey, sizeof(ikey));
     pthread_mutex_lock(&g_vk_mutex);
@@ -287,7 +299,8 @@ static int txn_set_and_bump(const char *zn, const char *key, const char *val, ui
 /* ADR-004: DEL 1..n keys and bump zn's serial as one atomic transaction.
  * Returns the number of keys actually deleted (summed from each DEL's
  * integer reply), or -1 on a failed transaction (already logged). */
-static int txn_del_and_bump(const char *zn, const char *const *keys, int n) {
+__attribute__((warn_unused_result)) static int txn_del_and_bump(const char *zn,
+                                                                const char *const *keys, int n) {
     char ikey[320];
     zone_serial_key(zn, ikey, sizeof(ikey));
     pthread_mutex_lock(&g_vk_mutex);
@@ -792,7 +805,15 @@ static void handle_policy(const api_req_t *rq, api_resp_t *rs) {
 
 /* ── Request handler (ported from the monolith's handle_api; every side
  *    effect is a Valkey write — nothing reaches into dnsd's memory) ──────── */
+/* "No such zone" may only mean that Valkey could not be asked. 1 = answered 503. */
+static int api_valkey_down(api_resp_t *rs) {
+    if (t_vk_err)
+        api_send(rs, 503, "Valkey cannot be read\n");
+    return t_vk_err;
+}
+
 static void api_handle(const api_req_t *rq, api_resp_t *rs) {
+    t_vk_err = 0;
     const char *method = rq->method;
     const char *path = rq->path;
     const char *qs = rq->qs;
@@ -878,6 +899,10 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
         api_send(rs, 403, "forbidden\n");
         return;
     }
+    if (store_lost()) {
+        api_send(rs, 503, "Valkey has lost its data\n");
+        return;
+    }
     char hostname[256] = {0};
     qs_get(qs, "hostname", hostname, sizeof(hostname));
     if (hostname[0])
@@ -916,6 +941,8 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
         char zn[256];
         resolve_zone(hostname, zn, sizeof(zn));
         if (!zn[0]) {
+            if (api_valkey_down(rs))
+                return;
             api_send(rs, 400, "no authoritative zone for that hostname\n");
             return;
         }
@@ -927,7 +954,10 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
                 return;
             }
             snprintf(vkey, sizeof(vkey), "ddns:%s:A:%s", zn, hostname);
-            txn_set_and_bump(zn, vkey, ip, ttl);
+            if (!txn_set_and_bump(zn, vkey, ip, ttl)) {
+                api_send(rs, 503, "not stored: Valkey did not take the change\n");
+                return;
+            }
             snprintf(rbody, sizeof(rbody), "ok: %s A %s TTL=%u\n", hostname, ip, ttl);
             api_send(rs, 200, rbody);
         } else if (ip6[0]) {
@@ -937,7 +967,10 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
                 return;
             }
             snprintf(vkey, sizeof(vkey), "ddns:%s:AAAA:%s", zn, hostname);
-            txn_set_and_bump(zn, vkey, ip6, ttl);
+            if (!txn_set_and_bump(zn, vkey, ip6, ttl)) {
+                api_send(rs, 503, "not stored: Valkey did not take the change\n");
+                return;
+            }
             snprintf(rbody, sizeof(rbody), "ok: %s AAAA %s TTL=%u\n", hostname, ip6, ttl);
             api_send(rs, 200, rbody);
         } else
@@ -952,6 +985,8 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
         char zn[256];
         resolve_zone(hostname, zn, sizeof(zn));
         if (!zn[0]) {
+            if (api_valkey_down(rs))
+                return;
             api_send(rs, 400, "no authoritative zone for that hostname\n");
             return;
         }
@@ -969,8 +1004,12 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
             dkeys[ndkeys++] = vk2aaaa;
         }
         int d = txn_del_and_bump(zn, dkeys, ndkeys);
+        if (d < 0) {
+            api_send(rs, 503, "not stored: Valkey did not take the change\n");
+            return;
+        }
         char rbody[128];
-        snprintf(rbody, sizeof(rbody), "ok: deleted %d key(s)\n", d > 0 ? d : 0);
+        snprintf(rbody, sizeof(rbody), "ok: deleted %d key(s)\n", d);
         api_send(rs, 200, rbody);
         return;
     }
@@ -1018,6 +1057,8 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
         char zn[256];
         resolve_zone(name, zn, sizeof(zn));
         if (!zn[0]) {
+            if (api_valkey_down(rs))
+                return;
             api_send(rs, 400, "no authoritative zone for that name\n");
             return;
         }
@@ -1027,7 +1068,10 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
             snprintf(vval, sizeof(vval), "%u|%s|%s", ttl, pref[0] ? pref : "10", value);
         else
             snprintf(vval, sizeof(vval), "%u|%s", ttl, value);
-        txn_set_and_bump(zn, vkey, vval, 0);
+        if (!txn_set_and_bump(zn, vkey, vval, 0)) {
+            api_send(rs, 503, "not stored: Valkey did not take the change\n");
+            return;
+        }
         dns_log(LOG_NOTICE, "[ZONE] %s %s:%s = %s\n", type2str(rt), zn, name, vval);
         char rb[640];
         snprintf(rb, sizeof(rb), "ok: %s\n", vkey);
@@ -1050,6 +1094,8 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
         char zn[256];
         resolve_zone(name, zn, sizeof(zn));
         if (!zn[0]) {
+            if (api_valkey_down(rs))
+                return;
             api_send(rs, 400, "no authoritative zone for that name\n");
             return;
         }
@@ -1074,8 +1120,12 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
             }
         }
         int d = txn_del_and_bump(zn, dkeys, nd);
+        if (d < 0) {
+            api_send(rs, 503, "not stored: Valkey did not take the change\n");
+            return;
+        }
         char rb[128];
-        snprintf(rb, sizeof(rb), "ok: deleted %d record(s)\n", d > 0 ? d : 0);
+        snprintf(rb, sizeof(rb), "ok: deleted %d record(s)\n", d);
         api_send(rs, 200, rb);
         return;
     }
@@ -1104,8 +1154,10 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
                          "secret not stored: see the log of apid\n");
                 return;
             }
-        } else
-            vk_set(fullkey, cfgval, 0);
+        } else if (!vk_set(fullkey, cfgval, 0)) {
+            api_send(rs, 503, "not stored: Valkey did not take the change\n");
+            return;
+        }
         char rb[320];
         /* apid's own ports are bound before it drops privileges */
         int restart = !strcmp(cfgkey, "http_port") || !strcmp(cfgkey, "https_port") ||
@@ -1167,7 +1219,10 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
         snprintf(zkey, sizeof(zkey), "zone_table:%s", zn);
         /* mname|rname|serial|refresh|retry|expire|minimum|axfr_allow|notify_targets */
         snprintf(zval, sizeof(zval), "%s|%s|1|3600|900|604800|300|127.0.0.1|", zmn, zrn);
-        vk_set(zkey, zval, 0);
+        if (!vk_set(zkey, zval, 0)) {
+            api_send(rs, 503, "not stored: Valkey did not take the change\n");
+            return;
+        }
         dns_log(LOG_NOTICE, "[Zone] Added %s (dnsd loads the zone table live)\n", zn);
         char rb[320];
         snprintf(rb, sizeof(rb), "ok: zone %s added\n", zn);
@@ -1189,7 +1244,12 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
         }
         char zkey[300];
         snprintf(zkey, sizeof(zkey), "zone_table:%s", zn);
-        if (!vk_del(zkey)) {
+        int nd = vk_del(zkey);
+        if (nd < 0) {
+            api_send(rs, 503, "not deleted: Valkey did not take the change\n");
+            return;
+        }
+        if (nd == 0) {
             api_send(rs, 404, "zone not found\n");
             return;
         }
@@ -1266,6 +1326,8 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
         char rev24_zone[256];
         resolve_zone(rev24, rev24_zone, sizeof(rev24_zone));
         if (!rev24_zone[0]) {
+            if (api_valkey_down(rs))
+                return;
             char err[256];
             snprintf(err, sizeof(err),
                      "no authoritative zone for %s — create it first with /zone/add\n", rev24);
@@ -1313,7 +1375,16 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
             vkc_txn_queue(&t, 3, "SET", nskey, nsval);
         }
         vkc_txn_queue(&t, 2, "INCR", ikey);
-        int total_cmds = (int) written + delegated_ns + 1;
+        /* Co-host: register the subzone in zone_table so dnsd serves its PTRs. */
+        if (cohost) {
+            char subkey[320], subval[768];
+            snprintf(subkey, sizeof(subkey), "zone_table:%s", subzone);
+            /* mname|rname|serial|refresh|retry|expire|minimum|axfr_allow|notify */
+            snprintf(subval, sizeof(subval), "ns1.%s|hostmaster.%s|1|3600|900|604800|300||",
+                     rev24_zone, rev24_zone);
+            vkc_txn_queue(&t, 3, "SET", subkey, subval);
+        }
+        int total_cmds = (int) written + delegated_ns + 1 + (cohost ? 1 : 0);
         vkc_reply_t *out = malloc((size_t) total_cmds * sizeof(vkc_reply_t));
         int ok = out && vkc_txn_commit(&t, out) == total_cmds;
         pthread_mutex_unlock(&g_vk_mutex);
@@ -1321,18 +1392,6 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
         if (!ok) {
             api_send(rs, 502, "reverse/classless transaction failed\n");
             return;
-        }
-        /* Co-host: register the subzone in zone_table so dnsd serves its PTRs.
-         * A different namespace/zone (the subzone's own zone_table entry, not
-         * the /24 zone's serial) — matches /zone/add's own zone_table write,
-         * which likewise isn't part of any existing zone's serial-bump unit. */
-        if (cohost) {
-            char subkey[320], subval[768];
-            snprintf(subkey, sizeof(subkey), "zone_table:%s", subzone);
-            /* mname|rname|serial|refresh|retry|expire|minimum|axfr_allow|notify */
-            snprintf(subval, sizeof(subval), "ns1.%s|hostmaster.%s|1|3600|900|604800|300||",
-                     rev24_zone, rev24_zone);
-            vk_set(subkey, subval, 0);
         }
         char rb[768];
         snprintf(rb, sizeof(rb), "ok: %u CNAMEs written in %s → subzone %s (%s)\n", written,
@@ -1357,6 +1416,8 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
         char apex[256] = {0};
         vk_get("config:enum_apex", apex, sizeof(apex));
         if (!apex[0]) {
+            if (api_valkey_down(rs))
+                return;
             api_send(rs, 400, "config:enum_apex is not set\n");
             return;
         }
@@ -1415,6 +1476,8 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
         char zn[256];
         resolve_zone(revname, zn, sizeof(zn));
         if (!zn[0]) {
+            if (api_valkey_down(rs))
+                return;
             api_send(rs, 400,
                      "no authoritative zone for the ENUM apex — add it with /zone/add first\n");
             return;
@@ -1423,7 +1486,10 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
         snprintf(vkey, sizeof(vkey), "zone:%s:NAPTR:%s", zn, revname);
         snprintf(vval, sizeof(vval), "%u|%d|%d|%s|%s|%s|%s", ttl, order, pref, flags, service,
                  regexp, repl);
-        txn_set_and_bump(zn, vkey, vval, 0);
+        if (!txn_set_and_bump(zn, vkey, vval, 0)) {
+            api_send(rs, 503, "not stored: Valkey did not take the change\n");
+            return;
+        }
         dns_log(LOG_NOTICE, "[ENUM] provisioned %s -> %s = %s\n", number, vkey, vval);
         char rb[700];
         snprintf(rb, sizeof(rb), "ok: %s\n", vkey);
@@ -1948,7 +2014,8 @@ int main(int argc, char **argv) {
     OpenSSL_add_all_algorithms();
     SSL_load_error_strings();
     signal(SIGPIPE, SIG_IGN);
-    if (sec_startup("apid", dns_log) != 0 || load_config() != 0 || schema_gate() != 0)
+    if (sec_startup("apid", dns_log) != 0 || load_config() != 0 || store_open() != 0 ||
+        schema_gate() != 0)
         return 1;
     tls_reload();
     int ports[LISTEN_COUNT];

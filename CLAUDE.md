@@ -72,7 +72,7 @@ ASAN_OPTIONS=detect_leaks=1 ./dns_server_debug
 fixed; for local work rely on the Makefile's `pkg-config` derivation.)
 
 Relevant env vars: `DNS_VALKEY_HOST`, `DNS_VALKEY_PORT`, `DNS_VALKEY_PASSWORD`,
-`CONFIG_PORT` (first-boot portal), `LISTEN_PORT`. On first boot with Valkey
+`DNS_STORE_ID` (dnsd, eppd, apid, certd), `CONFIG_PORT` (first-boot portal), `LISTEN_PORT`. On first boot with Valkey
 unreachable the server opens a config portal on `CONFIG_PORT` (default 8080).
 
 ## Repository map
@@ -317,7 +317,7 @@ Integration is entirely through Valkey:
   CAA RRset doesn't authorize it. Read-only; `certd`'s only zone-namespace
   *write* is still the dns-01 challenge TXT below.
 - For ACME dns-01: writes the challenge as a normal zone record
-  (`zone:TXT:_acme-challenge.<domain>`), waits, then deletes it.
+  (`zone:<zone>:TXT:_acme-challenge.<domain>`), waits, then deletes it.
 - For ACME tls-alpn-01: no Valkey write at all — instead a short-lived
   in-process TLS listener (`config:acme_tls_alpn_port`, default 443) presents
   an ephemeral self-signed challenge cert to the validator and closes; no
@@ -548,10 +548,10 @@ host:update republishes glue for every domain currently referencing that
 host (a bounded `epp:domain:*` KEYS scan, same convention as
 `find_parent_zone`'s `zone_table:*` scan).
 
-No IXFR-journal entry or NOTIFY is written by the publish step — secondaries
-converge via the normal periodic-refresh → IXFR-gap → AXFR-fallback path,
-identical to how `apid`'s own zone-record writes already propagate; this is
-existing, accepted precedent, not a limitation `eppd` introduces.
+No IXFR-journal entry is written by the publish step, as for `apid`'s and `certd`'s
+zone writes: the secondaries' next pull is a full one (IXFR gap → AXFR). They pull at
+once: `dnsd` compares every zone's serial once a second with the one it last sent a
+NOTIFY for (`notify_moved`), so **a writer only has to step the serial**.
 
 This is the first daemon anywhere in the fleet with an actual delegation
 concept behind it: **RFC 9471 (glue in referrals)**, previously parked as a
@@ -616,7 +616,7 @@ HTTP front-ends. Define and enforce this.
 | Namespace | Writer | Readers | Purpose |
 |---|---|---|---|
 | `config:*` | dashboard, apid (mgmt API) | dnsd, mdnsd, resolverd, certd, apid, doqd, eppd, asnfeedd | Runtime configuration |
-| `zone:*` | dashboard, apid (mgmt API), certd (challenge TXT only), dnsd (TLSA on cert change; apex ZONEMD digest, RFC 8976), eppd (NS/A/AAAA/DS delegation only, from its own `epp:*` object store — DS per RFC 5910, Phase 2) | dnsd, mdnsd (shared records, read-only), certd (CAA only, read-only pre-flight before requesting a cert, RFC 8659) | Authoritative records |
+| `zone:*` | dashboard, apid (mgmt API), certd (challenge TXT only, and the zone's serial with it), dnsd (TLSA on cert change; apex ZONEMD digest, RFC 8976), eppd (NS/A/AAAA/DS delegation only, from its own `epp:*` object store — DS per RFC 5910, Phase 2) | dnsd, mdnsd (shared records, read-only), certd (CAA only, read-only pre-flight before requesting a cert, RFC 8659) | Authoritative records |
 | `ddns:*` | dnsd (RFC 2136 UPDATE), apid (HTTP `/update`, `ddns_secret`-gated) | dnsd | Dynamic records |
 | `srp:*` | dnsd (RFC 9665 SRP UPDATE, SIG(0)-authenticated, `config:srp_enabled`-gated) | dnsd (mdnsd read-only in a future add) | Service-registration records + FCFS ownership + lease/key-lease expiry (RFC 9664) |
 | `ixfr:*` | dnsd (records each A/AAAA change) | dnsd | RFC 1995 IXFR journal (incremental diff; gap → AXFR fallback) |
@@ -632,6 +632,7 @@ HTTP front-ends. Define and enforce this.
 | `stats:policy:<daemon>` | dnsd, resolverd (each its own, 15 s TTL, renewed every 5 s) | `tools/policy-test status`, `tools/sync-policy.sh` | What the daemon enforces: `version=;refused=;enabled=;default=;missing=;source=;instance=;known=`. Readers ignore unknown fields |
 | `stats:asnfeed:<source>:*` | asnfeedd (its only writes; 7 day TTL) | dashboard | `build_epoch`, `built`, `checked`, `error`, and for `live` `session` |
 | `schema:version` | dnsd (seeds on absent; raises an older minor) | dnsd, mdnsd, resolverd, certd, apid, doqd, eppd | ADR-003 schema-version contract (`major.minor`) |
+| `store:id` | dnsd (once, `SETNX`) | dnsd, eppd, apid, certd | 128 random bits, hex. Tells an emptied or another Valkey from an empty zone (CSA-KEY-002). Never deleted; part of every backup and restored **last** |
 | `zidx:*` | dnsd (from zone:/ddns:/srp: keyspace events; reconciled on reconnect) | dnsd | Zone name index (schema 1.1): empty non-terminals answered NODATA (RFC 8020), wildcard never applied to an existing name (RFC 4592). Other writers do **not** maintain it — dnsd derives it from their writes |
 
 **Live reload (done — migration Step 6):** each daemon runs a subscriber on a
@@ -656,8 +657,8 @@ storm.
 The Valkey bus is a **versioned contract**, not an ad-hoc set of strings
 (`CLAUDE-architecture.md` ADR-003, Accepted option C):
 
-- **Version key.** `schema:version` holds `major.minor` (current **1.2** — 1.1
-  added the dnsd-owned `zidx:*` name index, 1.2 the `policy:*` versions). Every
+- **Version key.** `schema:version` holds `major.minor` (current **1.3** — 1.1
+  added the dnsd-owned `zidx:*` name index, 1.2 the `policy:*` versions, 1.3 `store:id`). Every
   daemon compares it against its compiled `SCHEMA_VERSION` at startup via
   `schema_version_check()` (in `libdnswire`): a **major** mismatch is fatal —
   the daemon refuses to start; a **minor** mismatch warns and continues
@@ -675,6 +676,11 @@ The Valkey bus is a **versioned contract**, not an ad-hoc set of strings
   |---|---|---|
   | Simple, stable scalars | **pipe** `a\|b\|c` (unchanged) | `config:*`, `ddns:A`/`AAAA` (`ttl\|ip`), SOA timers, `zone_table:*` scalars |
   | Complex / extensible | **versioned TLV** (`tlv_*`, see `dns_wire.h`) | SVCB/HTTPS SvcParams, NAPTR, ZONEMD, ENUM rules, EPP objects — everything ADR-003 keeps off the fragile `\|` delimiter |
+
+  **Raw form, any type:** `ttl|\#|<hex rdata>|<hex rdata>…` (`STORED_RAW`). `dnsd` writes
+  it on a secondary when the form of the type cannot hold exactly what was transferred: a
+  second MX, a TXT of several short strings, an unknown SvcParam. Who reads a `zone:*`
+  value must accept it; in `dnsd`, `stored_each()` is the one reader.
 
   TLV layout: `version(1) { tag(1) len(2,BE) value(len) }*` — bounds-checked,
   fail-closed, readers skip unknown tags. **New complex record types (Phase 2)
@@ -788,7 +794,7 @@ Each step is independently shippable and must pass `make debug`, `make`, and
    fixes — `name_from_wire` hardening, `strtok_r` — be made once instead of
    three times.)
 2. **Split out `certd`.** Move ACME + EST + renewal thread into a new binary
-   that talks only through Valkey (`zone:TXT:_acme-challenge.*` and
+   that talks only through Valkey (`zone:<zone>:TXT:_acme-challenge.*` and
    `cert:current`). Make `dnsd` watch `cert:current` and hot-reload. Remove the
    ACME/EST code from `dns_server.c`.
 3. **Split out `mdnsd`.** Move the mDNS responder into its own binary reading

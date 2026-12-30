@@ -16,6 +16,7 @@ Flask-based dashboard and configuration interface for **dns_server**'s Valkey ba
 | **PKI / TLS** | ACME + EST config, PEM upload for cert/key/CA, cert status |
 | **AXFR / NOTIFY** | AXFR allow-list and NOTIFY target editing, transfer stats |
 | **IXFR Journal** | Recent incremental transfer journal entries, journal clear |
+| **Valkey Status** | Version, memory, key counts, and whether Valkey can lose data (AOF off, failed save, eviction) |
 | **Valkey Explorer** | Raw key search (glob pattern); set/delete is **opt-in** and never touches secret keys (see Authentication) |
 
 ## Authentication (required)

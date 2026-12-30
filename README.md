@@ -307,6 +307,57 @@ manual fallback). Valkey connection details come from, in precedence order:
 2. A `dns_server.boot` file in the working directory.
 3. Defaults: `127.0.0.1:6379`, no password.
 
+**Set `DNS_STORE_ID`.** At its first start `dnsd` gives the data in Valkey an id
+(`store:id`) and logs it. With `DNS_STORE_ID` set to it, `dnsd`, `eppd`, `apid` and
+`certd` refuse to start on a Valkey that is empty or another one. Without it, `dnsd`
+takes an empty Valkey for a new installation and makes new DNSSEC keys. (In the boot
+file: `STORE_ID=`.)
+
+If Valkey loses its data while the daemons run, `dnsd` answers SERVFAIL for its zones and
+writes nothing (`dns_store_lost 1` in `/metrics`). Restore the data, `store:id` last, and
+it goes on by itself. Do not restart it before: it still has the keys in memory, for as
+long as it runs.
+
+**Valkey settings.** Valkey holds everything: zones, keys, the registry. With its
+defaults, a crash or a reboot loses the changes since the last snapshot, so put this into
+its configuration file:
+
+```
+# every change goes to a log that is replayed at the start
+appendonly yes
+# at most about a second is lost in a power failure
+appendfsync everysec
+# snapshots as well, for backups and if the log is damaged
+save 3600 1 300 100
+# if memory is full, refuse writes; do not delete records
+maxmemory-policy noeviction
+```
+
+- **On a server that already has data, do not just edit the file and restart: it would
+  start empty.** Switch it on while the server runs:
+
+  ```bash
+  valkey-cli CONFIG SET appendonly yes
+  valkey-cli INFO persistence | grep aof_   # until aof_rewrite_in_progress:0
+                                            # and aof_last_bgrewrite_status:ok
+  valkey-cli CONFIG SET appendfsync everysec
+  valkey-cli CONFIG SET save "3600 1 300 100"
+  valkey-cli CONFIG SET maxmemory-policy noeviction
+  valkey-cli CONFIG REWRITE                 # writes the settings into the file
+  ```
+- Never run a server that has replicas without persistence: if it restarts quickly it
+  comes back empty, and its replicas copy that.
+- Take `FLUSHALL` and `FLUSHDB` away from everybody, with
+  `ACL SETUSER default -flushall -flushdb`, and the same for each other user; then
+  `CONFIG REWRITE` (or `ACL SAVE` if there is an `aclfile`).
+- Snapshots and log rewrites fork: set `vm.overcommit_memory=1` and leave memory free.
+- The connections are not encrypted. Between hosts, use a VPN. Sealing (below) protects
+  the keys that pass, not the records.
+
+`dnsd` checks this every 10 seconds. It logs a warning if the log is off, the last write
+of the log or snapshot failed, or records can be evicted. `/metrics` has
+`dns_store_durable` (absent if an ACL refuses `INFO`), and the dashboard shows the reason.
+
 The full schema is in the `dns_server.c` header comment; the most-edited keys:
 
 | Key | Purpose |
@@ -320,7 +371,7 @@ The full schema is in the `dns_server.c` header comment; the most-edited keys:
 | `config:cookie_secret` | 16-byte hex; key for DNS Cookies SipHash. Random if absent — generated once per `dnsd` process (it used to be regenerated on every reload, i.e. every serial bump, invalidating client cookies). Set it explicitly when several `dnsd` instances share an anycast address. |
 | `config:axfr_allow` | Comma-separated IPv4/IPv6 addresses and prefixes allowed to do AXFR/IXFR (e.g. `10.0.0.0/8, 2001:db8::/32`). All ACL lists (`axfr_allow`, `forward_allow`, `update_unsigned_allow`) take IPv6 entries; an entry only matches its own family, and a malformed entry matches nobody. DoH/DoQ clients are judged by their own address: apid/doqd pass it to dnsd in a PROXY v2 header, which dnsd honours only from loopback. |
 | `config:tcp_max_conns` | Cap on concurrent TCP + DoT connections (default 256); over the cap new connections are closed and counted in `dns_tcp_rejected_total`. A connection gets 5 s for its TLS handshake and first query, then a 30 s idle timeout. Plain TCP on the DNS port never uses TLS; the DoT port is TLS-only and refuses connections while no certificate is loaded. |
-| `config:notify_targets` | Comma-separated `IP:port` recipients for NOTIFY on zone change. |
+| `config:notify_targets` | Comma-separated `IP:port` recipients for NOTIFY. Sent within about a second of any change of the SOA serial, whoever made it, and once after a start. |
 | `config:ddns_auto_ptr` | When set, a forward A/AAAA DDNS registration also maintains the matching reverse PTR lease in the locally-configured `in-addr.arpa` / `ip6.arpa` zone. |
 | `config:ddns_sweep_secs` | Interval (seconds) of the primary's DDNS lease-expiry sweeper (default 30, 0 = off): replays a silently-expired `ddns:*` lease as a serial bump + IXFR delete + NOTIFY so secondaries converge. |
 | `config:nsid` | NSID string reported via EDNS option 3. |
@@ -367,6 +418,10 @@ owning zone in the key:
 * On a secondary, `xfr:<zone>:serial` (written by `dnsd`): the serial of the last complete
   transfer. Delete it to have the zone transferred in full at the next refresh. Until a
   first transfer has completed, the zone is answered with SERVFAIL
+* A secondary keeps every record type that `dnsd` serves. Others (HINFO, RP, ...) are
+  logged and counted in `/metrics` (`dns_xfr_skipped_records`). ZONEMD is not copied: a
+  secondary signs with its own keys, so it computes its own (`config:zonemd`). A value of
+  the form `ttl|\#|<hex>|...` is rdata in hex, for what the ordinary form cannot hold
 * Per-zone DNSSEC keys: `dnssec:<zone>:{zsk,zsk_ed25519,ksk,ksk_ed25519}`
 * Per-zone ZSK-rollover state (written by `dnsd`): `dnssec:<zone>:zsk_created`
   (epoch the active ZSK set was created), `:zsk_rollover` (`publish|<epoch>` or
@@ -462,7 +517,7 @@ reading `zone:<zone>:CAA:<name>` straight off Valkey and climbing to the zone
 apex if the exact name has no CAA RRset — and refuses to contact the CA at
 all if a found record doesn't authorize it (no CAA anywhere defaults to
 allow, per the RFC). Then it performs ACME dns-01 (it writes the challenge to
-`zone:TXT:_acme-challenge.<domain>` and deletes it after validation),
+`zone:<zone>:TXT:_acme-challenge.<domain>` and deletes it after validation),
 tls-alpn-01 (`config:acme_challenge_type=tls-alpn-01` — no zone write at all;
 a short-lived in-process TLS listener on `config:acme_tls_alpn_port`, default
 443, presents an ephemeral challenge cert and closes), or EST enrollment,

@@ -10,7 +10,8 @@
  *   reads   config:acme_* / config:est_*       (written by the dashboard)
  *   reads   cert:current                        (to decide renewal)
  *   writes  acme:account_key, acme:account_url  (its own namespace)
- *   writes  zone:TXT:_acme-challenge.<domain>   (DNS-01; deleted afterwards)
+ *   writes  zone:<zone>:TXT:_acme-challenge.<domain>, and that zone's serial
+ *                                               (DNS-01; deleted afterwards)
  *   writes  cert:current                        (issued cert chain + key PEM)
  *
  * dnsd watches cert:current and hot-reloads TLS + publishes TLSA itself;
@@ -207,7 +208,8 @@ static int json_bool(const char *j, const char *key, int defval) {
 static vkc_conn_t vk = {.fd = -1};
 static pthread_mutex_t g_vk_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-static int vk_set(const char *key, const char *val, uint32_t ttl) {
+__attribute__((warn_unused_result)) static int vk_set(const char *key, const char *val,
+                                                      uint32_t ttl) {
     pthread_mutex_lock(&g_vk_mutex);
     if (vkc_ensure_to(&vk, g_valkey_host, g_valkey_port, g_valkey_pass) < 0) {
         pthread_mutex_unlock(&g_vk_mutex);
@@ -280,6 +282,22 @@ static int vk_del(const char *key) {
     }
     pthread_mutex_unlock(&g_vk_mutex);
     return r.type == 3 ? (int) r.integer : 0;
+}
+/* CSA-KEY-002: a Valkey that was emptied, or is another one, is not an empty one.
+ * DNS_STORE_ID names the one to expect; else it is the first one seen. */
+static char g_store_id[VKC_STORE_IDLEN] = "";
+static int store_lost(void) {
+    pthread_mutex_lock(&g_vk_mutex);
+    int rc = vkc_store_check(g_store_id, &vk, g_valkey_host, g_valkey_port, g_valkey_pass);
+    pthread_mutex_unlock(&g_vk_mutex);
+    if (rc == 0)
+        dns_log(LOG_ERR, "[Store] this Valkey does not have the data of store %s: not renewing\n",
+                g_store_id);
+    return rc == 0;
+}
+static int store_open(void) {
+    safe_strcpy(g_store_id, cfgenv("DNS_STORE_ID", ""), sizeof(g_store_id));
+    return store_lost() ? -1 : 0;
 }
 /* Only needed for the CAA pre-flight check's zone_table:* scan — mirrors
  * eppd's own vk_list_keys exactly (same shared vkc_ client, same shape).
@@ -355,6 +373,13 @@ static void cert_post_issue(const char *domain, const char *cert_pem, const char
     snprintf(blob, sizeof(blob), "%s%s%s", cert_pem,
              cert_pem[strlen(cert_pem) - 1] == '\n' ? "" : "\n", key_pem);
     int stored = vk_set_secret("cert:current", blob);
+    /* A certificate that is not stored is lost, and counts against the CA's rate
+     * limit: outlast a restart or a failover of Valkey. */
+    for (int i = 0; i < 12 && !stored; i++) {
+        dns_log(LOG_WARNING, "[PKI] cannot store the new certificate, trying again\n");
+        sleep(5);
+        stored = vk_set_secret("cert:current", blob);
+    }
     OPENSSL_cleanse(blob, sizeof(blob));
     if (!stored) {
         dns_log(LOG_ERR, "[PKI] Failed to write cert:current\n");
@@ -1135,6 +1160,74 @@ static int find_owning_zone(const char *name, char *zone_out, int cap) {
     return zone_out[0] ? 0 : -1;
 }
 
+/* The key of a zone's serial counter (as in apid and eppd). */
+static void zone_serial_key(const char *zone, char *out, size_t outsz) {
+    char primary[256] = "";
+    vk_get("config:zone_name", primary, sizeof(primary));
+    if (strcasecmp(zone, primary) == 0)
+        safe_strcpy(out, "config:zone_serial", outsz);
+    else
+        snprintf(out, outsz, "config:zone:%s:serial", zone);
+}
+
+/* Store (val) or delete (NULL) a record of `zone`, with one step of its serial, so
+ * that secondaries get it as well: the CA may ask any of them. */
+static int zone_change(const char *zone, const char *key, const char *val) {
+    char ikey[320];
+    vkc_batch_t b = {0};
+    zone_serial_key(zone, ikey, sizeof(ikey));
+    if (val)
+        vkc_batch_set(&b, key, val, 0);
+    else
+        vkc_batch_del(&b, key);
+    vkc_batch_incr(&b, ikey);
+    pthread_mutex_lock(&g_vk_mutex);
+    int ok = vkc_batch_commit(&b, &vk, g_valkey_host, g_valkey_port, g_valkey_pass);
+    pthread_mutex_unlock(&g_vk_mutex);
+    vkc_batch_free(&b);
+    return ok;
+}
+
+/* Publish a DNS-01 challenge in the zone that `name` is in. 1 = stored; `key` is what
+ * challenge_txt_remove() takes. */
+static int challenge_txt(const char *name, const char *val, char *key, size_t keysz) {
+    char zone[256];
+    if (find_owning_zone(name, zone, sizeof(zone)) < 0 || !name_in_zone(name, zone))
+        return 0;
+    int n = snprintf(key, keysz, "zone:%s:TXT:%s", zone, name);
+    if (n > 0 && (size_t) n < keysz && zone_change(zone, key, val))
+        return 1;
+    key[0] = 0;
+    return 0;
+}
+
+static void challenge_txt_remove(const char *key) {
+    char zone[256];
+    safe_strcpy(zone, key + strlen("zone:"), sizeof(zone));
+    char *end = strstr(zone, ":TXT:");
+    if (!end)
+        return;
+    *end = 0;
+    if (!zone_change(zone, key, NULL))
+        dns_log(LOG_WARNING, "[ACME] could not delete %s: delete it by hand\n", key);
+}
+
+/* One CAA record "flags|tag|value": 1 = an "issue" that names ca_host, 0 = an "issue" for
+ * another CA, -1 = another tag. Flags are not looked at: only "issue" is ever checked, so
+ * an unknown critical tag changes nothing. */
+static int caa_issue_ok(char *rec, const char *ca_host) {
+    char *sp = NULL;
+    strtok_r(rec, "|", &sp);
+    char *tag = strtok_r(NULL, "|", &sp);
+    char *caaval = strtok_r(NULL, "|", &sp);
+    if (!tag || strcasecmp(tag, "issue") != 0)
+        return -1;
+    size_t hl = strlen(ca_host), vl = caaval ? strlen(caaval) : 0;
+    return vl > 0 &&
+           (strcasecmp(ca_host, caaval) == 0 ||
+            (hl > vl && ca_host[hl - vl - 1] == '.' && strcasecmp(ca_host + hl - vl, caaval) == 0));
+}
+
 /* RFC 8659 §5.3 tree-climbing: starting at `name`, walk up one label at a
  * time (stopping at the zone apex) until a CAA RRset is found or the apex
  * is reached with none. Returns 1 if `ca_host` (the configured ACME
@@ -1153,24 +1246,33 @@ static int caa_authorizes(const char *name, const char *ca_host) {
     char cur[256];
     safe_strcpy(cur, name, sizeof(cur));
     for (;;) {
-        char key[560], val[512];
+        char key[560], val[8300];
         snprintf(key, sizeof(key), "zone:%s:CAA:%s", zone, cur);
         if (vk_get(key, val, sizeof(val)) && val[0]) {
+            char *rec = strchr(val, '|'); /* ttl — unused here */
+            int raw = rec && strncmp(rec + 1, STORED_RAW, strlen(STORED_RAW)) == 0;
+            if (!rec)
+                return 0;
+            if (!raw)
+                return caa_issue_ok(rec + 1, ca_host) == 1;
+            /* several records, or one that the text form cannot hold */
+            int issue = 0;
             char *sp = NULL;
-            strtok_r(val, "|", &sp);  /* ttl — unused here */
-            strtok_r(NULL, "|", &sp); /* flags — unused: we only ever check the
-                                       * "issue" tag, so an unrecognized
-                                       * critical tag doesn't change anything */
-            char *tag = strtok_r(NULL, "|", &sp);
-            char *caaval = strtok_r(NULL, "|", &sp);
-            if (tag && caaval && !strcasecmp(tag, "issue")) {
-                size_t hl = strlen(ca_host), vl = strlen(caaval);
-                if (vl > 0 && (strcasecmp(ca_host, caaval) == 0 ||
-                               (hl > vl && ca_host[hl - vl - 1] == '.' &&
-                                strcasecmp(ca_host + hl - vl, caaval) == 0)))
+            for (char *e = strtok_r(rec + 1 + strlen(STORED_RAW), "|", &sp); e;
+                 e = strtok_r(NULL, "|", &sp)) {
+                uint8_t rd[512];
+                char text[600];
+                int n = hex_dec(e, rd, sizeof(rd));
+                if (n < 2 || 2 + rd[1] > n)
+                    return 0;
+                snprintf(text, sizeof(text), "%u|%.*s|%.*s", rd[0], rd[1], (char *) rd + 2,
+                         n - 2 - rd[1], (char *) rd + 2 + rd[1]);
+                int ok = caa_issue_ok(text, ca_host);
+                if (ok == 1)
                     return 1;
+                issue |= ok == 0;
             }
-            return 0; /* a CAA RRset exists here and does not authorize ca_host */
+            return !issue; /* iodef and the like alone restrict nothing (RFC 8659 §4.2) */
         }
         if (!strcasecmp(cur, zone))
             break; /* reached the apex with nothing found */
@@ -1256,7 +1358,9 @@ static int acme_issue(void) {
         free(body);
         hdr_val(hdrs, "Location", g_acme_account_url, sizeof(g_acme_account_url));
         if (g_acme_account_url[0]) {
-            vk_set("acme:account_url", g_acme_account_url, 0);
+            /* not stored: asked for again next time, the CA answers with the same */
+            if (!vk_set("acme:account_url", g_acme_account_url, 0))
+                dns_log(LOG_WARNING, "[ACME] could not store the account URL\n");
             dns_log(LOG_NOTICE, "[ACME] Account: %s\n", g_acme_account_url);
         }
     }
@@ -1404,8 +1508,13 @@ static int acme_issue(void) {
         strlower(acme_name);
         char acme_val[512];
         snprintf(acme_val, sizeof(acme_val), "120|%s", dns01val);
-        snprintf(acme_vk, sizeof(acme_vk), "zone:TXT:%s", acme_name);
-        vk_set(acme_vk, acme_val, 0);
+        if (!challenge_txt(acme_name, acme_val, acme_vk, sizeof(acme_vk))) {
+            dns_log(LOG_ERR,
+                    "[ACME] cannot publish the DNS-01 TXT record for %s (Valkey, or no "
+                    "zone of dnsd has that name)\n",
+                    acme_name);
+            return -1;
+        }
         dns_log(LOG_NOTICE, "[ACME] TXT %s set — waiting 5s\n", acme_name);
         sleep(5);
     }
@@ -1414,7 +1523,7 @@ static int acme_issue(void) {
     free(ch_body);
     if (code < 200 || code >= 300) {
         if (acme_vk[0])
-            vk_del(acme_vk);
+            challenge_txt_remove(acme_vk);
         if (alpn_listener)
             tlsalpn01_stop(alpn_listener, alpn_tid);
         if (alpn_cert) {
@@ -1445,7 +1554,7 @@ static int acme_issue(void) {
             break;
     }
     if (acme_vk[0])
-        vk_del(acme_vk);
+        challenge_txt_remove(acme_vk);
     if (alpn_listener)
         tlsalpn01_stop(alpn_listener, alpn_tid);
     if (alpn_cert) {
@@ -1518,12 +1627,23 @@ static int acme_issue(void) {
             acme_star_cancel(order_url);
             return -1;
         }
-        vk_set("acme:star_order_url", order_url, 0);
-        vk_set("acme:star_cert_url", star_cert_url, 0);
         char end_s[32];
         snprintf(end_s, sizeof(end_s), "%lld", (long long) star_end_epoch);
-        vk_set("acme:star_end_epoch", end_s, 0);
-        vk_set("acme:star_allow_get", g_acme_star_ca_allow_get ? "1" : "0", 0);
+        vkc_batch_t b = {0};
+        vkc_batch_set(&b, "acme:star_order_url", order_url, 0);
+        vkc_batch_set(&b, "acme:star_cert_url", star_cert_url, 0);
+        vkc_batch_set(&b, "acme:star_end_epoch", end_s, 0);
+        vkc_batch_set(&b, "acme:star_allow_get", g_acme_star_ca_allow_get ? "1" : "0", 0);
+        pthread_mutex_lock(&g_vk_mutex);
+        int kept = vkc_batch_commit(&b, &vk, g_valkey_host, g_valkey_port, g_valkey_pass);
+        pthread_mutex_unlock(&g_vk_mutex);
+        vkc_batch_free(&b);
+        if (!kept) { /* unknown to the next refresh, it would renew for nobody */
+            dns_log(LOG_ERR, "[ACME-STAR] cannot store the order — canceling it\n");
+            OPENSSL_cleanse(key_pem, sizeof(key_pem));
+            acme_star_cancel(order_url);
+            return -1;
+        }
         dns_log(LOG_NOTICE, "[ACME-STAR] recurrent order established for %s: %s\n", g_acme_domain,
                 star_cert_url);
         int code2 = 0;
@@ -2049,6 +2169,8 @@ static int load_config(void) {
 }
 
 static int renewal_check(void) {
+    if (store_lost()) /* a new account and certificate would not be used by anyone */
+        return -1;
     int unreadable = load_config() < 0;
     unreadable |= cert_current_load() < 0;
     if (!g_acme_domain[0] && !g_est_server[0]) {
@@ -2175,7 +2297,7 @@ int main(int argc, char **argv) {
     if (sec_startup("certd", dns_log) != 0)
         return 1;
     valkey_env_load();
-    if (schema_gate() != 0)
+    if (store_open() != 0 || schema_gate() != 0)
         return 1;
     /* No thread exists yet; the tls-alpn-01 accept thread is created later
      * from this one and inherits the sandbox (and the kept capability). */

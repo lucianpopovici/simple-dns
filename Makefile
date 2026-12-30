@@ -151,7 +151,7 @@ VERSION_FLAGS := -DBUILD_VERSION='"$(GIT_SHA)"' -DBUILD_DATE='"$(BUILD_DATE)"'
 # Phony targets
 # =============================================================================
 .PHONY: all prod debug clean sign sign-openssl verify install uninstall \
-        check check-cds check-catalog check-scan-equivalence check-axfr-concurrency check-resolverd check-resolverd-cache check-resolverd-cache-race check-resolverd-pog check-resolverd-cookie check-dnssec check-dnssec-live check-dnssec-validate check-ent check-tcp-plain check-resolverd-stress check-resolverd-tsan check-client-identity check-xfr-tsig-required check-xfr-tsig-interop check-zone-serial check-record-cache check-secret-write check-dns-secret check-qlog-escape check-sandbox-threads check-resolverd-acl check-resolverd-proxy check-relay-pool check-apid-concurrency check-mdnsd-lookup check-dashboard-csrf check-sidecar-sandbox check-oob-reads check-dashboard-throttle check-dashboard-secrets check-notify-secondary check-reload-serial check-reload-tsan check-dnsd-serve-stale check-valkey-reconnect check-rrsig-signer check-dnssec-key-safety check-dnssec-reload-race check-axfr check-ixfr check-ixfr-wrap check-ixfr-client check-xfr-client check-xfr-refresh check-xfr-tsig check-dot-mtls check-ddns-acl check-ddns-sweeper check-notify check-ptr check-role check-sig0 check-update-auth check-srp check-forwarder check-lb check-lb-health check-wire check-conformance check-frag check-negttl check-svcb check-zonemd check-csync check-dnsxl check-rr-rotate check-enum check-enum-provision check-apid-auth check-classless-atomic check-rollover-txn check-txn-atomicity check-2317 check-zoneversion check-xot check-parent-notify check-error-reporting check-id-server check-ari check-acme-challenges check-caa check-star check-dns0x20 check-serve-stale check-aggressive-nsec check-ede check-ddr check-dns64 check-dp check-dso check-doq check-doq-behaviour check-eppd fuzz-wire fuzz-response fuzz-dnsd fuzz-tlv fuzz-doq fuzz-eppd gen-signing-key help ossl-sanity doqd-ossl-sanity apid-deps-sanity check-apid-http2 fuzz-apid-h2 check-policy fuzz-policy check-secret check-secret-live fuzz-secret policy-tools check-policy-store check-sync-policy check-policy-dnsd check-policy-resolverd check-policy-identity check-policy-geo bgp-tools check-bgp-asn check-asnfeedd fuzz-mrt check-doh3 fuzz-doh3 doh3d doh3d_debug doh3d-deps-sanity \
+        check check-cds check-catalog check-scan-equivalence check-axfr-concurrency check-resolverd check-resolverd-cache check-resolverd-cache-race check-resolverd-pog check-resolverd-cookie check-dnssec check-dnssec-live check-dnssec-validate check-ent check-tcp-plain check-resolverd-stress check-resolverd-tsan check-client-identity check-xfr-tsig-required check-xfr-tsig-interop check-zone-serial check-record-cache check-write-failure check-store-lost check-xfr-types check-notify-changes check-store-durable check-secret-write check-dns-secret check-qlog-escape check-sandbox-threads check-resolverd-acl check-resolverd-proxy check-relay-pool check-apid-concurrency check-mdnsd-lookup check-dashboard-csrf check-sidecar-sandbox check-oob-reads check-dashboard-throttle check-dashboard-secrets check-notify-secondary check-reload-serial check-reload-tsan check-dnsd-serve-stale check-valkey-reconnect check-rrsig-signer check-dnssec-key-safety check-dnssec-reload-race check-axfr check-ixfr check-ixfr-wrap check-ixfr-client check-xfr-client check-xfr-refresh check-xfr-tsig check-dot-mtls check-ddns-acl check-ddns-sweeper check-notify check-ptr check-role check-sig0 check-update-auth check-srp check-forwarder check-lb check-lb-health check-wire check-conformance check-frag check-negttl check-svcb check-zonemd check-csync check-dnsxl check-rr-rotate check-enum check-enum-provision check-apid-auth check-classless-atomic check-rollover-txn check-txn-atomicity check-2317 check-zoneversion check-xot check-parent-notify check-error-reporting check-id-server check-ari check-acme-challenges check-caa check-star check-dns0x20 check-serve-stale check-aggressive-nsec check-ede check-ddr check-dns64 check-dp check-dso check-doq check-doq-behaviour check-eppd fuzz-wire fuzz-response fuzz-dnsd fuzz-tlv fuzz-doq fuzz-eppd gen-signing-key help ossl-sanity doqd-ossl-sanity apid-deps-sanity check-apid-http2 fuzz-apid-h2 check-policy fuzz-policy check-secret check-secret-live fuzz-secret policy-tools check-policy-store check-sync-policy check-policy-dnsd check-policy-resolverd check-policy-identity check-policy-geo bgp-tools check-bgp-asn check-asnfeedd fuzz-mrt check-doh3 fuzz-doh3 doh3d doh3d_debug doh3d-deps-sanity \
         certd certd_debug mdnsd mdnsd_debug apid apid_debug resolverd resolverd_debug doqd doqd_debug eppd eppd_debug
 
 # Fail fast, with an actionable message, if the OpenSSL paths are wrong —
@@ -1010,6 +1010,36 @@ check-record-cache: $(RCACHE_BIN) tests/test_record_cache.py tests/dnssec_keys.p
 	@echo "  CHECK  dnsd's record cache never hides a change (own Valkey, dnspython)"
 	@python3 -c 'import dns.query' 2>/dev/null || { echo "  SKIP  python3 dnspython not installed"; exit $(if $(filter 1,$(CHECK_STRICT)),1,0); }; \
 	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_record_cache.py ./$(RCACHE_BIN)
+
+# Success is answered only for what is stored, whole (CSA-DATA-001). Own Valkey.
+check-write-failure: $(BIN_DEBUG) certd_debug apid_debug eppd_debug tests/test_write_failure.py tests/dnssec_keys.py
+	@echo "  CHECK  a change that Valkey refuses is answered as failed, and changes nothing (own Valkey, dnspython, h2)"
+	@python3 -c 'import dns.query, h2' 2>/dev/null || { echo "  SKIP  python3 dnspython/h2 not installed"; exit $(if $(filter 1,$(CHECK_STRICT)),1,0); }; \
+	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_write_failure.py .
+
+# An emptied Valkey is not an empty zone (CSA-KEY-002). Own Valkeys.
+check-store-lost: $(BIN_DEBUG) certd_debug apid_debug eppd_debug tests/test_store_lost.py tests/test_write_failure.py tests/dnssec_keys.py
+	@echo "  CHECK  Valkey loses its data: SERVFAIL, no denial, no new keys (own Valkey, dnspython, h2)"
+	@python3 -c 'import dns.query, h2' 2>/dev/null || { echo "  SKIP  python3 dnspython/h2 not installed"; exit $(if $(filter 1,$(CHECK_STRICT)),1,0); }; \
+	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_store_lost.py .
+
+# A secondary has every record, whole (CSA-PROTO-007). Own Valkeys, and BIND.
+check-xfr-types: $(BIN_DEBUG) tests/test_xfr_types.py tests/test_write_failure.py tests/dnssec_keys.py
+	@echo "  CHECK  every record type over AXFR and IXFR, from dnsd and BIND (own Valkey, dnspython, h2)"
+	@python3 -c 'import dns.query, h2' 2>/dev/null || { echo "  SKIP  python3 dnspython/h2 not installed"; exit $(if $(filter 1,$(CHECK_STRICT)),1,0); }; \
+	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_xfr_types.py .
+
+# Every change is notified, whoever makes it. Own Valkeys.
+check-notify-changes: $(BIN_DEBUG) apid_debug tests/test_notify_changes.py tests/test_write_failure.py tests/dnssec_keys.py
+	@echo "  CHECK  secondaries are notified of changes by UPDATE, apid, eppd and certd (own Valkey, dnspython, h2)"
+	@python3 -c 'import dns.query, h2' 2>/dev/null || { echo "  SKIP  python3 dnspython/h2 not installed"; exit $(if $(filter 1,$(CHECK_STRICT)),1,0); }; \
+	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_notify_changes.py .
+
+# Can Valkey lose the data (ADR-007 Add 1)? Own Valkeys; the dashboard part needs Flask.
+check-store-durable: $(BIN_DEBUG) tests/test_store_durable.py tests/dnssec_keys.py
+	@echo "  CHECK  dnsd and the dashboard say when Valkey can lose data; the README's settings do not (own Valkey, dnspython)"
+	@python3 -c 'import dns.query' 2>/dev/null || { echo "  SKIP  python3 dnspython not installed"; exit $(if $(filter 1,$(CHECK_STRICT)),1,0); }; \
+	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_store_durable.py .
 
 # Starts its own Valkey.
 check-zone-serial: $(BIN_DEBUG) tests/test_zone_serial.py tests/dnssec_keys.py
@@ -2295,6 +2325,10 @@ check-caa: certd_debug | ossl-sanity
 	 ASAN_OPTIONS=detect_leaks=0 ./certd_debug --once >/tmp/certd_caa_deny.log 2>&1; DENY_RC=$$?;    \
 	 $$VC set zone:caatest.local:CAA:caatest.local "3600|0|issue|127.0.0.1" >/dev/null;              \
 	 ASAN_OPTIONS=detect_leaks=0 ./certd_debug --once >/tmp/certd_caa_allow.log 2>&1;                \
+	 $$VC set zone:caatest.local:CAA:caatest.local '3600|\#|0005696f6465666d61696c746f3a7840782e746573743b|0005697373756563612e6578616d706c65' >/dev/null; \
+	 ASAN_OPTIONS=detect_leaks=0 ./certd_debug --once >/tmp/certd_caa_rawdeny.log 2>&1;             \
+	 $$VC set zone:caatest.local:CAA:caatest.local '3600|\#|0005697373756563612e6578616d706c65|000569737375653132372e302e302e31' >/dev/null; \
+	 ASAN_OPTIONS=detect_leaks=0 ./certd_debug --once >/tmp/certd_caa_raw.log 2>&1;                 \
 	 $$VC del zone:caatest.local:CAA:caatest.local >/dev/null;                                       \
 	 ASAN_OPTIONS=detect_leaks=0 ./certd_debug --once >/tmp/certd_caa_none.log 2>&1;                 \
 	 if [ -n "$$SAVE_ZN" ]; then $$VC set config:zone_name "$$SAVE_ZN" >/dev/null; else $$VC del config:zone_name >/dev/null; fi; \
@@ -2307,6 +2341,8 @@ check-caa: certd_debug | ossl-sanity
 	 grep -q "does not authorize" /tmp/certd_caa_allow.log && { echo "  FAIL  matching CAA issue value was refused"; cat /tmp/certd_caa_allow.log; exit 1; }; \
 	 grep -q "Directory failed" /tmp/certd_caa_allow.log || { echo "  FAIL  matching CAA case did not proceed to attempt the CA"; cat /tmp/certd_caa_allow.log; exit 1; }; \
 	 grep -q "does not authorize" /tmp/certd_caa_none.log && { echo "  FAIL  absent CAA was refused (should default-allow)"; cat /tmp/certd_caa_none.log; exit 1; }; \
+	 grep -q "does not authorize" /tmp/certd_caa_rawdeny.log || { echo "  FAIL  several CAA records, none for this CA: not refused"; cat /tmp/certd_caa_rawdeny.log; exit 1; }; \
+	 grep -q "Directory failed" /tmp/certd_caa_raw.log || { echo "  FAIL  several CAA records, one for this CA: refused"; cat /tmp/certd_caa_raw.log; exit 1; }; \
 	 grep -q "Directory failed" /tmp/certd_caa_none.log || { echo "  FAIL  no-CAA case did not proceed to attempt the CA"; cat /tmp/certd_caa_none.log; exit 1; }; \
 	 echo "  OK  mismatched CAA issue refuses (climbed to the zone apex); matching issue and absent CAA both proceed"
 
@@ -4322,6 +4358,11 @@ help:
 	@echo "  make check-secret-live  Sealed secrets in every daemon (own Valkey)"
 	@echo "  make check-dns-secret  tools/dns-secret with a running dnsd (own Valkey)"
 	@echo "  make check-secret-write  Secrets written sealed on schema 2.x (own Valkey)"
+	@echo "  make check-write-failure  A change that is not stored is answered as failed (own Valkey)"
+	@echo "  make check-store-lost  Valkey loses its data: SERVFAIL, no denial, no new keys (own Valkey)"
+	@echo "  make check-xfr-types  Every record type over AXFR and IXFR, from dnsd and BIND (own Valkey)"
+	@echo "  make check-notify-changes  Every change is notified, whoever makes it (own Valkey)"
+	@echo "  make check-store-durable  dnsd says when Valkey can lose data (own Valkey)"
 	@echo "  make check-record-cache  Record cache: no command when warm, no change hidden (own Valkey)"
 	@echo "  make check-zone-serial  Serials move forward; empty secondaries load (own Valkey)"
 	@echo "  make check-xfr-tsig-interop  Signed transfers with dnspython, dig, BIND, Knot, NSD (own Valkey)"

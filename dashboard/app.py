@@ -340,16 +340,35 @@ def vk_is_set(key: str) -> bool:
         return False
 
 
+def durability(info: dict) -> list[str]:
+    """Why Valkey can lose data, as dnsd judges it (store_durable_check)."""
+    out = []
+    if str(info.get("aof_enabled")) != "1":
+        out.append("AOF is off (appendonly no)")
+    if info.get("aof_last_write_status", "ok") != "ok":
+        out.append("the last AOF write failed")
+    if info.get("rdb_last_bgsave_status", "ok") != "ok":
+        out.append("the last RDB save failed")
+    if str(info.get("maxmemory", "0")) != "0" and info.get("maxmemory_policy") != "noeviction":
+        out.append("records are deleted when memory is full (maxmemory-policy)")
+    return out
+
+
 def valkey_status() -> dict:
     try:
-        info = vk.info()
+        dbsize = vk.dbsize()
+        try:
+            info = vk.info()
+        except ValkeyError:  # refused by an ACL
+            info = {}
         return {
             "connected": True,
             "version":   info.get("valkey_version") or info.get("redis_version", "?"),
             "used_memory_human": info.get("used_memory_human", "?"),
             "connected_clients": info.get("connected_clients", "?"),
             "uptime_in_seconds": info.get("uptime_in_seconds", "?"),
-            "dbsize": vk.dbsize(),
+            "dbsize": dbsize,
+            "risks": durability(info) if info else ["unknown, INFO is refused"],
         }
     except Exception as e:
         return {"connected": False, "error": str(e)}
@@ -1280,6 +1299,9 @@ DASHBOARD_TMPL = r"""
           <tr><td class="dim">Clients</td><td class="name">{{ vk_status.connected_clients }}</td></tr>
           <tr><td class="dim">Uptime</td><td class="name">{{ (vk_status.uptime_in_seconds|int // 3600) }}h {{ ((vk_status.uptime_in_seconds|int % 3600) // 60) }}m</td></tr>
           <tr><td class="dim">Total Keys</td><td class="name">{{ vk_status.dbsize }}</td></tr>
+          <tr><td class="dim">Keeps data over a restart</td><td class="name" id="durable">
+            {%- if vk_status.risks %}<span style="color:var(--red)">not certain</span>: {{ vk_status.risks | join("; ") }}
+            {%- else %}yes{% endif %}</td></tr>
           <tr><td class="dim">Zone Records</td><td class="name">{{ zone_count }}</td></tr>
           <tr><td class="dim">DDNS Records</td><td class="name">{{ ddns_count }}</td></tr>
           <tr><td class="dim">mDNS Records</td><td class="name">{{ mdns_count }}</td></tr>
