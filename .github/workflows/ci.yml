@@ -695,6 +695,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: make check-backup CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
+      - name: DNSSEC keys on the secondaries (ADR-007 Add 4)
+        if: ${{ !cancelled() }}
+        run: make check-key-sync CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
       - name: dns-secret — encrypt, rotate, go back
         if: ${{ !cancelled() }}
         run: make check-dns-secret CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB

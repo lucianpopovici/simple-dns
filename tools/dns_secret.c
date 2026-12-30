@@ -5,6 +5,7 @@
  * No secret is ever taken from or shown in an argument.
  * Exit status: 0 done, 1 not done or a problem found, 2 usage. */
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,21 +47,26 @@ static struct {
 static char g_plain[VKC_BUF], g_box[VKC_BUF], g_again[VKC_BUF];
 
 static void usage(void) {
-    fputs("usage: dns-secret keygen CLASS [KEYID]   print a line for a key file\n"
-          "       dns-secret status                 list the secrets, never a value\n"
-          "       dns-secret check                  the same, and is each DNSSEC key a key? With\n"
-          "                                         algorithm, key tag and SHA-256 DS digest\n"
-          "       dns-secret enable [--force]       encrypt everything; older daemons then stop\n"
-          "       dns-secret reseal [--force] [CLASS]\n"
-          "                                         encrypt again with the first key of the class\n"
-          "       dns-secret set NAME               store the value read from standard input\n"
-          "       dns-secret get NAME               print a shared secret (not a private key)\n"
-          "       dns-secret disable [--force] [--yes]\n"
-          "                                         back to plaintext, before a downgrade\n"
-          "Classes: dnssec tls acme auth token.\n"
-          "DNS_SECRETS_FILE names the key file; DNS_VALKEY_HOST, _PORT and _PASSWORD the server.\n"
-          "--force goes on although a connected client could not cope.\n",
-          stderr);
+    fputs(
+        "usage: dns-secret keygen CLASS [KEYID]   print a line for a key file\n"
+        "       dns-secret status                 list the secrets, never a value\n"
+        "       dns-secret check                  the same, and is each DNSSEC key a key? With\n"
+        "                                         algorithm, key tag and SHA-256 DS digest\n"
+        "       dns-secret enable [--force]       encrypt everything; older daemons then stop\n"
+        "       dns-secret reseal [--force] [CLASS]\n"
+        "                                         encrypt again with the first key of the class\n"
+        "       dns-secret set NAME               store the value read from standard input\n"
+        "       dns-secret get NAME               print a shared secret (not a private key)\n"
+        "       dns-secret disable [--force] [--yes]\n"
+        "                                         back to plaintext, before a downgrade\n"
+        "       dns-secret copy [--plain] SECONDARY...\n"
+        "                                         give it the DNSSEC keys of the zones it serves\n"
+        "SECONDARY: HOST[:PORT] of its Valkey, and ,HOST:PORT of its DNS if not HOST:53.\n"
+        "DNS_VALKEY_PEER_PASSWORD is the password there, if it is another one.\n"
+        "Classes: dnssec tls acme auth token.\n"
+        "DNS_SECRETS_FILE names the key file; DNS_VALKEY_HOST, _PORT and _PASSWORD the server.\n"
+        "--force goes on although a connected client could not cope.\n",
+        stderr);
     exit(2);
 }
 
@@ -490,12 +496,13 @@ static int keygen(const char *cls, const char *kid) {
     return 0;
 }
 
-/* The key in g_plain, stored under `name`: its algorithm, key tag and SHA-256 DS digest. */
-static int key_facts(const char *name, int *alg, unsigned *tag, char ds[65]) {
+/* The key in g_plain, stored under `name`: its DNSKEY rdata (returns the length, 0 = not a
+ * usable key), algorithm, key tag and SHA-256 DS digest. */
+static int key_facts(const char *name, uint8_t rd[68], int *alg, unsigned *tag, char ds[65]) {
     BIO *b = BIO_new_mem_buf(g_plain, -1);
     EVP_PKEY *k = b ? PEM_read_bio_PrivateKey(b, NULL, NULL, NULL) : NULL;
     BIO_free(b);
-    uint8_t rd[4 + 65], buf[256 + sizeof(rd)], md[32];
+    uint8_t buf[256 + 68], md[32];
     size_t n = 0;
     int ok = 0;
     if (k && EVP_PKEY_base_id(k) == EVP_PKEY_ED25519) {
@@ -533,7 +540,7 @@ static int key_facts(const char *name, int *alg, unsigned *tag, char ds[65]) {
         for (int i = 0; i < 32; i++)
             snprintf(ds + 2 * i, 3, "%02x", md[i]);
     }
-    return 1;
+    return (int) n + 4;
 }
 
 /* NAME CLASS STATE [KEYID [note]], tab-separated: the dashboard reads this. With `keys`, a
@@ -550,9 +557,10 @@ static int status(int keys) {
         int alg = 0;
         unsigned tag = 0;
         char ds[65] = "";
+        uint8_t rd[68];
         int facts =
             keys && sec_class_of(l.name[i]) == SEC_DNSSEC && (st == V_PLAIN || st == V_SEALED);
-        if (facts && !key_facts(l.name[i], &alg, &tag, ds)) {
+        if (facts && !key_facts(l.name[i], rd, &alg, &tag, ds)) {
             st = V_BAD;
             why = "not a private key that dnsd can sign with";
         }
@@ -799,12 +807,323 @@ static int show(const char *name) {
     return fflush(stdout) != 0;
 }
 
+/* ── copy: the DNSSEC keys to the secondaries (CLAUDE-ha-dr.md, Add 4) ────── */
+
+/* What dnsd keeps for a zone under dnssec:<zone>:. The first eight are private keys. */
+static const char *const g_members[] = {"ksk",
+                                        "ksk_ed25519",
+                                        "zsk",
+                                        "zsk_ed25519",
+                                        "ksk_next",
+                                        "ksk_ed25519_next",
+                                        "zsk_next",
+                                        "zsk_ed25519_next",
+                                        "ksk_rollover",
+                                        "zsk_rollover",
+                                        "ksk_created",
+                                        "zsk_created",
+                                        "ksk_rollover_seen",
+                                        "zsk_rollover_seen"};
+enum { NKEYS = 8, NMEMBERS = sizeof(g_members) / sizeof(g_members[0]), ZSK_ROLLOVER = 9 };
+
+typedef struct {
+    char *val[NMEMBERS]; /* NULL = absent */
+} zkeys_t;
+
+static void zkeys_free(zkeys_t *z) {
+    for (int i = 0; i < NMEMBERS; i++)
+        if (z->val[i]) {
+            OPENSSL_cleanse(z->val[i], strlen(z->val[i]));
+            free(z->val[i]);
+        }
+    memset(z, 0, sizeof(*z));
+}
+
+/* All of a zone's keys as they are at one moment. 0, or -1. */
+static int zkeys_read(vkc_conn_t *c, const char *zone, zkeys_t *z) {
+    static vkc_reply_t out[NMEMBERS];
+    vkc_txn_t t;
+    int rc = 0;
+    memset(z, 0, sizeof(*z));
+    vkc_txn_begin(&t, c);
+    for (int i = 0; i < NMEMBERS; i++) {
+        char k[360];
+        snprintf(k, sizeof(k), "dnssec:%.255s:%s", zone, g_members[i]);
+        vkc_txn_queue(&t, 2, "GET", k);
+    }
+    if (vkc_txn_commit(&t, out) != NMEMBERS)
+        return -1;
+    for (int i = 0; i < NMEMBERS; i++) {
+        if ((out[i].type != 2 && out[i].type != 4) || strlen(out[i].str) >= VKC_BUF - 1)
+            rc = -1;
+        else if (out[i].type == 2 && out[i].str[0] && !(z->val[i] = strdup(out[i].str)))
+            die("out of memory");
+    }
+    OPENSSL_cleanse(out, sizeof(out));
+    if (rc < 0)
+        zkeys_free(z);
+    return rc;
+}
+
+static int same_text(const char *a, const char *b) {
+    return a == b || (a && b && strcmp(a, b) == 0);
+}
+
+/* The public side of `z`, as a server that has it publishes it. 0, or -1 (reported). */
+static int zkeys_public(const char *zone, const zkeys_t *z, dns_keyset_t *ks) {
+    int commit = z->val[ZSK_ROLLOVER] && strncmp(z->val[ZSK_ROLLOVER], "commit", 6) == 0;
+    memset(ks, 0, sizeof(*ks));
+    for (int i = 0; i < NKEYS; i++) {
+        char name[360], ds[65];
+        int alg;
+        unsigned tag;
+        if (!z->val[i])
+            continue;
+        snprintf(name, sizeof(name), "dnssec:%.255s:%s", zone, g_members[i]);
+        int rc = SEC_OK, n = 0;
+        if (strncmp(z->val[i], "enc:", 4) == 0)
+            rc = sec_open(name, z->val[i], g_plain, sizeof(g_plain));
+        else
+            snprintf(g_plain, sizeof(g_plain), "%s", z->val[i]);
+        if (rc == SEC_OK)
+            n = key_facts(name, ks->key[ks->nkey], &alg, &tag, ds);
+        OPENSSL_cleanse(g_plain, sizeof(g_plain));
+        if (!n) {
+            fprintf(stderr, "dns-secret: %s: %s\n", name,
+                    rc == SEC_OK ? "not a private key" : sec_strerror(rc));
+            return -1;
+        }
+        ks->len[ks->nkey++] = n;
+        if (i == (commit ? 6 : 2) || i == (commit ? 7 : 3))
+            ks->sig[ks->nsig++] = (uint16_t) tag;
+    }
+    return 0;
+}
+
+static int peer_get(vkc_conn_t *c, const char *key, char *out, int outsz) {
+    static vkc_reply_t r;
+    out[0] = 0;
+    if (vkc_cmd(c, &r, 2, "GET", key) < 0 || (r.type != 2 && r.type != 4))
+        return -1;
+    if (r.type == 2)
+        safe_strcpy(out, r.str, outsz);
+    return r.type == 2;
+}
+
+/* "HOST", "HOST:PORT", "[IPv6]:PORT" or a bare IPv6 address */
+static void host_port(const char *s, char *host, size_t hostsz, int *port) {
+    const char *end = strchr(s, ']'), *colon = strrchr(s, ':');
+    if (s[0] == '[' && end) {
+        snprintf(host, hostsz, "%.*s", (int) (end - s - 1), s + 1);
+        if (end[1] == ':')
+            *port = atoi(end + 2);
+    } else if (colon && strchr(s, ':') == colon) {
+        snprintf(host, hostsz, "%.*s", (int) (colon - s), s);
+        *port = atoi(colon + 1);
+    } else {
+        snprintf(host, hostsz, "%s", s);
+    }
+}
+
+static int numeric(const char *host, char ip[INET6_ADDRSTRLEN], int *loopback) {
+    struct addrinfo hint = {.ai_socktype = SOCK_STREAM}, *a = NULL;
+    if (getaddrinfo(host, NULL, &hint, &a) != 0 || !a)
+        return -1;
+    if (a->ai_family == AF_INET6) {
+        const struct in6_addr *x = &((struct sockaddr_in6 *) (void *) a->ai_addr)->sin6_addr;
+        *loopback = IN6_IS_ADDR_LOOPBACK(x);
+        inet_ntop(AF_INET6, x, ip, INET6_ADDRSTRLEN);
+    } else {
+        const struct in_addr *x = &((struct sockaddr_in *) (void *) a->ai_addr)->sin_addr;
+        *loopback = ntohl(x->s_addr) >> 24 == 127;
+        inet_ntop(AF_INET, x, ip, INET6_ADDRSTRLEN);
+    }
+    freeaddrinfo(a);
+    return 0;
+}
+
+/* Does the server at `c` serve this zone? */
+static int peer_serves(vkc_conn_t *c, const char *zone) {
+    static char v[4096];
+    static const char *const by[][2] = {{"zone_table:", ""},
+                                        {"xfr:", ":serial"},
+                                        {"config:zone:", ":serial"}};
+    if (peer_get(c, "config:zone_name", v, sizeof(v)) == 1 && strcasecmp(v, zone) == 0)
+        return 1;
+    for (size_t i = 0; i < sizeof(by) / sizeof(by[0]); i++) {
+        char k[320];
+        snprintf(k, sizeof(k), "%s%.255s%s", by[i][0], zone, by[i][1]);
+        if (peer_get(c, k, v, sizeof(v)) == 1)
+            return 1;
+    }
+    return 0;
+}
+
+/* One zone to one secondary: 1 = changed, 0 = had it, -1 = failed (reported). */
+static int copy_zone(vkc_conn_t *c, const char *peer, const char *zone, const zkeys_t *z) {
+    static vkc_reply_t out[NMEMBERS];
+    zkeys_t there;
+    if (zkeys_read(c, zone, &there) < 0) {
+        fprintf(stderr, "dns-secret: %s: %s: its keys cannot be read\n", peer, zone);
+        return -1;
+    }
+    int diff = 0, forked = there.val[0] && z->val[0] && !same_text(there.val[0], z->val[0]);
+    for (int i = 0; i < NMEMBERS; i++)
+        diff |= !same_text(there.val[i], z->val[i]);
+    zkeys_free(&there);
+    if (!diff)
+        return 0;
+    vkc_txn_t t; /* all or nothing: a phase without its keys would be a broken zone */
+    vkc_txn_begin(&t, c);
+    for (int i = 0; i < NMEMBERS; i++) {
+        char k[360];
+        snprintf(k, sizeof(k), "dnssec:%.255s:%s", zone, g_members[i]);
+        if (z->val[i])
+            vkc_txn_queue(&t, 3, "SET", k, z->val[i]);
+        else
+            vkc_txn_queue(&t, 2, "DEL", k);
+    }
+    int ok = vkc_txn_commit(&t, out) == NMEMBERS;
+    for (int i = 0; ok && i < NMEMBERS; i++)
+        ok = out[i].type != 1;
+    if (!ok) {
+        fprintf(stderr, "dns-secret: %s: %s: Valkey there did not store the keys\n", peer, zone);
+        return -1;
+    }
+    printf("%s: %s: keys copied%s\n", peer, zone, forked ? " (it had another KSK)" : "");
+    return 1;
+}
+
+/* Does its dnsd use them? It reads them again on the change; give it a few seconds. */
+static int copy_works(const char *peer, const char *ip, int port, const char *zone,
+                      const dns_keyset_t *want) {
+    dns_keyset_t got;
+    int rc = -1, same = 0;
+    for (int i = 0; i < 10; i++) {
+        rc = dns_served_keys(ip, port, zone, &got);
+        if (rc == 0 && (same = dns_keyset_same(want, &got)) == 1)
+            return 1;
+        usleep(500000);
+    }
+    fprintf(stderr, "dns-secret: %s: %s: the DNS server at %s port %d %s\n", peer, zone, ip, port,
+            rc < 0          ? "does not answer for it"
+            : got.nkey == 0 ? "has no keys: does its dnsd have the dnssec key (DNS_SECRETS_FILE)?"
+            : same < 0      ? "signs with another key"
+                            : "publishes other keys");
+    return 0;
+}
+
+static int copy_to(const char *arg, const names_t *zones, int plain) {
+    char vhost[256], dhost[256], ip[INET6_ADDRSTRLEN], v[128], mine[128];
+    char peer[300];
+    int vport = 6379, dport = 53, loop = 0, bad = 0, served = 0;
+    snprintf(peer, sizeof(peer), "%s", arg);
+    char *dns = strchr(peer, ',');
+    if (dns)
+        *dns++ = 0;
+    host_port(peer, vhost, sizeof(vhost), &vport);
+    snprintf(dhost, sizeof(dhost), "%s", vhost);
+    if (dns)
+        host_port(dns, dhost, sizeof(dhost), &dport);
+    const char *pw = getenv("DNS_VALKEY_PEER_PASSWORD");
+    static vkc_conn_t c;
+    c.fd = -1;
+    if (numeric(vhost, ip, &loop) < 0 || vkc_connect_to(&c, vhost, vport, pw ? pw : g.pass) < 0) {
+        fprintf(stderr, "dns-secret: %s: cannot connect to its Valkey\n", peer);
+        return 1;
+    }
+    const char *no = NULL;
+    int major = 0;
+    if (peer_get(&c, "config:zone_role", v, sizeof(v)) < 0 || strcasecmp(v, "secondary") != 0)
+        no = "it is not a secondary (config:zone_role): its keys are its own";
+    else if (peer_get(&c, "store:id", v, sizeof(v)) == 1 &&
+             peer_get(&g.c, "store:id", mine, sizeof(mine)) == 1 && strcmp(v, mine) == 0)
+        no = "it has the same store:id as the source";
+    else if (peer_get(&c, "schema:version", v, sizeof(v)) == 1)
+        major = atoi(v);
+    for (int i = 0; !no && i < zones->n; i++) {
+        zkeys_t z;
+        dns_keyset_t want;
+        if (!peer_serves(&c, zones->name[i]))
+            continue;
+        served++;
+        if (zkeys_read(&g.c, zones->name[i], &z) < 0)
+            die("lost the connection to Valkey; run the command again");
+        int sealed = 1;
+        for (int k = 0; k < NKEYS; k++)
+            sealed &= !z.val[k] || strncmp(z.val[k], "enc:", 4) == 0;
+        if (sealed && major < SCHEMA_MAJOR_SEALED)
+            no = "the keys are encrypted here, but encryption is off there: give its daemons the "
+                 "same key files and run dns-secret enable there";
+        else if (!sealed && major >= SCHEMA_MAJOR_SEALED)
+            no =
+                "encryption is on there, but the keys are in plaintext here: run dns-secret enable "
+                "here";
+        else if (!sealed && !loop && !plain)
+            no = "the private keys would cross the network in plaintext: run dns-secret enable on "
+                 "both sides, or allow it with --plain (inside a VPN)";
+        else if (!z.val[0] || !z.val[1] || !z.val[2] || !z.val[3]) {
+            fprintf(stderr, "dns-secret: %s: a key is missing here; not copied\n", zones->name[i]);
+            bad++;
+        } else if (zkeys_public(zones->name[i], &z, &want) < 0) {
+            bad++;
+        } else if (copy_zone(&c, peer, zones->name[i], &z) < 0 || numeric(dhost, ip, &loop) < 0 ||
+                   !copy_works(peer, ip, dport, zones->name[i], &want)) {
+            bad++;
+        }
+        zkeys_free(&z);
+    }
+    vkc_drop(&c);
+    if (no || !served) {
+        fprintf(stderr, "dns-secret: %s: nothing copied: %s\n", peer,
+                no ? no : "it serves none of the zones that have keys here");
+        return 1;
+    }
+    return bad != 0;
+}
+
+static int copy(int n, char **peer, int plain) {
+    char v[64];
+    int bad = 0, minor;
+    schema(&minor);
+    if (peer_get(&g.c, "store:id", v, sizeof(v)) != 1)
+        die("this Valkey has no store:id: it is empty, or has lost its data. Nothing copied");
+    if (peer_get(&g.c, "config:zone_role", v, sizeof(v)) == 1 && strcasecmp(v, "secondary") == 0)
+        die("this is a secondary: run it where the keys are made, on the primary");
+    names_t all = all_secrets(), zones = {0};
+    for (int i = 0; i < all.n; i++) { /* dnssec:<zone>:ksk; dnssec:ksk is from older releases */
+        size_t len = strlen(all.name[i]);
+        if (strncmp(all.name[i], "dnssec:", 7) != 0 || len < 12 ||
+            strcmp(all.name[i] + len - 4, ":ksk") != 0)
+            continue;
+        all.name[i][len - 4] = 0;
+        add_name(&zones, all.name[i] + 7);
+    }
+    if (!zones.n)
+        die("no zone has keys here");
+    for (int i = 0; i < n; i++) {
+        bad += copy_to(peer[i], &zones, plain);
+        fflush(stdout);
+    }
+    free_names(&all);
+    free_names(&zones);
+    return bad != 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2)
         usage();
     const char *cmd = argv[1], *arg[2] = {NULL, NULL};
-    int force = 0, yes = 0, n = 0;
-    for (int i = 2; i < argc; i++) {
+    int force = 0, yes = 0, n = 0, is_copy = strcmp(cmd, "copy") == 0, plain = 0;
+    if (is_copy) {
+        plain = argc > 2 && strcmp(argv[2], "--plain") == 0;
+        for (int i = 2 + plain; i < argc; i++)
+            if (argv[i][0] == '-')
+                usage();
+        if (argc == 2 + plain)
+            usage();
+    }
+    for (int i = 2; i < argc && !is_copy; i++) {
         if (strcmp(argv[i], "--force") == 0)
             force = 1;
         else if (strcmp(argv[i], "--yes") == 0)
@@ -823,7 +1142,7 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "keygen") && n >= 1)
         return keygen(arg[0], arg[1]);
     if (!(((is_enable || is_disable || is_status || is_check) && n == 0) || (is_reseal && n <= 1) ||
-          ((is_set || is_get) && n == 1)))
+          is_copy || ((is_set || is_get) && n == 1)))
         usage();
     sec_class_t only = is_reseal && n ? sec_class_by_name(arg[0]) : SEC_NONE;
     if (is_reseal && n && only == SEC_NONE)
@@ -846,6 +1165,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "dns-secret: cannot connect to Valkey at %s:%d\n", g.host, g.port);
         return 1;
     }
+    if (is_copy)
+        return copy(argc - 2 - plain, argv + 2 + plain, plain);
     return is_enable    ? enable(force)
            : is_reseal  ? reseal(only, force)
            : is_disable ? disable(force, yes)

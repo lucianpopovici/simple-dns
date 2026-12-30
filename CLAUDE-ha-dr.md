@@ -12,7 +12,7 @@ Fixes 1–3 do not depend on them.**
 | Add 1 | Valkey configuration for durability, and a check of it | docs, dashboard, dnsd | **Done** 2026-12-30 (`make check-store-durable`) |
 | Add 2 | `tools/dns-backup`: take, check, restore | tools, dnsd, dashboard | **Done** 2026-12-30 (`make check-backup`) |
 | Add 3 | A zone serial never goes back | dnsd | **Done** 2026-12-30 (`make check-zone-serial`) |
-| Add 4 | DNSSEC keys reach the secondaries | tools | Specced |
+| Add 4 | DNSSEC keys reach the secondaries | tools | **Done** 2026-12-30 (`make check-key-sync`) |
 | Add 5 | Failover: Sentinel support in the shared client | libdnswire, dashboard, tools | Specced |
 | Add 6 | Runbook and drill | README, `make check-dr` | Specced |
 
@@ -275,7 +275,8 @@ over AXFR and IXFR; TXT of 255, 256 and 3700 bytes; a BIND primary as well.
 - The primary was at fault too: values were cut at 511 bytes, a PTR or SRP change was
   missing from an IXFR (it now falls back to AXFR), and a transfer during which Valkey
   failed looked complete (it is now broken off).
-- ZONEMD is not copied: it covers the DNSKEYs, and those are the secondary's own (Add 4).
+- ZONEMD is not copied: it covers the DNSKEYs, and the secondary may not have the same ones at
+  that moment (Add 4).
 - One record can have 4096 bytes of rdata, an RRset about 4 KB (8 KB of hex). An answer
   still has to fit in 4096 bytes, so a signed TXT ends at about 3800. An RRset that is too
   long is left out, logged and counted; the rest of the zone is transferred.
@@ -436,6 +437,20 @@ asks the peer's `dnsd` for its DNSKEY tags and compares.
 **Acceptance** — `make check-key-sync`: a ZSK and a KSK rollover with two servers and
 short timers; a validator that alternates between them never sees a bogus answer; with one
 peer unreachable the rollover waits.
+
+**As implemented**, where it differs:
+
+- `dns-secret copy SECONDARY…`, not a tool of its own: the code that opens a sealed key and
+  knows its public side is there. It refuses a target that is not a secondary, a source
+  without `store:id`, and an incomplete or damaged set of keys.
+- A look at the DNSKEY RRset is not enough: it is the same in the publish and the commit
+  phase. `dnsd` also compares the key tags that sign the SOA. The question goes over TCP
+  (`dns_served_keys()` in `libdnswire`, used by both).
+- The hold time counts from when all of them had the keys, not from the start of the phase.
+  That is kept in memory: a restart makes a phase longer, never shorter.
+- A secondary with the keys went on with the rollover by itself, since the engine ran on it
+  too. It no longer does.
+- Without keys a secondary answers unsigned (it never makes its own).
 
 ---
 

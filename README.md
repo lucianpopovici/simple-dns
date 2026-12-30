@@ -427,6 +427,7 @@ The full schema is in the `dns_server.c` header comment; the most-edited keys:
 | `config:zsk_validity` (or `config:zone:<zone>:zsk_validity`) | ZSK lifetime in seconds; `dnsd` auto-starts a rollover when the active ZSK is older. `0`/unset = no automatic rollover. |
 | `config:zone:<zone>:zsk_rollover_request` | Manual trigger: set to a fresh value (e.g. an epoch) to start a ZSK rollover for that zone now. Edge-triggered. |
 | `config:rollover_publish_hold` / `config:rollover_commit_hold` | Hold times (seconds) for the publish and commit phases (defaults 3600 each; per-zone overridable via `config:zone:<zone>:*`). Size publish ≥ DNSKEY TTL and commit ≥ max record TTL. |
+| `config:roll_wait_peers` (or `config:zone:<zone>:roll_wait_peers`) | `1` (default): a rollover goes on only when every NOTIFY target has the same DNSSEC keys. `0` = do not look. |
 | `config:ksk_validity` (or `config:zone:<zone>:ksk_validity`) | KSK lifetime in seconds; `dnsd` auto-starts a Double-Signature KSK rollover (RFC 6781 §4.1.2) when the active KSK is older. `0`/unset = no automatic rollover. |
 | `config:zone:<zone>:ksk_rollover_request` | Manual trigger to start a KSK rollover for that zone now (edge-triggered). Not started while a ZSK rollover is mid-flight. |
 | `config:ksk_publish_hold` / `config:ksk_commit_hold` | KSK hold times (seconds, defaults 3600; per-zone overridable). `ksk_publish_hold` covers the parent publishing DS(new) + propagation (advance early once you've confirmed the parent has DS(new)); `ksk_commit_hold` covers the old DS expiring from caches. |
@@ -464,7 +465,7 @@ owning zone in the key:
   first transfer has completed, the zone is answered with SERVFAIL
 * A secondary keeps every record type that `dnsd` serves. Others (HINFO, RP, ...) are
   logged and counted in `/metrics` (`dns_xfr_skipped_records`). ZONEMD is not copied: a
-  secondary signs with its own keys, so it computes its own (`config:zonemd`). A value of
+  secondary computes its own (`config:zonemd`). A value of
   the form `ttl|\#|<hex>|...` is rdata in hex, for what the ordinary form cannot hold
 * Per-zone DNSSEC keys: `dnssec:<zone>:{zsk,zsk_ed25519,ksk,ksk_ed25519}`
 * Per-zone ZSK-rollover state (written by `dnsd`): `dnssec:<zone>:zsk_created`
@@ -553,6 +554,36 @@ dig @127.0.0.1 -p 5353 example.local AXFR -y "hmac-sha256:tsig-key:$KEY_B64"
 ```
 
 AXFR over DoT works on `:8853` for encrypted transfers.
+
+### Signed zones on secondaries
+
+`dnsd` signs when it answers, and a zone transfer carries no signatures. **A secondary
+needs the primary's DNSSEC keys. Without them it answers unsigned, and validating
+resolvers reject that if the zone has a DS.** A secondary that cannot sign with the same
+keys (a hosting service, BIND or Knot as set up by default) can serve only unsigned zones.
+
+`dns-secret copy` gives the keys to the secondaries that run `dnsd`. Run it on the primary,
+every minute:
+
+1. Encrypt the keys on the primary and on each secondary, with the same `dnssec` key (see
+   "Encrypting private keys"). Otherwise it refuses to send them over a network
+   (`--plain` allows it, for a VPN).
+2. The primary must reach each secondary's Valkey, and its DNS port over TCP.
+3. Copy `tools/dns-secret` to `/usr/local/bin` and `tools/systemd/dns-key-copy.*` to
+   `/etc/systemd/system`, list the secondaries in `/etc/simple-dns/key-copy.env`, mode
+   0600, and enable `dns-key-copy.timer`:
+
+   ```
+   SECONDARIES=192.0.2.2 192.0.2.3:6379,192.0.2.3:53
+   DNS_SECRETS_FILE=/etc/simple-dns/dnssec.keys
+   ```
+
+It also asks each secondary over DNS whether it uses the keys, and fails if not.
+
+A rollover waits until every NOTIFY target publishes the same keys and signs with the same
+ones; each phase then lasts its full time. While it waits, `dnsd` logs which server is
+behind, and `/metrics` has `dns_rollover_waiting_servers`. If a NOTIFY target is not a
+server of the zone, or never signs, set `config:zone:<zone>:roll_wait_peers` to `0`.
 
 ### Certificates
 

@@ -516,6 +516,13 @@ typedef struct {
      * timer); xfr_next_check = epoch the refresh thread should next pull. */
     time_t xfr_last_ok;
     time_t xfr_next_check;
+    /* A rollover goes on only when every server of the zone has the same keys */
+    struct {
+        int phase;            /* the one that this is about */
+        time_t ok_since;      /* all of them, without a break; 0 = not now */
+        time_t told;          /* when it was logged last */
+    } peers[2];               /* ZSK, KSK */
+    atomic_int peers_waiting; /* how many do not, for /metrics */
     atomic_int serial_behind; /* the counter in Valkey went back: serial_repair() */
     /* 1<<32 | the serial that the secondaries were last notified of; 0 = none yet */
     _Atomic uint64_t notify_serial;
@@ -5536,6 +5543,100 @@ static void ksk_rollover_finish(zone_entry_t *z) {
 }
 
 /* Drive each zone's rollover state machine one step (time- and request-based). */
+/* The keys that this server publishes for a zone, and those that sign its records. */
+static void own_keyset(const zone_keys_t *k, dns_keyset_t *ks) {
+    int commit = k->roll_phase == ROLL_COMMIT, roll = k->roll_phase != ROLL_NONE;
+    int kroll = k->ksk_roll_phase != KROLL_NONE;
+    const struct {
+        EVP_PKEY *key;
+        int alg, is_ksk, on;
+    } all[KEYSET_MAX] = {
+        {k->ksk, DNS_ALG_ECDSAP256SHA256, 1, 1},
+        {k->ksk_ed, DNS_ALG_ED25519, 1, 1},
+        {k->ksk_next, DNS_ALG_ECDSAP256SHA256, 1, kroll},
+        {k->ksk_ed_next, DNS_ALG_ED25519, 1, kroll},
+        {k->zsk, DNS_ALG_ECDSAP256SHA256, 0, 1},
+        {k->zsk_ed, DNS_ALG_ED25519, 0, 1},
+        {k->zsk_next, DNS_ALG_ECDSAP256SHA256, 0, roll},
+        {k->zsk_ed_next, DNS_ALG_ED25519, 0, roll},
+    };
+    memset(ks, 0, sizeof(*ks));
+    for (int i = 0; i < KEYSET_MAX; i++) {
+        if (!all[i].on || !all[i].key)
+            continue;
+        int n = dnskey_rdata_for(all[i].key, all[i].alg, all[i].is_ksk, ks->key[ks->nkey],
+                                 sizeof(ks->key[0]));
+        if (n < 0)
+            continue;
+        ks->len[ks->nkey] = n;
+        if (i == (commit ? 6 : 4) || i == (commit ? 7 : 5))
+            ks->sig[ks->nsig++] = keytag(ks->key[ks->nkey], n);
+        ks->nkey++;
+    }
+}
+
+/* May the rollover of `z` leave its phase, which began at `since` and has to last `hold`
+ * seconds (ADR-007 Add 4)? A resolver takes the keys from one server of the zone and an
+ * answer from another, so the time counts only from when every NOTIFY target has the same
+ * keys, and signs with the same ones, as we do: they get them by `dns-secret copy`.
+ * config:zone:<z>:roll_wait_peers = 0 switches this off. */
+static int roll_may_go_on(zone_entry_t *z, int is_ksk, int phase, time_t since, long hold) {
+    time_t now = time(NULL), *ok_since = &z->peers[is_ksk].ok_since, *told = &z->peers[is_ksk].told;
+    char targets[1024] = "", why[512] = "";
+    if (roll_cfg(z->name, "roll_wait_peers", 1) != 0) {
+        pthread_mutex_lock(&g_zones_mutex);
+        safe_strcpy(targets, z->notify_targets, sizeof(targets));
+        if (!targets[0] && strcasecmp(z->name, g_legacy_zone) == 0)
+            safe_strcpy(targets, g_legacy_notify, sizeof(targets));
+        pthread_mutex_unlock(&g_zones_mutex);
+    }
+    if (z->peers[is_ksk].phase != phase) {
+        z->peers[is_ksk].phase = phase;
+        *ok_since = *told = 0;
+    }
+    dns_keyset_t want, got;
+    zone_keys_t *k = zone_keys_get(z);
+    own_keyset(k, &want);
+    zone_keys_put(k);
+    int waiting = 0;
+    char *sp = NULL;
+    for (char *t = strtok_r(targets, ", ", &sp); t; t = strtok_r(NULL, ", ", &sp)) {
+        int port = 53, same = 0;
+        char *colon = strchr(t, ':');
+        if (colon) {
+            *colon = 0;
+            port = atoi(colon + 1);
+        }
+        int rc = dns_served_keys(t, port, z->name, &got);
+        if (rc == 0 && (same = dns_keyset_same(&want, &got)) == 1)
+            continue;
+        waiting++;
+        size_t l = strlen(why);
+        snprintf(why + l, sizeof(why) - l, "%s%s:%d %s", l ? ", " : "", t, port,
+                 rc < 0          ? "does not answer for it"
+                 : got.nkey == 0 ? "has no keys"
+                 : same < 0      ? "signs with another key"
+                                 : "has other keys");
+    }
+    atomic_store(&z->peers_waiting, waiting);
+    if (waiting) {
+        *ok_since = 0;
+        if (now - since >= hold && now - *told >= 3600) { /* it could go on now */
+            dns_log(LOG_WARNING,
+                    "[Rollover] %s: the %s rollover waits: %s. Run dns-secret copy (README), or "
+                    "set config:zone:%s:roll_wait_peers to 0\n",
+                    z->name, is_ksk ? "KSK" : "ZSK", why, z->name);
+            *told = now;
+        }
+        return 0;
+    }
+    if (!*ok_since)
+        *ok_since = targets[0] ? now : since;
+    if (*ok_since > since)
+        since = *ok_since;
+    return now - since >= hold;
+}
+
 static void rollover_tick(void) {
     time_t now = time(NULL);
     pthread_mutex_lock(&g_zones_mutex);
@@ -5547,6 +5648,8 @@ static void rollover_tick(void) {
             continue; /* deprovisioned catalog member — no key rollover */
         if (zone_dnssec_ensure(z) < 0)
             continue; /* keys unreadable: this was the retry */
+        if (g_zone_secondary)
+            continue; /* its keys, and the phase, are copies: the primary decides */
         zone_keys_t *zk = zone_keys_get(z);
         int phase = zk->roll_phase;
         time_t since = zk->roll_since, created = zk->zsk_created;
@@ -5574,10 +5677,11 @@ static void rollover_tick(void) {
                 }
             }
         } else if (phase == ROLL_PUBLISH) {
-            if ((now - since) >= roll_cfg(z->name, "rollover_publish_hold", 3600))
+            if (roll_may_go_on(z, 0, phase, since,
+                               roll_cfg(z->name, "rollover_publish_hold", 3600)))
                 rollover_to_commit(z);
         } else if (phase == ROLL_COMMIT) {
-            if ((now - since) >= roll_cfg(z->name, "rollover_commit_hold", 3600))
+            if (roll_may_go_on(z, 0, phase, since, roll_cfg(z->name, "rollover_commit_hold", 3600)))
                 rollover_finish(z);
         }
 
@@ -5588,6 +5692,8 @@ static void rollover_tick(void) {
         time_t ksince = zk->ksk_roll_since, kcreated = zk->ksk_created;
         int zsk_idle = (zk->roll_phase == ROLL_NONE);
         zone_keys_put(zk);
+        if (zsk_idle && kphase == KROLL_NONE)
+            atomic_store(&z->peers_waiting, 0);
         if (kphase == KROLL_NONE) {
             long req = roll_cfg(z->name, "ksk_rollover_request", 0);
             char sk[360], sv[64] = "";
@@ -5607,10 +5713,10 @@ static void rollover_tick(void) {
                 }
             }
         } else if (kphase == KROLL_DOUBLE) {
-            if ((now - ksince) >= roll_cfg(z->name, "ksk_publish_hold", 3600))
+            if (roll_may_go_on(z, 1, kphase, ksince, roll_cfg(z->name, "ksk_publish_hold", 3600)))
                 ksk_rollover_to_retire(z);
         } else if (kphase == KROLL_RETIRE) {
-            if ((now - ksince) >= roll_cfg(z->name, "ksk_commit_hold", 3600))
+            if (roll_may_go_on(z, 1, kphase, ksince, roll_cfg(z->name, "ksk_commit_hold", 3600)))
                 ksk_rollover_finish(z);
         }
     }
@@ -11009,7 +11115,7 @@ static int xfr_read_full(int fd, SSL *ssl, uint8_t *buf, int n) {
 }
 
 /* Is a transferred record of this type kept? Every zone:* type that is served is, except
- * ZONEMD: it covers the DNSKEYs, and a secondary signs with its own, so it computes its
+ * ZONEMD: it covers the DNSKEYs, which this server may not have yet, so it computes its
  * own digest too (config:zonemd). */
 static int xfr_type_kept(uint16_t type) {
     for (size_t i = 0; i < sizeof(k_served_types) / sizeof(k_served_types[0]); i++)
@@ -13906,6 +14012,15 @@ static void handle_metrics(int fd) {
     if (ln > 0 && (size_t) ln < sizeof(body) - used)
         used += (size_t) ln;
     pthread_mutex_lock(&g_zones_mutex);
+    for (int i = 0; i < g_zone_count; i++) {
+        int waiting = atomic_load(&g_zones[i].peers_waiting);
+        if (!waiting)
+            continue;
+        ln = snprintf(body + used, sizeof(body) - used,
+                      "dns_rollover_waiting_servers{zone=\"%s\"} %d\n", g_zones[i].name, waiting);
+        if (ln > 0 && (size_t) ln < sizeof(body) - used)
+            used += (size_t) ln;
+    }
     for (int i = 0; i < g_zone_count; i++)
         for (int k = 0; k < XFR_SKIP_TYPES; k++) {
             if (!g_zones[i].xfr_skip_n[k])
