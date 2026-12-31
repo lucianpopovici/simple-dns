@@ -2580,7 +2580,7 @@ fuzz-doq: fuzz/fuzz_doq.c doqd.c quic_srv.c $(WIRE_SRC) $(WIRE_HDR) quic_srv.h |
 	clang -g -O1 -fsanitize=fuzzer,address,undefined -DUNIT_TEST -I. -I$(OSSL_INC) \
 	      -Wno-unused-function \
 	      -o fuzz/fuzz_doq \
-	      fuzz/fuzz_doq.c quic_srv.c $(WIRE_SRC) \
+	      fuzz/fuzz_doq.c quic_srv.c $(WIRE_SRC) svc_listen.c \
 	      -L$(OSSL_LIB) -lssl -lcrypto -lpthread -Wl,-rpath,$(OSSL_LIB)
 	mkdir -p fuzz/corpus_doq
 	./fuzz/fuzz_doq -max_total_time=60 fuzz/corpus_doq
@@ -4188,7 +4188,7 @@ DOQ_SKIP_RC = $(if $(filter 1,$(CHECK_STRICT)),1,0)
 check-doq: $(BIN_DEBUG) doqd_debug
 	@echo "  CC [TEST]  tests/test_doq"
 	@clang -std=c99 -D_GNU_SOURCE -g -fsanitize=address,undefined -DUNIT_TEST -I. \
-	      -Wno-unused-function -I$(OSSL_INC) -o tests/test_doq tests/test_doq.c quic_srv.c $(WIRE_SRC) \
+	      -Wno-unused-function -I$(OSSL_INC) -o tests/test_doq tests/test_doq.c quic_srv.c $(WIRE_SRC) svc_listen.c \
 	      -L$(OSSL_LIB) -lssl -lcrypto -lpthread -Wl,-rpath,$(OSSL_LIB)
 	./tests/test_doq
 	@echo "  CHECK  RFC 9250 DNS-over-QUIC (requires Valkey + kdig +quic + openssl)"
