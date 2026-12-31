@@ -438,9 +438,10 @@ int main(void) {
 
     {
         /* dns_dsset_parse: a DS answer of a parent */
-        uint8_t m[] = {0, 1, 0x84, 0, 0, 1, 0, 1, 0, 0, 0,  0, /* header */
-                       1, 'z', 0, 0, 43, 0, 1,                 /* question */
-                       0xC0, 12, 0, 43, 0, 1, 0, 0, 0, 60, 0, 6, 0x12, 0x34, 13, 2, 0xAB, 0xCD};
+        uint8_t m[] = {0,    1,    0x84, 0,  0,    1,   0, 1, 0, 0,  0, 0, /* header */
+                       1,    'z',  0,    0,  43,   0,   1,                 /* question */
+                       0xC0, 12,   0,    43, 0,    1,   0, 0, 0, 60, 0, 6,
+                       0x12, 0x34, 13,   2,  0xAB, 0xCD};
         dns_dsset_t ds;
         check(dns_dsset_parse(m, sizeof(m), "Z", &ds) == 0 && ds.n == 1 && ds.ttl == 60 &&
                   ds.ds[0].tag == 0x1234 && ds.ds[0].alg == 13 && ds.ds[0].type == 2 &&
