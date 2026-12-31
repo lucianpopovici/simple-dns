@@ -1,0 +1,79 @@
+# BIRD 2: announces the service addresses of this node. tools/anycastd enables and
+# disables the svc_ protocols; they start disabled, so a restart announces nothing.
+#
+# This is an ordinary node with 10.0.1.2 / fd00:1::2, AS 65010, whose router is
+# 10.0.1.1 / fd00:1::1, AS 65000. Change the addresses and numbers. The two last_
+# protocols belong on the last-resort node only: remove them everywhere else
+# (and set last_resort = true in anycast.toml on that one node).
+#
+# The service address itself is on a dummy interface, set permanently by the
+# network configuration of the host. There is no "protocol kernel", on purpose:
+# blackhole is only something to announce, and must not reach the kernel.
+#
+# On a host that already runs tools/asnfeed/bird.conf.example there is one
+# session to the ISP: add the static protocols and the filter there, replace its
+# "export none", and leave its import side alone.
+router id 10.0.1.2;
+timeformat protocol iso long ms;
+
+define LAST_RESORT = (65010, 53);
+
+protocol device { }
+
+# 300 ms x 3 suits a wired link. On a virtual machine that can pause, start with
+# 1 s x 3. One hop only.
+protocol bfd {
+  interface "*" { min rx interval 300 ms; min tx interval 300 ms; multiplier 3; };
+}
+
+# Own network: /32 and /128. Internet: the whole /24 and /48.
+protocol static svc_dnsd4 {
+  disabled;
+  ipv4 { preference 200; };
+  route 192.0.2.53/32 blackhole;
+}
+protocol static svc_dnsd6 {
+  disabled;
+  ipv6 { preference 200; };
+  route 2001:db8::53/128 blackhole;
+}
+
+# Only on the last-resort node.
+protocol static last_dnsd4 {
+  ipv4 { preference 100; };
+  route 192.0.2.53/32 blackhole;
+}
+protocol static last_dnsd6 {
+  ipv6 { preference 100; };
+  route 2001:db8::53/128 blackhole;
+}
+
+# Own network: the router should also give routes with LAST_RESORT a lower local
+# preference. Internet: the longer path is only a hint; ask the upstream for its
+# community that lowers the preference, and add that one too.
+filter anycast_out {
+  if proto ~ "svc_*" then accept;
+  if proto ~ "last_*" then {
+    bgp_community.add(LAST_RESORT);
+    bgp_path.prepend(65010); bgp_path.prepend(65010); bgp_path.prepend(65010);
+    accept;
+  }
+  reject;
+}
+
+protocol bgp uplink4 {
+  local 10.0.1.2 as 65010;
+  neighbor 10.0.1.1 as 65000;
+  graceful restart off;            # otherwise the router keeps routes of a dead node
+  long lived graceful restart off;
+  bfd on;                          # remove if the router does not support it
+  ipv4 { import none; export filter anycast_out; };
+}
+protocol bgp uplink6 {
+  local fd00:1::2 as 65010;
+  neighbor fd00:1::1 as 65000;
+  graceful restart off;
+  long lived graceful restart off;
+  bfd on;
+  ipv6 { import none; export filter anycast_out; };
+}

@@ -113,12 +113,12 @@ OpenSSL ≥ 3.0 is required. The `Makefile` derives `OSSL_INC`/`OSSL_LIB` via
 `apid` speaks HTTP/2 over TLS and HTTP/1.0 in cleartext. Each port speaks one
 protocol.
 
-| Key | Default | Protocol | Serves | Client certificate |
-|-----|---------|----------|--------|--------------------|
-| `config:https_port` | `8443` | HTTP/2 over TLS | everything; management with a verified certificate | required if a CA is set |
-| `config:http_port` | `8053` | HTTP/1.0 cleartext (see `http1_port`) | DoH, health, metrics, DDNS | none |
-| `config:http1_port` | same as `http_port` | HTTP/1.0 cleartext | same as `http_port` | none |
-| `config:doh_tls_port` | `0` (off) | HTTP/2 over TLS | `/dns-query`, `/health` only | never requested |
+| Key | Default | Protocol | Serves | Client certificate | Addresses |
+|-----|---------|----------|--------|--------------------|-----------|
+| `config:https_port` | `8443` | HTTP/2 over TLS | everything; management with a verified certificate | required if a CA is set | `apid_mgmt_listen` |
+| `config:http_port` | `8053` | HTTP/1.0 cleartext (see `http1_port`) | DoH, health, metrics, DDNS | none | `apid_mgmt_listen` |
+| `config:http1_port` | same as `http_port` | HTTP/1.0 cleartext | same as `http_port` | none | `apid_mgmt_listen` |
+| `config:doh_tls_port` | `0` (off) | HTTP/2 over TLS | `/dns-query`, `/health` only | never requested | `apid_doh_listen` |
 
 For cleartext HTTP/2 (prior knowledge), for example behind a reverse proxy, set
 `config:http1_port` and restart `apid`: `0` turns port 8053 into HTTP/2, and
@@ -201,6 +201,44 @@ Limits:
   If `doh3d` is down, clients keep trying it until the 300 s TTL ends.
 - Networks that block UDP 443 need `doh_backend=resolverd` for DoH to keep
   working; without it clients fall back to DoT or plain DNS.
+
+## Listen addresses and anycast
+
+Without a list every daemon listens on the wildcard. A list makes it listen on
+those addresses only; use one on a host with a service address (anycast or a
+virtual IP): a UDP answer from a wildcard socket leaves from the address of the
+network card, and the client drops it. A list is addresses separated by commas
+or spaces, without names, ports, prefixes, wildcards or link-local addresses. A
+listed address that cannot be bound stops the daemon; a change needs a restart.
+The environment variable wins over the key, and hosts that share one Valkey
+(Sentinel) **must** use the variable.
+
+| Daemon | Key | Variable | Also |
+|--------|-----|----------|------|
+| `dnsd` | `config:dnsd_listen` | `DNS_LISTEN` | `config:dns_port` (`LISTEN_PORT`) is then on 127.0.0.1 only, for `apid` and `doqd`; the listed addresses use `config:dnsd_service_port` (default 53) and `config:dot_port` |
+| `resolverd` | — | `RESOLVERD_LISTEN` | `LISTEN_PORT` stays on 127.0.0.1; the listed addresses use `RESOLVERD_SERVICE_PORT` (default 53) and `DOT_SERVER_PORT` |
+| `doqd` | `config:doqd_listen` | `DOQD_LISTEN` | |
+| `doh3d` | `config:doh3d_listen` | `DOH3D_LISTEN` | |
+| `apid`, public DoH | `config:apid_doh_listen` | `APID_DOH_LISTEN` | |
+| `apid`, management | `config:apid_mgmt_listen` | `APID_MGMT_LISTEN` | |
+| `eppd` | `config:eppd_listen` | `EPPD_LISTEN` | |
+| `mdnsd`, Discovery Proxy and Push | `config:mdnsd_listen` | `MDNSD_LISTEN` | |
+| `certd`, tls-alpn-01 | `config:certd_alpn_listen` | `CERTD_ALPN_LISTEN` | |
+
+With a list on `dnsd`, its loopback port must not be taken by another program:
+the default 5353 is also mDNS's, so set `config:dns_port` to another number on a
+host that runs `mdnsd` or avahi. `dnsd` and `resolverd` may both use port 53 on
+their own addresses, but their loopback ports must differ.
+
+**Release notes:** `dnsd` now answers plain TCP over IPv6, and `apid`, `eppd`
+and `mdnsd` (Discovery Proxy, Push) listen on IPv6 as well as IPv4. On a host
+with IPv6, check the firewall before upgrading.
+
+**Anycast** (the same service address on several nodes, announced by BGP):
+`tools/anycastd` announces an address only while its daemon gives right answers,
+`tools/anycast/` has the BIRD and checker settings, `tools/systemd/` the units,
+and `RUNBOOK.md`, "Anycast", says how to run it. `make check-anycast` runs two
+nodes and a router.
 
 ## Standards implemented
 

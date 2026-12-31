@@ -558,6 +558,12 @@ jobs:
           export PATH=/tmp/bgpvenv/bin:$PATH:/usr/sbin
           make check-bgp-asn check-asnfeedd CHECK_STRICT=1
 
+      - name: Anycast, two nodes and a router with BIRD and BFD
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get install -y bird2 redis-server
+          sudo env CHECK_STRICT=1 PYTHONDONTWRITEBYTECODE=1 make check-anycast OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
       - name: mdnsd direct lookups + on-link check (CSA-DOS-005, CSA-INJ-001)
         if: ${{ !cancelled() }}
         env:

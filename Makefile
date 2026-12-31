@@ -2417,6 +2417,10 @@ check-listen-rest: $(BIN_DEBUG) eppd_debug mdnsd_debug
 	@echo "  CHECK  eppd and mdnsd on listen addresses"
 	@python3 tests/test_listen_rest.py
 
+check-anycast: $(BIN_DEBUG)
+	@echo "  CHECK  anycast: two nodes and a router"
+	@python3 tests/test_anycast.py
+
 check-anycastd: tools/anycastd tests/test_anycastd.py
 	@echo "  CHECK  anycastd with a stub birdc"
 	@python3 tests/test_anycastd.py

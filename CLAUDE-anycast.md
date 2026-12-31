@@ -1,19 +1,20 @@
 # Listen addresses and anycast
 
-Implementation spec. Anchors are against `main` @ `5ab1194` (2026-12-30). **Status: specced,
-nothing built.** D1–D5, D7, D8 and D11 decided by the owner 2026-12-31; D6, D9 and D10 are
-proposals.
+Implementation spec. Anchors are against `main` @ `5ab1194` (2026-12-30). **Status: built
+2026-12-31** (the internet announcement of Add 7 waits for address space, D11). D1–D5, D7,
+D8 and D11 decided by the owner 2026-12-31; D6, D9 and D10 are proposals. The sections below
+describe the state before the work; the line numbers are of `5ab1194`.
 
 | Item | Feature | Component | Status |
 |-----:|---------|-----------|--------|
-| Add 1 | One helper that parses and binds listen addresses | new `svc_listen.{c,h}` | Specced |
-| Add 2 | `dnsd`: address list, all listeners on IPv6 | dnsd | Specced |
-| Add 3 | `resolverd`, `doqd`, `doh3d`: address list | resolverd, doqd, doh3d, quic_srv | Specced |
-| Add 4 | `apid`: management and public DoH on separate addresses, IPv6 | apid, doh3d | Specced |
-| Add 5 | `eppd`, `mdnsd`, `certd`: address list, IPv6 | eppd, mdnsd, certd | Specced |
-| Add 6 | `tools/anycastd`: check, announce, withdraw, drain | tools | Specced |
-| Add 7 | BIRD template with BFD and the last-resort route | tools | Specced |
-| Add 8 | Runbook, and `make check-anycast` | `RUNBOOK.md`, Makefile, CI | Specced |
+| Add 1 | One helper that parses and binds listen addresses | new `svc_listen.{c,h}` | Built |
+| Add 2 | `dnsd`: address list, all listeners on IPv6 | dnsd | Built |
+| Add 3 | `resolverd`, `doqd`, `doh3d`: address list | resolverd, doqd, doh3d, quic_srv | Built |
+| Add 4 | `apid`: management and public DoH on separate addresses, IPv6 | apid, doh3d | Built |
+| Add 5 | `eppd`, `mdnsd`, `certd`: address list, IPv6 | eppd, mdnsd, certd | Built |
+| Add 6 | `tools/anycastd`: check, announce, withdraw, drain | tools | Built |
+| Add 7 | BIRD template with BFD and the last-resort route | tools | Built |
+| Add 8 | Runbook, and `make check-anycast` | `RUNBOOK.md`, Makefile, CI | Built |
 
 Order: 1, 2, 3, 4, 5, then 6, 7, 8. Adds 1–5 are useful without anycast, and anycast does not
 work without Add 2. Release them first. Everything here can be built and used on the own network
@@ -548,6 +549,16 @@ BIRD; IPv4 and IPv6. A client asks all along over UDP, one retry allowed.
 | Last-resort node drained | It announces nothing |
 
 ---
+
+## As built
+
+- `anycastd` holds a lock file around "look for the drain file, then set BIRD", so that a
+  check in progress cannot enable a route that `drain` has just disabled. The queries of one
+  round run together, so that a daemon that hangs is still withdrawn within 10 s.
+- `certd` listens only while a validation runs; its list is tested in
+  `check-acme-challenges`, `eppd` and `mdnsd` in `check-listen-rest`.
+- `check-anycast` has no systemd: it runs `anycastd withdraw` after killing the checker, as
+  `ExecStopPost=` would.
 
 ## Documents to update
 

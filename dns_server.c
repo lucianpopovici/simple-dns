@@ -242,6 +242,10 @@
  *                              multicast, link-local or loopback address. A bind
  *                              that fails ends dnsd. Read at startup only.
  *   config:dnsd_service_port   DNS port on the listed addresses (default 53)
+ *   config:doqd_listen, doh3d_listen, apid_mgmt_listen, apid_doh_listen,
+ *   eppd_listen, mdnsd_listen, certd_alpn_listen
+ *                              The address list of each other daemon, the same
+ *                              form; see the header of each (CLAUDE-anycast.md)
  *   config:seccomp_mode        Syscall sandbox: "enforce" (default, EPERM),
  *                              "audit" (log-only), or "off". Needs -DHAVE_SECCOMP.
  *   config:chroot_dir          If set (env DNS_CHROOT overrides), confine the
