@@ -509,6 +509,14 @@ jobs:
           sudo apt-get install -y redis-server
           make check-sync-policy CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
+      - name: Listen addresses, asked from another network namespace (CLAUDE-anycast.md)
+        if: ${{ !cancelled() }}
+        # root for the namespaces; the test starts a Valkey of its own in them.
+        # Built first, so that nothing in the tree is made by root.
+        run: |
+          make debug apid_debug OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+          sudo env CHECK_STRICT=1 PYTHONDONTWRITEBYTECODE=1 make check-listen-dnsd OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
       - name: Response policy enforced by dnsd (denial proofs validated)
         if: ${{ !cancelled() }}
         env:

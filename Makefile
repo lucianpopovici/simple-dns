@@ -2401,6 +2401,12 @@ check-svc-listen: tests/test_svc_listen.c svc_listen.c svc_listen.h
 	@$(CC) $(STD) $(WARN) -g -fsanitize=address,undefined -o tests/test_svc_listen tests/test_svc_listen.c svc_listen.c
 	@./tests/test_svc_listen; rc=$$?; rm -f tests/test_svc_listen; exit $$rc
 
+# Listen addresses (CLAUDE-anycast.md): asked from another network namespace.
+# Needs root; without it SKIPs, unless CHECK_STRICT=1.
+check-listen-dnsd: $(BIN_DEBUG) apid_debug
+	@echo "  CHECK  dnsd on listen addresses"
+	@python3 tests/test_listen_dnsd.py
+
 # CLAUDE-certd.md Roadmap item: RFC 8739 STAR (short-term, automatically
 # renewed certs). tests/star_stub.py implements just enough ACME (dns-01
 # order/authz/challenge/finalize, plus the STAR directory meta + the

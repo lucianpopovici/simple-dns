@@ -233,6 +233,15 @@
  *                              sockets (env DNS_USER overrides; default "nobody")
  *   config:privdrop_group      Unprivileged group (env DNS_GROUP; default = the
  *                              user's primary group). Only acts when run as root.
+ *   config:dnsd_listen         Addresses to listen on, e.g. "192.0.2.53, 2001:db8::53"
+ *                              (env DNS_LISTEN wins; CLAUDE-anycast.md). Not set:
+ *                              the wildcard. Set: config:dns_port is on 127.0.0.1
+ *                              only, for apid and doqd, and each listed address
+ *                              has UDP+TCP on config:dnsd_service_port and DoT on
+ *                              config:dot_port. No name, port, prefix, wildcard,
+ *                              multicast, link-local or loopback address. A bind
+ *                              that fails ends dnsd. Read at startup only.
+ *   config:dnsd_service_port   DNS port on the listed addresses (default 53)
  *   config:seccomp_mode        Syscall sandbox: "enforce" (default, EPERM),
  *                              "audit" (log-only), or "off". Needs -DHAVE_SECCOMP.
  *   config:chroot_dir          If set (env DNS_CHROOT overrides), confine the
@@ -375,6 +384,7 @@
 #include <net/if.h>
 #include <ifaddrs.h>
 #include "sandbox.h" /* shared privilege-drop / chroot / seccomp sandbox */
+#include "svc_listen.h"
 #include <openssl/crypto.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
@@ -827,8 +837,9 @@ static char g_store_id[VKC_STORE_IDLEN] = ""; /* set at startup */
 static int g_metrics_port = METRICS_PORT_DEFAULT;
 static int g_dns_port = DNS_PORT_DEFAULT;
 static int g_dot_port = DOT_PORT_DEFAULT;
-/* SO_REUSEPORT UDP worker threads for IPv4 (config:udp_workers / env UDP_WORKERS).
- * 1 = legacy single-threaded select() loop (default, unchanged behavior). >1 =
+/* SO_REUSEPORT UDP worker threads (config:udp_workers / env UDP_WORKERS): IPv4
+ * only without a listen address list, a group per address with one.
+ * 1 = the single-threaded main loop (default). >1 =
  * N kernel-load-balanced worker threads, each with its own UDP socket and its
  * own (lock-free) Valkey connection. */
 static int g_udp_workers = 1;
@@ -13724,6 +13735,7 @@ typedef struct {
      * TC=1 retry) broke, and without a certificate the DoT port answered in
      * cleartext. The listener knows; nothing is sniffed. */
     int is_tls;
+    int relay; /* a listener for relays: a PROXY header from loopback names the client */
 } dot_conn_t;
 
 #define STREAM_HANDSHAKE_SECS 5 /* TLS handshake + first query */
@@ -13750,7 +13762,7 @@ static void *dot_thread(void *arg) {
  * config:tcp_max_conns (CSA-DOS-002). The fd gets the short handshake/first-
  * query timeout before the thread starts, so a client that connects and
  * sends nothing — over TLS or not — is dropped after STREAM_HANDSHAKE_SECS. */
-static void stream_accept(int cfd, const client_addr_t *addr, int is_tls) {
+static void stream_accept(int cfd, const client_addr_t *addr, int is_tls, int relay) {
     if (atomic_fetch_add(&g_tcp_conns, 1) >= g_tcp_max_conns) {
         atomic_fetch_sub(&g_tcp_conns, 1);
         STAT_INC(g_stat_tcp_rejected);
@@ -13767,6 +13779,7 @@ static void stream_accept(int cfd, const client_addr_t *addr, int is_tls) {
     c->fd = cfd;
     c->addr = *addr;
     c->is_tls = is_tls;
+    c->relay = relay;
     pthread_t tid;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
@@ -13826,7 +13839,7 @@ static void dot_thread_body(dot_conn_t *cp) {
      * malformed header from loopback closes the connection, as does silence. */
     uint8_t ph[PROXY_V2_MAX_HDR];
     int phl = 0;
-    if (!c.is_tls && proxy_v2_resolve_stream_hdr(c.fd, &c.addr, 0, ph, &phl) != 0) {
+    if (!c.is_tls && c.relay && proxy_v2_resolve_stream_hdr(c.fd, &c.addr, 0, ph, &phl) != 0) {
         close(c.fd);
         return;
     }
@@ -14250,37 +14263,19 @@ static void sighup_handler(int sig) {
 }
 
 /* ── SO_REUSEPORT UDP worker model (config:udp_workers > 1) ──────────────────
- * Each worker owns its own IPv4 UDP socket bound to the DNS port with
- * SO_REUSEPORT (the kernel hashes datagrams across them) and its own Valkey
+ * Each worker owns its own UDP socket on one address and port, bound with
+ * SO_REUSEPORT (the kernel hashes datagrams across the group) and its own Valkey
  * connection (t_vk_conn → lock-free vk_get). This breaks the single-threaded,
- * one-packet-in-flight serialization that caps the legacy select() loop:
- * workers' blocking Valkey round-trips now overlap. dns_process() is already
- * thread-safe (it runs in DoT worker threads and uses __thread request state).
- * IPv6/TCP/DoT/metrics stay on the main select loop. */
+ * one-packet-in-flight serialization that caps the legacy main loop: workers'
+ * blocking Valkey round-trips now overlap. dns_process() is already thread-safe
+ * (it runs in DoT worker threads and uses __thread request state).
+ * Without a listen address list the workers serve IPv4 only, and IPv6/TCP/DoT/
+ * metrics stay on the main loop; with a list each listed address has a group. */
 typedef struct {
     int sock;
     int id;
+    int relay; /* a PROXY header from loopback names the client */
 } udp_worker_t;
-
-static int make_reuseport_udp_socket(int port) {
-    int s = socket(AF_INET, SOCK_DGRAM, 0);
-    if (s < 0)
-        return -1;
-    int one = 1;
-    if (setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) < 0 ||
-        setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one)) < 0) {
-        close(s);
-        return -1;
-    }
-    struct sockaddr_in sa = {.sin_family = AF_INET,
-                             .sin_port = htons(port),
-                             .sin_addr.s_addr = INADDR_ANY};
-    if (bind(s, (struct sockaddr *) &sa, sizeof(sa)) < 0) {
-        close(s);
-        return -1;
-    }
-    return s;
-}
 
 /* ── UDP out-of-zone forwarding off the listener thread (CLAUDE-forwarder.md) ──
  * A forwardable UDP query is queued for a forwarder thread so the upstream
@@ -14488,7 +14483,7 @@ static int forward_dispatch_udp(int sock, const uint8_t *pkt, int plen, const st
 /* Parse, log, resolve one UDP query. Returns response length (0 = drop).
  * Shared by the per-packet and the recvmmsg/sendmmsg worker loops. */
 static int udp_serve_one(const uint8_t *pkt, int nn, const client_addr_t *ca, uint8_t *resp,
-                         int resp_cap) {
+                         int resp_cap, int v6) {
     char cip[INET6_ADDRSTRLEN];
     client_ntop(ca, cip, sizeof(cip));
     char qn[256] = "?";
@@ -14496,7 +14491,7 @@ static int udp_serve_one(const uint8_t *pkt, int nn, const client_addr_t *ca, ui
     int a = name_from_wire(pkt, nn, 12, qn, sizeof(qn));
     if (a >= 0 && a + 1 < nn)
         qt = get16(pkt, a);
-    dns_log(LOG_DEBUG, "[DNS ] %s  %s %s\n", cip, type2str(qt), qn);
+    dns_log(LOG_DEBUG, "[DNS%c] %s  %s %s\n", v6 ? '6' : ' ', cip, type2str(qt), qn);
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     int rlen = dns_process(pkt, nn, resp, resp_cap, 0, ca);
@@ -14505,9 +14500,46 @@ static int udp_serve_one(const uint8_t *pkt, int nn, const client_addr_t *ca, ui
     if (rlen > 0) {
         uint8_t rc = rlen >= 4 ? (get16(resp, 2) & 0xF) : 2;
         int an = rlen >= 8 ? get16(resp, 6) : 0;
-        qlog_write(cip, qn, qt, rc, an, rtt, "udp");
+        qlog_write(cip, qn, qt, rc, an, rtt, v6 ? "udp6" : "udp");
     }
     return rlen;
+}
+
+/* Who a datagram is from, and where its message starts. A PROXY header is read
+ * only on a listener that is for relays, and then only from loopback. -1: drop. */
+static int udp_client(const uint8_t *pkt, const uint8_t **q, int *len, const struct sockaddr *src,
+                      int relay, client_addr_t *ca) {
+    *q = pkt;
+    if (relay) {
+        if (proxy_v2_resolve_dgram(q, len, src, ca, 0) < 0)
+            return -1;
+    } else {
+        client_from_sockaddr(ca, src);
+    }
+    relay_note(pkt, (int) (*q - pkt), *q, *len);
+    return 0;
+}
+
+/* Receive and answer one datagram. */
+static void udp_serve_packet(int sock, int relay) {
+    uint8_t pkt[BUF_SIZE], resp[BUF_SIZE];
+    struct sockaddr_storage cli;
+    socklen_t clen = sizeof(cli);
+    ssize_t nr = recvfrom(sock, pkt, sizeof(pkt), 0, (struct sockaddr *) &cli, &clen);
+    if (nr <= 0)
+        return;
+    const uint8_t *qp;
+    int nn = (int) nr;
+    client_addr_t ca;
+    if (udp_client(pkt, &qp, &nn, (struct sockaddr *) &cli, relay, &ca) < 0)
+        return;
+    /* Out-of-zone forward → off-thread, so a slow upstream cannot stall this
+     * socket's recv queue. */
+    if (forward_dispatch_udp(sock, qp, nn, (struct sockaddr *) &cli, clen, &ca))
+        return;
+    int rlen = udp_serve_one(qp, nn, &ca, resp, sizeof(resp), cli.ss_family == AF_INET6);
+    if (rlen > 0)
+        sendto(sock, resp, (size_t) rlen, 0, (struct sockaddr *) &cli, clen);
 }
 
 static void *udp_worker_thread(void *arg) {
@@ -14519,27 +14551,8 @@ static void *udp_worker_thread(void *arg) {
     int batch = g_udp_rx_batch;
     if (batch <= 1) {
         /* Per-packet path (default). */
-        uint8_t pkt[BUF_SIZE], resp[BUF_SIZE];
-        for (;;) {
-            struct sockaddr_in cli;
-            socklen_t clen = sizeof(cli);
-            ssize_t nr = recvfrom(w->sock, pkt, sizeof(pkt), 0, (struct sockaddr *) &cli, &clen);
-            if (nr <= 0)
-                continue;
-            const uint8_t *qp = pkt;
-            int nn = (int) nr;
-            client_addr_t ca;
-            if (proxy_v2_resolve_dgram(&qp, &nn, (struct sockaddr *) &cli, &ca, 0) < 0)
-                continue;
-            relay_note(pkt, (int) (qp - pkt), qp, nn);
-            /* Out-of-zone forward → off-thread, so a slow upstream cannot stall
-             * this worker's recv queue. */
-            if (forward_dispatch_udp(w->sock, qp, nn, (struct sockaddr *) &cli, clen, &ca))
-                continue;
-            int rlen = udp_serve_one(qp, nn, &ca, resp, sizeof(resp));
-            if (rlen > 0)
-                sendto(w->sock, resp, rlen, 0, (struct sockaddr *) &cli, clen);
-        }
+        for (;;)
+            udp_serve_packet(w->sock, w->relay);
     }
 
     /* Batched path: recvmmsg up to `batch` datagrams per syscall, reply with one
@@ -14551,7 +14564,7 @@ static void *udp_worker_thread(void *arg) {
     typedef uint8_t batchbuf_t[BUF_SIZE];
     batchbuf_t *rxbuf = malloc((size_t) batch * sizeof(batchbuf_t));
     batchbuf_t *txbuf = malloc((size_t) batch * sizeof(batchbuf_t));
-    struct sockaddr_in *addrs = malloc((size_t) batch * sizeof(*addrs));
+    struct sockaddr_storage *addrs = malloc((size_t) batch * sizeof(*addrs));
     struct mmsghdr *rxmsgs = malloc((size_t) batch * sizeof(*rxmsgs));
     struct iovec *rxiov = malloc((size_t) batch * sizeof(*rxiov));
     struct mmsghdr *txmsgs = malloc((size_t) batch * sizeof(*txmsgs));
@@ -14585,24 +14598,25 @@ static void *udp_worker_thread(void *arg) {
             int nn = (int) rxmsgs[i].msg_len;
             if (nn <= 0)
                 continue;
-            const uint8_t *qp = rxbuf[i];
+            const uint8_t *qp;
             client_addr_t ca;
-            if (proxy_v2_resolve_dgram(&qp, &nn, (struct sockaddr *) &addrs[i], &ca, 0) < 0)
+            struct sockaddr *src = (struct sockaddr *) &addrs[i];
+            socklen_t slen = rxmsgs[i].msg_hdr.msg_namelen;
+            if (udp_client(rxbuf[i], &qp, &nn, src, w->relay, &ca) < 0)
                 continue;
-            relay_note(rxbuf[i], (int) (qp - rxbuf[i]), qp, nn);
             /* Forwardable queries are dispatched off-thread (they reply
              * themselves) and excluded from this sendmmsg batch. */
-            if (forward_dispatch_udp(w->sock, qp, nn, (struct sockaddr *) &addrs[i],
-                                     sizeof(addrs[i]), &ca))
+            if (forward_dispatch_udp(w->sock, qp, nn, src, slen, &ca))
                 continue;
-            int rlen = udp_serve_one(qp, nn, &ca, txbuf[nt], BUF_SIZE);
+            int rlen =
+                udp_serve_one(qp, nn, &ca, txbuf[nt], BUF_SIZE, addrs[i].ss_family == AF_INET6);
             if (rlen <= 0)
                 continue;
             txiov[nt].iov_base = txbuf[nt];
             txiov[nt].iov_len = (size_t) rlen;
             memset(&txmsgs[nt].msg_hdr, 0, sizeof(txmsgs[nt].msg_hdr));
             txmsgs[nt].msg_hdr.msg_name = &addrs[i];
-            txmsgs[nt].msg_hdr.msg_namelen = sizeof(addrs[i]);
+            txmsgs[nt].msg_hdr.msg_namelen = rxmsgs[i].msg_hdr.msg_namelen;
             txmsgs[nt].msg_hdr.msg_iov = &txiov[nt];
             txmsgs[nt].msg_hdr.msg_iovlen = 1;
             nt++;
@@ -14665,6 +14679,249 @@ static int schema_gate(void) {
 }
 
 #ifndef UNIT_TEST /* tests and fuzz harnesses #include this file and supply main */
+/* ── Listeners (CLAUDE-anycast.md Add 2) ─────────────────────────────────────
+ * Without config:dnsd_listen / DNS_LISTEN: the wildcard sockets of before.
+ * With it: config:dns_port on 127.0.0.1 only, for apid and doqd (a PROXY header
+ * is accepted there and nowhere else), and config:dnsd_service_port (53) plus
+ * DoT on each listed address. */
+typedef enum { L_UDP, L_TCP, L_DOT, L_METRICS } listener_kind_t;
+
+typedef struct {
+    int fd;
+    listener_kind_t kind;
+    int relay;
+} listener_t;
+
+#define LISTENERS_MAX (3 * SVC_ADDR_MAX + 8)
+#define UDP_SOCKS_MAX 64
+#define DNSD_SERVICE_PORT_DEFAULT 53
+
+static listener_t g_listeners[LISTENERS_MAX];
+static int g_nlisteners = 0;
+static udp_worker_t g_workers[UDP_SOCKS_MAX];
+static int g_nworkers = 0;
+
+static void listener_add(int fd, listener_kind_t kind, int relay) {
+    if (g_nlisteners >= LISTENERS_MAX) { /* cannot happen: the list is bounded */
+        close(fd);
+        return;
+    }
+    g_listeners[g_nlisteners++] = (listener_t) {.fd = fd, .kind = kind, .relay = relay};
+}
+
+static void worker_add(int fd, int relay) {
+    g_workers[g_nworkers] = (udp_worker_t) {.sock = fd, .id = g_nworkers, .relay = relay};
+    g_nworkers++;
+}
+
+/* A socket on the wildcard address, with the options it always had. */
+static int wildcard_socket(int family, int type, int port, int reuseport, int backlog) {
+    const int one = 1;
+    int s = socket(family, type, 0);
+    if (s < 0)
+        return -1;
+    struct sockaddr_storage ss;
+    socklen_t len;
+    memset(&ss, 0, sizeof(ss));
+    ss.ss_family = (sa_family_t) family;
+    if (family == AF_INET6) {
+        ((struct sockaddr_in6 *) &ss)->sin6_port = htons((uint16_t) port);
+        len = sizeof(struct sockaddr_in6);
+    } else {
+        ((struct sockaddr_in *) &ss)->sin_port = htons((uint16_t) port);
+        len = sizeof(struct sockaddr_in);
+    }
+    if (setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) < 0 ||
+        (reuseport && setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one)) < 0) ||
+        (family == AF_INET6 && setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one)) < 0) ||
+        bind(s, (struct sockaddr *) &ss, len) < 0 ||
+        (type == SOCK_STREAM && listen(s, backlog) < 0)) {
+        int e = errno;
+        close(s);
+        errno = e;
+        return -1;
+    }
+    return s;
+}
+
+/* 0 = added, -1 = it failed and was not needed to start */
+static int listen_wildcard(int family, listener_kind_t kind, int port, const char *what) {
+    int fd = wildcard_socket(family, kind == L_UDP ? SOCK_DGRAM : SOCK_STREAM, port, 0, 32);
+    if (fd < 0) {
+        dns_log(LOG_ERR, "[Listen] %s port %d: %s\n", what, port, strerror(errno));
+        return -1;
+    }
+    listener_add(fd, kind, 1);
+    dns_log(LOG_INFO, "[Listen] %s :%d\n", what, port);
+    return 0;
+}
+
+static int listeners_open_wildcard(void) {
+    if (g_udp_workers <= 1) {
+        if (listen_wildcard(AF_INET, L_UDP, g_dns_port, "DNS UDP") != 0)
+            return -1;
+    } else {
+        for (int i = 0; i < g_udp_workers && i < UDP_SOCKS_MAX; i++) {
+            int fd = wildcard_socket(AF_INET, SOCK_DGRAM, g_dns_port, 1, 0);
+            if (fd < 0)
+                break; /* keep however many bound; need at least one */
+            worker_add(fd, 1);
+        }
+        if (g_nworkers == 0) {
+            dns_log(LOG_ERR, "[Listen] DNS UDP port %d: %s\n", g_dns_port, strerror(errno));
+            return -1;
+        }
+        dns_log(LOG_INFO, "[UDP ] %d/%d SO_REUSEPORT worker sockets bound on :%d\n", g_nworkers,
+                g_udp_workers, g_dns_port);
+    }
+    if (listen_wildcard(AF_INET, L_DOT, g_dot_port, "DoT") != 0)
+        return -1;
+    /* the rest are not needed to start (a host without IPv6) */
+    listen_wildcard(AF_INET, L_TCP, g_dns_port, "plain DNS TCP");
+    listen_wildcard(AF_INET6, L_UDP, g_dns_port, "DNS UDP (IPv6)");
+    listen_wildcard(AF_INET6, L_TCP, g_dns_port, "plain DNS TCP (IPv6)");
+    listen_wildcard(AF_INET6, L_DOT, g_dot_port, "DoT (IPv6)");
+    return 0;
+}
+
+static int listen_failed(const svc_addr_t *a, int port, const char *proto, const char *what) {
+    int e = errno;
+    char text[INET6_ADDRSTRLEN];
+    dns_log(LOG_ERR, "[Listen] FATAL: cannot listen on %s port %d/%s (%s): %s\n",
+            svc_addr_text(a, text), port, proto, what, strerror(e));
+    return -1;
+}
+
+/* UDP and plain TCP on one address: every bind is needed. */
+static int listen_dns(const svc_addr_t *a, int port, int relay) {
+    const char *what = "";
+    if (g_udp_workers <= 1) {
+        int u = svc_bind(a, port, SOCK_DGRAM, 0, 0, &what);
+        if (u < 0)
+            return listen_failed(a, port, "udp", what);
+        listener_add(u, L_UDP, relay);
+    } else {
+        /* SO_REUSEPORT would share the port with another program that sets it:
+         * bind once without, so that one is noticed. */
+        int probe = svc_bind(a, port, SOCK_DGRAM, 0, 0, &what);
+        if (probe < 0)
+            return listen_failed(a, port, "udp", what);
+        close(probe);
+        for (int i = 0; i < g_udp_workers; i++) {
+            int u = svc_bind(a, port, SOCK_DGRAM, 0, 1, &what);
+            if (u < 0)
+                return listen_failed(a, port, "udp", what);
+            worker_add(u, relay);
+        }
+    }
+    int t = svc_bind(a, port, SOCK_STREAM, 32, 0, &what);
+    if (t < 0)
+        return listen_failed(a, port, "tcp", what);
+    listener_add(t, L_TCP, relay);
+    return 0;
+}
+
+static int listeners_open_list(const svc_addr_t *list, int n, int service_port) {
+    char text[INET6_ADDRSTRLEN];
+    for (int i = 0; i < n; i++)
+        if (svc_addr_is_loopback(&list[i])) {
+            dns_log(LOG_ERR,
+                    "[Listen] FATAL: %s is a loopback address: 127.0.0.1 is listened on "
+                    "already (port %d)\n",
+                    svc_addr_text(&list[i], text), g_dns_port);
+            return -1;
+        }
+    if (g_udp_workers > 1 && (n + 1) * g_udp_workers > UDP_SOCKS_MAX) {
+        dns_log(LOG_ERR, "[Listen] FATAL: udp_workers %d on %d addresses is more than %d sockets\n",
+                g_udp_workers, n + 1, UDP_SOCKS_MAX);
+        return -1;
+    }
+    svc_addr_t lo = {.family = AF_INET};
+    lo.u.v4.s_addr = htonl(INADDR_LOOPBACK);
+    if (listen_dns(&lo, g_dns_port, 1) != 0)
+        return -1;
+    dns_log(LOG_INFO, "[Listen] 127.0.0.1 port %d: UDP and TCP, for the relays\n", g_dns_port);
+    for (int i = 0; i < n; i++) {
+        const char *what = "";
+        if (listen_dns(&list[i], service_port, 0) != 0)
+            return -1;
+        int d = svc_bind(&list[i], g_dot_port, SOCK_STREAM, 32, 0, &what);
+        if (d < 0)
+            return listen_failed(&list[i], g_dot_port, "tcp", what);
+        listener_add(d, L_DOT, 0);
+        dns_log(LOG_INFO, "[Listen] %s port %d: UDP and TCP; port %d: DoT\n",
+                svc_addr_text(&list[i], text), service_port, g_dot_port);
+    }
+    return 0;
+}
+
+/* Everything dnsd listens on, bound before the privileges are dropped. -1: do
+ * not start. A list that cannot be read must not become the wildcard. */
+static int listeners_open(void) {
+    char list[2048] = "";
+    const char *env = getenv("DNS_LISTEN");
+    if (!env || !*env) {
+        if (vk_get3("config:dnsd_listen", list, sizeof(list)) < 0) {
+            dns_log(LOG_ERR, "[Listen] FATAL: config:dnsd_listen cannot be read\n");
+            return -1;
+        }
+    }
+    svc_addr_t addrs[SVC_ADDR_MAX];
+    int n = svc_listen_load("DNS_LISTEN", "config:dnsd_listen", list, addrs, SVC_ADDR_MAX, dns_log);
+    if (n < 0)
+        return -1;
+    if (n == 0) {
+        if (listeners_open_wildcard() != 0)
+            return -1;
+    } else {
+        char pv[16] = "";
+        int port = DNSD_SERVICE_PORT_DEFAULT;
+        int rc = vk_get3("config:dnsd_service_port", pv, sizeof(pv));
+        if (rc == 1 && pv[0]) {
+            char *end = NULL;
+            long v = strtol(pv, &end, 10);
+            port = (*end || v < 1 || v > 65535) ? 0 : (int) v;
+        }
+        if (rc < 0 || port == 0) {
+            dns_log(LOG_ERR, "[Listen] FATAL: config:dnsd_service_port is not a port\n");
+            return -1;
+        }
+        if (listeners_open_list(addrs, n, port) != 0)
+            return -1;
+    }
+    /* Localhost-only observability listener (migration Step 4). DoH and the
+     * management API are served by apid, not dnsd. */
+    svc_addr_t lo = {.family = AF_INET};
+    lo.u.v4.s_addr = htonl(INADDR_LOOPBACK);
+    const char *what = "";
+    int m = svc_bind(&lo, g_metrics_port, SOCK_STREAM, 8, 0, &what);
+    if (m < 0)
+        return listen_failed(&lo, g_metrics_port, "tcp", what);
+    listener_add(m, L_METRICS, 0);
+    return 0;
+}
+
+/* Something is waiting on one of the main loop's sockets. */
+static void listener_serve(const listener_t *l) {
+    if (l->kind == L_UDP) {
+        udp_serve_packet(l->fd, l->relay);
+        return;
+    }
+    struct sockaddr_storage cli;
+    socklen_t clen = sizeof(cli);
+    int cfd = accept(l->fd, (struct sockaddr *) &cli, &clen);
+    if (cfd < 0)
+        return;
+    if (l->kind == L_METRICS) {
+        handle_metrics(cfd);
+        close(cfd);
+        return;
+    }
+    client_addr_t ca;
+    client_from_sockaddr(&ca, (struct sockaddr *) &cli);
+    stream_accept(cfd, &ca, l->kind == L_DOT, l->relay);
+}
+
 int main(int argc, char **argv) {
     (void) argc;
     (void) argv;
@@ -14737,130 +14994,11 @@ int main(int argc, char **argv) {
 
     /* (mDNS moved to the mdnsd daemon — migration Step 3.) */
 
-    /* Phase 6: Open unicast DNS sockets — dual-stack IPv4 + IPv6 */
-    int opt = 1;
-    /* IPv6 dual-stack */
-    int dns6_sock = -1, dot6_sock = -1, tcp_dns_sock = -1;
-    /* Plain TCP DNS on dns_port (RFC 1035 §4.2.2 — TC retry) */
-    {
-        int ts = socket(AF_INET, SOCK_STREAM, 0);
-        if (ts >= 0) {
-            setsockopt(ts, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-            struct sockaddr_in sa4t = {.sin_family = AF_INET,
-                                       .sin_port = htons(g_dns_port),
-                                       .sin_addr.s_addr = INADDR_ANY};
-            if (bind(ts, (struct sockaddr *) &sa4t, sizeof(sa4t)) < 0 || listen(ts, 32) < 0) {
-                perror("[TCP-DNS] bind (non-fatal)");
-                close(ts);
-            } else {
-                tcp_dns_sock = ts;
-                dns_log(LOG_INFO, "[TCP ] Plain DNS TCP :%d\n", g_dns_port);
-            }
-        }
-    }
-    /* IPv6 UDP */
-    {
-        int v6s = socket(AF_INET6, SOCK_DGRAM, 0);
-        if (v6s >= 0) {
-            setsockopt(v6s, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-            int v6o = 1;
-            setsockopt(v6s, IPPROTO_IPV6, IPV6_V6ONLY, &v6o, sizeof(v6o));
-            struct sockaddr_in6 sa6u = {.sin6_family = AF_INET6, .sin6_port = htons(g_dns_port)};
-            if (bind(v6s, (struct sockaddr *) &sa6u, sizeof(sa6u)) < 0) {
-                perror("[IPv6] DNS UDP bind (non-fatal)");
-                close(v6s);
-            } else {
-                dns6_sock = v6s;
-                dns_log(LOG_INFO, "[IPv6] DNS UDP :[]::%d\n", g_dns_port);
-            }
-        }
-    }
-    /* IPv6 DoT TCP */
-    {
-        int v6t = socket(AF_INET6, SOCK_STREAM, 0);
-        if (v6t >= 0) {
-            setsockopt(v6t, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-            int v6o = 1;
-            setsockopt(v6t, IPPROTO_IPV6, IPV6_V6ONLY, &v6o, sizeof(v6o));
-            struct sockaddr_in6 sa6t = {.sin6_family = AF_INET6, .sin6_port = htons(g_dot_port)};
-            if (bind(v6t, (struct sockaddr *) &sa6t, sizeof(sa6t)) < 0 || listen(v6t, 32) < 0) {
-                perror("[IPv6] DoT TCP bind (non-fatal)");
-                close(v6t);
-            } else {
-                dot6_sock = v6t;
-                dns_log(LOG_INFO, "[IPv6] DoT TCP :[]::%d\n", g_dot_port);
-            }
-        }
-    }
-    /* IPv4 UDP: legacy single socket (workers<=1) handled by the select loop,
-     * OR N SO_REUSEPORT sockets (workers>1) handled by worker threads. Bind here
-     * — before the sandbox / privilege drop — so privileged ports still work;
-     * the worker threads are spawned post-sandbox using these pre-bound fds. */
-    int dns_sock = -1;
-    int worker_socks[64];
-    int n_worker_socks = 0;
-    if (g_udp_workers <= 1) {
-        dns_sock = socket(AF_INET, SOCK_DGRAM, 0);
-        if (dns_sock < 0) {
-            perror("dns socket");
-            return 1;
-        }
-        setsockopt(dns_sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-        struct sockaddr_in sa = {.sin_family = AF_INET,
-                                 .sin_port = htons(g_dns_port),
-                                 .sin_addr.s_addr = INADDR_ANY};
-        if (bind(dns_sock, (struct sockaddr *) &sa, sizeof(sa)) < 0) {
-            perror("dns bind");
-            return 1;
-        }
-    } else {
-        for (int i = 0; i < g_udp_workers; i++) {
-            int ws = make_reuseport_udp_socket(g_dns_port);
-            if (ws < 0)
-                break; /* keep however many bound; need at least one */
-            worker_socks[n_worker_socks++] = ws;
-        }
-        if (n_worker_socks == 0) {
-            perror("dns reuseport bind");
-            return 1;
-        }
-        dns_log(LOG_INFO, "[UDP ] %d/%d SO_REUSEPORT worker sockets bound on :%d\n", n_worker_socks,
-                g_udp_workers, g_dns_port);
-    }
-    int dot_sock = socket(AF_INET, SOCK_STREAM, 0);
-    if (dot_sock < 0) {
-        perror("dot socket");
+    /* Phase 6: open the DNS, DoT and metrics sockets. Bound here — before the
+     * sandbox / privilege drop — so privileged ports still work; the worker
+     * threads are spawned post-sandbox on these pre-bound fds. */
+    if (listeners_open() != 0)
         return 1;
-    }
-    setsockopt(dot_sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-    {
-        struct sockaddr_in sa = {.sin_family = AF_INET,
-                                 .sin_port = htons(g_dot_port),
-                                 .sin_addr.s_addr = INADDR_ANY};
-        if (bind(dot_sock, (struct sockaddr *) &sa, sizeof(sa)) < 0) {
-            perror("dot bind");
-            return 1;
-        }
-        listen(dot_sock, 32);
-    }
-    /* Localhost-only observability listener (migration Step 4). DoH and the
-     * management API are served by apid now, not dnsd. */
-    int metrics_sock = socket(AF_INET, SOCK_STREAM, 0);
-    if (metrics_sock < 0) {
-        perror("metrics socket");
-        return 1;
-    }
-    setsockopt(metrics_sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-    {
-        struct sockaddr_in sa = {.sin_family = AF_INET, .sin_port = htons(g_metrics_port)};
-        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        if (bind(metrics_sock, (struct sockaddr *) &sa, sizeof(sa)) < 0) {
-            perror("metrics bind");
-            return 1;
-        }
-        listen(metrics_sock, 8);
-    }
-    /* IPv6 sockets already created above */
 
     dns_log(LOG_INFO, "\n╔═══════════════════════════════════════════════════════════════════╗\n");
     dns_log(LOG_INFO, "║  DNS  UDP plain + RFC2136 UPDATE + NOTIFY  :%d                   ║\n",
@@ -15051,55 +15189,30 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* Spawn IPv4 UDP worker threads (workers>1) on the pre-bound REUSEPORT
+    /* Spawn the UDP worker threads (workers>1) on the pre-bound REUSEPORT
      * sockets. Post-sandbox is fine: dnsd already pthread_create()s DoT threads
      * and reconnects to Valkey after sandboxing, so the seccomp whitelist covers
      * clone/socket/connect/recvfrom/sendto. */
-    if (g_udp_workers > 1) {
+    if (g_nworkers > 0) {
         int started = 0;
-        for (int i = 0; i < n_worker_socks; i++) {
-            udp_worker_t *w = malloc(sizeof(*w));
-            if (!w)
-                continue;
-            w->sock = worker_socks[i];
-            w->id = i;
+        for (int i = 0; i < g_nworkers; i++) {
             pthread_t wt;
-            if (pthread_create(&wt, NULL, udp_worker_thread, w) == 0) {
+            if (pthread_create(&wt, NULL, udp_worker_thread, &g_workers[i]) == 0) {
                 pthread_detach(wt);
                 started++;
-            } else {
-                free(w);
             }
         }
-        dns_log(LOG_NOTICE, "[UDP ] %d UDP worker threads serving IPv4 :%d\n", started, g_dns_port);
+        dns_log(LOG_NOTICE, "[UDP ] %d UDP worker threads\n", started);
     }
 
+    struct pollfd fds[LISTENERS_MAX];
+    for (int i = 0; i < g_nlisteners; i++) {
+        fds[i].fd = g_listeners[i].fd;
+        fds[i].events = POLLIN;
+        fds[i].revents = 0;
+    }
     for (;;) {
-        fd_set fds;
-        FD_ZERO(&fds);
-        if (dns_sock >= 0)
-            FD_SET(dns_sock, &fds);
-        FD_SET(dot_sock, &fds);
-        FD_SET(metrics_sock, &fds);
-        if (tcp_dns_sock >= 0)
-            FD_SET(tcp_dns_sock, &fds);
-        if (dns6_sock >= 0)
-            FD_SET(dns6_sock, &fds);
-        if (dot6_sock >= 0)
-            FD_SET(dot6_sock, &fds);
-        int maxfd = dns_sock;
-        if (dot_sock > maxfd)
-            maxfd = dot_sock;
-        if (metrics_sock > maxfd)
-            maxfd = metrics_sock;
-        if (tcp_dns_sock > maxfd)
-            maxfd = tcp_dns_sock;
-        if (dns6_sock > maxfd)
-            maxfd = dns6_sock;
-        if (dot6_sock > maxfd)
-            maxfd = dot6_sock;
-        struct timeval tv = {.tv_sec = 30};
-        int ready = select(maxfd + 1, &fds, NULL, NULL, &tv);
+        int ready = poll(fds, (nfds_t) g_nlisteners, 30000);
         if (ready < 0) {
             if (errno == EINTR) {
                 /* EINTR from SIGHUP — check reload flag */
@@ -15112,7 +15225,7 @@ int main(int argc, char **argv) {
                 }
                 continue;
             }
-            perror("select");
+            perror("poll");
             break;
         }
         /* Also check outside EINTR (Linux delivers signal without error) */
@@ -15124,138 +15237,13 @@ int main(int argc, char **argv) {
             dns_log(LOG_NOTICE, "[SIGHUP] Reload complete\n");
         }
 
-        if (dns_sock >= 0 && FD_ISSET(dns_sock, &fds)) {
-            uint8_t pkt[BUF_SIZE], resp[BUF_SIZE];
-            struct sockaddr_in cli;
-            socklen_t clen = sizeof(cli);
-            ssize_t nr = recvfrom(dns_sock, pkt, sizeof(pkt), 0, (struct sockaddr *) &cli, &clen);
-            const uint8_t *qp = pkt;
-            int nn = (int) nr;
-            client_addr_t ca;
-            if (nr > 0 && proxy_v2_resolve_dgram(&qp, &nn, (struct sockaddr *) &cli, &ca, 0) < 0)
-                nn = 0; /* malformed PROXY header from loopback: drop */
-            relay_note(pkt, (int) (qp - pkt), qp, nn);
-            if (nn > 0 &&
-                forward_dispatch_udp(dns_sock, qp, nn, (struct sockaddr *) &cli, clen, &ca)) {
-                /* forwarded off-thread; nothing more to do in the select loop */
-            } else if (nn > 0) {
-                char cip2[INET6_ADDRSTRLEN];
-                client_ntop(&ca, cip2, sizeof(cip2));
-                char qn[256] = "?";
-                uint16_t qt = 0;
-                int a = name_from_wire(qp, nn, 12, qn, sizeof(qn));
-                if (a >= 0 && a + 1 < nn)
-                    qt = get16(qp, a);
-                dns_log(LOG_DEBUG, "[DNS ] %s  %s %s\n", cip2, type2str(qt), qn);
-                struct timespec _qt0, _qt1;
-                clock_gettime(CLOCK_MONOTONIC, &_qt0);
-                int rlen = dns_process(qp, nn, resp, sizeof(resp), 0, &ca);
-                clock_gettime(CLOCK_MONOTONIC, &_qt1);
-                long _rtt = (long) ((_qt1.tv_sec - _qt0.tv_sec) * 1000000L +
-                                    (_qt1.tv_nsec - _qt0.tv_nsec) / 1000L);
-                if (rlen > 0) {
-                    sendto(dns_sock, resp, rlen, 0, (struct sockaddr *) &cli, clen);
-                    uint8_t _rc = rlen >= 4 ? (get16(resp, 2) & 0xF) : 2;
-                    int _an = rlen >= 8 ? get16(resp, 6) : 0;
-                    qlog_write(cip2, qn, qt, _rc, _an, _rtt, "udp");
-                }
-            }
-        }
-
-        /* IPv6 UDP queries */
-        if (dns6_sock >= 0 && FD_ISSET(dns6_sock, &fds)) {
-            uint8_t pkt6[BUF_SIZE], resp6[BUF_SIZE];
-            struct sockaddr_in6 cli6;
-            socklen_t cl6 = sizeof(cli6);
-            ssize_t nr6 =
-                recvfrom(dns6_sock, pkt6, sizeof(pkt6), 0, (struct sockaddr *) &cli6, &cl6);
-            const uint8_t *qp6 = pkt6;
-            int nn6 = (int) nr6;
-            client_addr_t ca6; /* the real v6 client (CSA-NET-003: was 0.0.0.0) */
-            if (nr6 > 0 &&
-                proxy_v2_resolve_dgram(&qp6, &nn6, (struct sockaddr *) &cli6, &ca6, 0) < 0)
-                nn6 = 0;
-            relay_note(pkt6, (int) (qp6 - pkt6), qp6, nn6);
-            if (nn6 > 0) {
-                char cip6[INET6_ADDRSTRLEN];
-                client_ntop(&ca6, cip6, sizeof(cip6));
-                char qn6[256] = "?";
-                uint16_t qt6 = 0;
-                int a6 = name_from_wire(qp6, nn6, 12, qn6, sizeof(qn6));
-                if (a6 >= 0 && a6 + 1 < nn6)
-                    qt6 = get16(qp6, a6);
-                dns_log(LOG_DEBUG, "[DNS6] %s  %s %s\n", cip6, type2str(qt6), qn6);
-                if (forward_dispatch_udp(dns6_sock, qp6, nn6, (struct sockaddr *) &cli6, cl6, &ca6))
-                    continue;
-                struct timespec _t0, _t1;
-                clock_gettime(CLOCK_MONOTONIC, &_t0);
-                int rlen6 = dns_process(qp6, nn6, resp6, sizeof(resp6), 0, &ca6);
-                clock_gettime(CLOCK_MONOTONIC, &_t1);
-                long _rtt6 = (long) ((_t1.tv_sec - _t0.tv_sec) * 1000000L +
-                                     (_t1.tv_nsec - _t0.tv_nsec) / 1000L);
-                if (rlen6 > 0) {
-                    sendto(dns6_sock, resp6, rlen6, 0, (struct sockaddr *) &cli6, cl6);
-                    uint8_t _rc6 = rlen6 >= 4 ? (get16(resp6, 2) & 0xF) : 2;
-                    int _an6 = rlen6 >= 8 ? get16(resp6, 6) : 0;
-                    qlog_write(cip6, qn6, qt6, _rc6, _an6, _rtt6, "udp6");
-                }
-            }
-        }
-
-        /* Plain TCP DNS (TC retry, RFC 1035 §4.2.2) — no TLS */
-        if (tcp_dns_sock >= 0 && FD_ISSET(tcp_dns_sock, &fds)) {
-            struct sockaddr_in cli;
-            socklen_t clen = sizeof(cli);
-            int cfd = accept(tcp_dns_sock, (struct sockaddr *) &cli, &clen);
-            if (cfd >= 0) {
-                client_addr_t ca;
-                client_from_sockaddr(&ca, (struct sockaddr *) &cli);
-                stream_accept(cfd, &ca, 0); /* plain listener: is_tls = 0, never TLS */
-            }
-        }
-
-        /* IPv4 DoT */
-        if (FD_ISSET(dot_sock, &fds)) {
-            struct sockaddr_in cli;
-            socklen_t clen = sizeof(cli);
-            int cfd = accept(dot_sock, (struct sockaddr *) &cli, &clen);
-            if (cfd >= 0) {
-                client_addr_t ca;
-                client_from_sockaddr(&ca, (struct sockaddr *) &cli);
-                stream_accept(cfd, &ca, 1); /* DoT listener: TLS only */
-            }
-        }
-
-        /* IPv6 DoT */
-        if (dot6_sock >= 0 && FD_ISSET(dot6_sock, &fds)) {
-            struct sockaddr_in6 cli6;
-            socklen_t cl6 = sizeof(cli6);
-            int cfd6 = accept(dot6_sock, (struct sockaddr *) &cli6, &cl6);
-            if (cfd6 >= 0) {
-                client_addr_t ca; /* the real v6 client (was collapsed to 0.0.0.0) */
-                client_from_sockaddr(&ca, (struct sockaddr *) &cli6);
-                stream_accept(cfd6, &ca, 1); /* DoT listener: TLS only */
-            }
-        }
-
-        if (FD_ISSET(metrics_sock, &fds)) {
-            int cfd = accept(metrics_sock, NULL, NULL);
-            if (cfd >= 0) {
-                handle_metrics(cfd);
-                close(cfd);
-            }
-        }
+        for (int i = 0; i < g_nlisteners; i++)
+            if (fds[i].revents)
+                listener_serve(&g_listeners[i]);
     }
 
-    close(dns_sock);
-    close(dot_sock);
-    close(metrics_sock);
-    if (tcp_dns_sock >= 0)
-        close(tcp_dns_sock);
-    if (dns6_sock >= 0)
-        close(dns6_sock);
-    if (dot6_sock >= 0)
-        close(dot6_sock);
+    for (int i = 0; i < g_nlisteners; i++)
+        close(g_listeners[i].fd);
     if (vk.fd >= 0)
         close(vk.fd);
     if (g_dot_ctx)
