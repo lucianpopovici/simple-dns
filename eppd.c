@@ -28,6 +28,9 @@
  *   config:eppd_enabled          "1" to start (default off — never on by
  *                                accident, same convention as doqd)
  *   config:eppd_port             TCP listen port (RFC 5734 default 700)
+ *   config:eppd_listen           addresses to listen on (env EPPD_LISTEN wins;
+ *                                CLAUDE-anycast.md). Not set: the wildcard,
+ *                                IPv4 and IPv6. Unicast only
  *   config:eppd_mtls_ca_pem      registrar CA bundle — REQUIRED, no plain-TLS
  *                                fallback (unlike apid's optional split)
  *   config:eppd_{chroot_dir,isolation_mode,privdrop_user,privdrop_group,
@@ -70,6 +73,7 @@
 #include "dns_wire.h"
 #include "secret_vk.h"
 #include "sandbox.h"
+#include "svc_listen.h"
 
 #define EPPD_DEFAULT_PORT 700
 
@@ -4338,17 +4342,28 @@ static void *epp_rgp_tick_loop(void *arg) {
 }
 
 /* ── Listener ────────────────────────────────────────────────────────────── */
-static int listen_on(int port) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+/* A socket on the wildcard address of one family. */
+static int listen_wildcard(int family, int port) {
+    int fd = socket(family, SOCK_STREAM, 0);
     if (fd < 0)
         return -1;
     int opt = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-    struct sockaddr_in sa = {.sin_family = AF_INET,
-                             .sin_port = htons((uint16_t) port),
-                             .sin_addr.s_addr = INADDR_ANY};
-    if (bind(fd, (struct sockaddr *) &sa, sizeof(sa)) < 0) {
-        dns_log(LOG_ERR, "[eppd] bind :%d failed: %s\n", port, strerror(errno));
+    struct sockaddr_storage ss;
+    socklen_t len;
+    memset(&ss, 0, sizeof(ss));
+    ss.ss_family = (sa_family_t) family;
+    if (family == AF_INET6) {
+        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &opt, sizeof(opt));
+        ((struct sockaddr_in6 *) &ss)->sin6_port = htons((uint16_t) port);
+        len = sizeof(struct sockaddr_in6);
+    } else {
+        ((struct sockaddr_in *) &ss)->sin_port = htons((uint16_t) port);
+        len = sizeof(struct sockaddr_in);
+    }
+    if (bind(fd, (struct sockaddr *) &ss, len) < 0) {
+        dns_log(LOG_ERR, "[eppd] bind %s :%d failed: %s\n", family == AF_INET6 ? "[::]" : "0.0.0.0",
+                port, strerror(errno));
         close(fd);
         return -1;
     }
@@ -4357,6 +4372,48 @@ static int listen_on(int port) {
         return -1;
     }
     return fd;
+}
+
+/* The sockets of config:eppd_listen / EPPD_LISTEN, or without a list the
+ * wildcards. Returns their number, -1 if eppd must not start. */
+static int listeners_open(int *fds) {
+    char list[2048] = "";
+    const char *env = getenv("EPPD_LISTEN");
+    if (!env || !*env) {
+        pthread_mutex_lock(&g_vk_mutex);
+        int rc = vkc_get3(&g_vk, g_valkey_host, g_valkey_port, g_valkey_pass, "config:eppd_listen",
+                          list, sizeof(list));
+        pthread_mutex_unlock(&g_vk_mutex);
+        if (rc < 0) {
+            dns_log(LOG_ERR, "[eppd] config:eppd_listen cannot be read\n");
+            return -1;
+        }
+    }
+    svc_addr_t addrs[SVC_ADDR_MAX];
+    int n =
+        svc_listen_load("EPPD_LISTEN", "config:eppd_listen", list, addrs, SVC_ADDR_MAX, dns_log);
+    if (n < 0)
+        return -1;
+    char text[INET6_ADDRSTRLEN];
+    for (int i = 0; i < n; i++) {
+        const char *what = "";
+        fds[i] = svc_bind(&addrs[i], g_eppd_port, SOCK_STREAM, 16, 0, &what);
+        if (fds[i] < 0) {
+            int e = errno;
+            dns_log(LOG_ERR, "[eppd] cannot listen on %s port %d (%s): %s\n",
+                    svc_addr_text(&addrs[i], text), g_eppd_port, what, strerror(e));
+            return -1;
+        }
+        dns_log(LOG_NOTICE, "[eppd] listening on %s port %d\n", svc_addr_text(&addrs[i], text),
+                g_eppd_port);
+    }
+    if (n > 0)
+        return n;
+    fds[0] = listen_wildcard(AF_INET, g_eppd_port);
+    if (fds[0] < 0)
+        return -1;
+    fds[1] = listen_wildcard(AF_INET6, g_eppd_port); /* a host may have no IPv6 */
+    return fds[1] < 0 ? 1 : 2;
 }
 
 /* One accepted, TLS-established, mTLS-verified registrar connection: send
@@ -4571,17 +4628,20 @@ int main(int argc, char **argv) {
      * that thread — and everything it later spawns — run outside the
      * seccomp filter entirely, since the filter only covers the calling
      * thread going forward, never retroactively. */
-    int srv = listen_on(g_eppd_port);
-    if (srv < 0) {
+    static int fds[SVC_ADDR_MAX]; /* each listener thread reads its own */
+    int nfds = listeners_open(fds);
+    if (nfds < 0) {
         dns_log(LOG_ERR, "[eppd] failed to bind :%d — exiting\n", g_eppd_port);
         return 1;
     }
     apply_eppd_sandbox();
 
-    pthread_t lt;
-    if (pthread_create(&lt, NULL, accept_loop, &srv) != 0) {
-        dns_log(LOG_ERR, "[eppd] failed to start listener thread\n");
-        return 1;
+    pthread_t lt[SVC_ADDR_MAX];
+    for (int i = 0; i < nfds; i++) {
+        if (pthread_create(&lt[i], NULL, accept_loop, &fds[i]) != 0) {
+            dns_log(LOG_ERR, "[eppd] failed to start listener thread\n");
+            return 1;
+        }
     }
 
     keyspace_watch_config_t kcfg;
@@ -4607,7 +4667,8 @@ int main(int argc, char **argv) {
     if (pthread_create(&rt, NULL, epp_rgp_tick_loop, NULL) == 0)
         pthread_detach(rt);
 
-    pthread_join(lt, NULL);
+    for (int i = 0; i < nfds; i++)
+        pthread_join(lt[i], NULL);
     return 0;
 }
 #endif /* UNIT_TEST */

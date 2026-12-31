@@ -392,6 +392,8 @@ record formats here use the Phase-1 schema decision.
      subdomain-of-zone agent. In CI.
    - **Batch 3 is now fully closed** — every item in
      `CLAUDE-rfc-additions-batch3.md` is Done.
+   - **Superseded by `CLAUDE-anycast.md`** (listen addresses, announcing and
+     withdrawing, runbook; built 2026-12-31).
    - **3258 anycast deployment note DONE 2026-07-01** (batch4) — mostly
      operational guidance, not a wire feature: run N identical `dnsd` nodes on
      a shared service IP, keep their zone data at the same serial (shared or

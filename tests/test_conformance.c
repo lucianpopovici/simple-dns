@@ -447,6 +447,12 @@ static void test_base64_padding(void) {
         seq_ok = (out[i] == i);
     check(seq_ok, "64-byte 0x00-0x3F sequence with '==' padding decodes to exactly 64 bytes (was "
                   "66), all bytes correct");
+
+    /* Padding followed by a letter is malformed: it must neither shift the
+     * missing value (-1) nor make a second byte out of it. */
+    memset(out, 0xEE, sizeof(out));
+    n = b64std_dec("Zg=A", out, sizeof(out));
+    check(n == 1 && out[0] == 'f' && out[1] == 0xEE, "'=' before a letter gives no byte for it");
 }
 
 int main(void) {

@@ -70,6 +70,7 @@ jobs:
         run: |
           make check-dnssec           OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
           make check-wire             OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+          make check-svc-listen
           make check-relay-pool       OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
           make check-secret           OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
           POLICY_SPEED_LIMIT_US=10 make check-policy OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
@@ -508,6 +509,14 @@ jobs:
           sudo apt-get install -y redis-server
           make check-sync-policy CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
+      - name: Listen addresses, asked from another network namespace (CLAUDE-anycast.md)
+        if: ${{ !cancelled() }}
+        # root for the namespaces; the test starts a Valkey of its own in them.
+        # Built first, so that nothing in the tree is made by root.
+        run: |
+          make debug apid_debug resolverd_debug OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+          sudo env CHECK_STRICT=1 PYTHONDONTWRITEBYTECODE=1 make check-listen-dnsd check-listen-front check-listen-apid check-listen-rest check-anycastd OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
       - name: Response policy enforced by dnsd (denial proofs validated)
         if: ${{ !cancelled() }}
         env:
@@ -548,6 +557,12 @@ jobs:
           /tmp/bgpvenv/bin/pip install -q -r tools/asnfeed/requirements.txt
           export PATH=/tmp/bgpvenv/bin:$PATH:/usr/sbin
           make check-bgp-asn check-asnfeedd CHECK_STRICT=1
+
+      - name: Anycast, two nodes and a router with BIRD and BFD
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get install -y bird2 redis-server
+          sudo env CHECK_STRICT=1 PYTHONDONTWRITEBYTECODE=1 make check-anycast OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
       - name: mdnsd direct lookups + on-link check (CSA-DOS-005, CSA-INJ-001)
         if: ${{ !cancelled() }}
@@ -841,6 +856,18 @@ jobs:
           make doh3d EXTRA_WARN=-Werror OSSL_INC=$PREFIX/include OSSL_LIB=$PREFIX/lib
           make check-doh3 CHECK_STRICT=1 OSSL_INC=$PREFIX/include OSSL_LIB=$PREFIX/lib
 
+      - name: Listen addresses of resolverd, doqd and doh3d (CLAUDE-anycast.md)
+        if: ${{ !cancelled() }}
+        env:
+          PKG_CONFIG_PATH: ${{ runner.temp }}/nghttp3/lib/pkgconfig
+        run: |
+          # the test starts a Valkey of its own in its network namespace;
+          # masked first, so that the package's service leaves the port alone
+          sudo systemctl mask redis-server.service
+          sudo apt-get install -y redis-server
+          make debug resolverd_debug doqd_debug doh3d_debug OSSL_INC=$PREFIX/include OSSL_LIB=$PREFIX/lib
+          sudo env "PATH=$PATH" CHECK_STRICT=1 PYTHONDONTWRITEBYTECODE=1 make check-listen-front OSSL_INC=$PREFIX/include OSSL_LIB=$PREFIX/lib
+
       - name: Fuzz smoke (doh3d request rules)
         if: ${{ !cancelled() }}
         run: make fuzz-doh3 OSSL_INC=$PREFIX/include OSSL_LIB=$PREFIX/lib
@@ -959,7 +986,7 @@ jobs:
         run: |
           clang -g -O1 -fsanitize=fuzzer,address,undefined -DUNIT_TEST -I. \
                 -Wno-unused-function \
-                fuzz/fuzz_response.c dns_wire.c sandbox.c -o fuzz_response \
+                fuzz/fuzz_response.c dns_wire.c sandbox.c svc_listen.c -o fuzz_response \
                 -lssl -lcrypto -lpthread
       - name: Run 60s smoke + replay regression corpus
         run: |

@@ -168,7 +168,7 @@ int b64std_dec(const char *in, uint8_t *out, int olen) {
         out[o++] = (uint8_t) ((a << 2) | (b >> 4));
         if (c >= 0 && o < olen)
             out[o++] = (uint8_t) ((b << 4) | (c >> 2));
-        if (d >= 0 && o < olen)
+        if (c >= 0 && d >= 0 && o < olen) /* c < 0: the group ended at it */
             out[o++] = (uint8_t) ((c << 6) | d);
 #endif
     }
@@ -3174,6 +3174,24 @@ int vkc_call_to(vkc_conn_t *c, const char *host, int port, const char *pass, int
             return -1; /* a fresh connection failing again is not stale-socket noise */
     }
     return -1;
+}
+
+int vkc_get3(vkc_conn_t *c, const char *host, int port, const char *pass, const char *key,
+             char *out, size_t olen) {
+    vkc_reply_t *r = malloc(sizeof(*r));
+    if (!r)
+        return -1;
+    int rc = -1;
+    if (vkc_call_to(c, host, port, pass, 1, r, 2, "GET", key) == 0) {
+        if (r->type == 4) {
+            rc = 0;
+        } else if (r->type == 2 && strlen(r->str) < olen) {
+            safe_strcpy(out, r->str, olen);
+            rc = 1;
+        }
+    }
+    free(r);
+    return rc;
 }
 
 /* Generic keyspace-notification subscriber loop — the shape shared by every

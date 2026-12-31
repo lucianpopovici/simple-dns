@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <sys/socket.h>
 
+#include "svc_listen.h"
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 
@@ -40,9 +41,10 @@ int quic_cert_loaded(quic_cert_slot_t *s);
  * each connection. alpn and slot must outlive it. NULL on failure. */
 SSL_CTX *quic_srv_ctx_new(const unsigned char *alpn, uint64_t domain_flags, quic_cert_slot_t *slot);
 
-/* A UDP socket on the wildcard address of one family (IPv6 is V6ONLY).
- * -1 on failure, with errno and *what (the step that failed). */
-int quic_bind(int family, int port, const char **what);
+/* A UDP socket on address a, or with a NULL on the wildcard address of one
+ * family (IPv6 is V6ONLY). -1 on failure, with errno and *what (the step that
+ * failed). */
+int quic_bind(int family, const svc_addr_t *a, int port, const char **what);
 
 /* The peer of a connection; 0 if unknown. */
 int quic_peer_sockaddr(SSL *conn, struct sockaddr_storage *ss);

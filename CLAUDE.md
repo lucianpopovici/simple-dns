@@ -93,6 +93,8 @@ unreachable the server opens a config portal on `CONFIG_PORT` (default 8080).
 | `tools/dns-secret` (`tools/dns_secret.c`) | Encrypts the secrets in Valkey, rotates their keys, goes back to plaintext (`CLAUDE-key-custody.md` Add 4, `make check-dns-secret`). |
 | `tools/bgp-asn-build`, `tools/asnfeedd`, `tools/asnfeed/` | BGP ASN databases (`CLAUDE-policy.md` Add 8): the builder, the daemon that keeps the `online`, `live` and `offline` files (`make check-bgp-asn`, `check-asnfeedd`), and the BIRD templates. |
 | `policy_live.{c,h}` | The policy runtime `dnsd` and `resolverd` share: load, poll, evaluate, apply to an answer (`make check-policy-dnsd`, `check-policy-resolverd`). |
+| `svc_listen.{c,h}` | The listen address lists every daemon uses: parse, bind, warn (`CLAUDE-anycast.md`, `make check-svc-listen`, `check-listen-*`). |
+| `tools/anycastd`, `tools/anycast/` | Announces a service address through BIRD only while its daemon answers rightly, and the BIRD and checker settings (`make check-anycastd`, `check-anycast`). |
 | `relay_pool.{c,h}` | Worker threads that run loopback DNS relays for an event loop (bounded queue, eventfd completion). |
 | `apid.c` (+ `apid_req.{c,h}`, `apid_h2.{c,h}`) | **`apid`** — HTTP/2 front for DoH + management (migration Step 4, done). Forwards DoH to `dnsd`; all writes go to Valkey. |
 | `resolverd.c` | **`resolverd`** — recursive/forwarding resolver + cache + DNSSEC **validation** (the recursive role; formerly `dns_client.c`). Distinct daemon from `dnsd`; own `make resolverd` target + `make check-resolverd`. |

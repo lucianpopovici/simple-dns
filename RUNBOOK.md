@@ -306,6 +306,73 @@ the Sentinels last. Otherwise a failover happens in the middle of it.
 
 ---
 
+## 9. Anycast
+
+The same service address on several nodes, announced by BGP (`CLAUDE-anycast.md`).
+
+**Set up a node**
+
+- The service address on a dummy interface, permanently. A route to the router.
+- `DNS_LISTEN` with the service address **and** the unicast address of the node.
+- BIRD from `tools/anycast/bird.conf.example`; the two `last_` blocks on exactly one
+  node per service.
+- `tools/anycastd` to `/usr/local/bin/anycastd`, its settings from
+  `tools/anycast/anycast.toml.example` to `/etc/simple-dns/anycast.toml`,
+  `tools/systemd/anycastd.service`, and the drop-in
+  `tools/systemd/dnsd.service.d/anycast.conf`. Python 3.11 or later.
+- With `config:policy_default` at deny, a policy must allow the checks: they come
+  from the service address itself.
+
+| Case | What to do |
+|------|------------|
+| Add a node | Zone data, keys (`dns-secret copy`) and the same `config:cookie_secret` first; ask it over unicast; then `anycastd undrain dnsd` |
+| Maintenance | One node at a time. See on the router that another one is announced, then `systemctl stop dnsd` (the drop-in drains first) |
+| Which node answers? | `dig CH TXT id.server @192.0.2.53` |
+| A node stays withdrawn | `anycastd status`, then the reason it gives |
+| All nodes withdrawn | The last-resort node answers. The cause is shared: the last zone change, keys, expiry |
+
+| Same on all nodes | Different on each node |
+|-------------------|------------------------|
+| `config:cookie_secret`, DNSSEC keys, policy, certificates | `config:nsid` (not set: the host name, which is right) |
+| Zone data, within the time a transfer needs | Unicast address; `DNS_LISTEN` if Valkey is shared |
+
+**Unicast only:** transfers, NOTIFY, UPDATE, Valkey, `eppd`, `apid` management,
+`mdnsd`. A secondary accepts NOTIFY only from the address in `config:primary_host`,
+which must be the unicast one. Keep at least one NS of every zone outside the
+anycast prefix. For certificates use dns-01: with tls-alpn-01 the CA may reach a
+node that does not have the challenge.
+
+**Packet size.** An ICMP "too big" may reach another node than the one that sent
+the packet, so path MTU discovery cannot be relied on. UDP is safe: answers stop
+at 1232 bytes. For TCP set `advmss 1220` on the default route and
+`net.ipv4.tcp_mtu_probing=1`.
+
+**ECMP** is router configuration. Hash on addresses, protocol and ports, never per
+packet. Turn on resilient hashing if the router has it: otherwise a change of one
+node also moves flows between the others.
+
+**BFD** tells the router within about a second that a node or its BIRD is gone;
+the DNS check takes about 7 s, on purpose. After BFD drops a session BIRD waits
+before it connects again: that is damping.
+
+**Test on the real network**, before use and after each change of the router:
+
+1. From another host, open 200 TCP connections to the service address, with a
+   query on each every second. Note `id.server` for each.
+2. Drain one node. Count the connections that break.
+3. Expected with resilient hashing: about the share of that node. Clearly more:
+   the hashing is not resilient. Breaks **before** the drain: per-packet balancing.
+4. Internet: ask from several outside networks, and measure the time from the
+   withdrawal to the last answer of the drained node. Set `drain_wait` above it.
+
+**Before the first announcement on the internet:** an own /24 and /48 and an AS
+number (or an upstream that announces the prefix for you); a ROA for each prefix
+with maximum length equal to its length, and route objects in the IRR; an export
+filter that lets only these prefixes out, tested; unicast addresses outside the
+anycast prefix.
+
+---
+
 ## Practice
 
 - **Every quarter,** with the newest real backup, on another machine:
@@ -315,3 +382,5 @@ the Sentinels last. Otherwise a failover happens in the middle of it.
 - `make check-sentinel` runs the planned failover of section 8, and kills servers.
 - `make check-dr` runs sections 1 to 6 a with two servers and a client that validates.
   Nothing it gets may be wrong, and it must always get an answer.
+- `make check-anycast` runs two anycast nodes behind a router, and fails them in
+  turn (section 9).

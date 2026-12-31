@@ -34,10 +34,12 @@
 SECRET_SRC := secret.c
 SECRET_HDR := secret.h
 WIRE_SRC   := dns_wire.c $(SECRET_SRC) secret_vk.c
-WIRE_HDR   := dns_wire.h $(SECRET_HDR) secret_vk.h
+WIRE_HDR   := dns_wire.h $(SECRET_HDR) secret_vk.h svc_listen.h
 # Shared privilege-drop / chroot / seccomp sandbox (sandbox.c/h); linked by the
 # daemons that confine themselves after binding (dnsd, resolverd).
-SANDBOX_SRC := sandbox.c
+# svc_listen.c/h (listen address lists, CLAUDE-anycast.md) goes with it: every
+# daemon that listens links both.
+SANDBOX_SRC := sandbox.c svc_listen.c
 # apid: HTTP front end; nghttp2 (HTTP/2) is its only extra dependency.
 # libpolicy and its runtime: dnsd and resolverd enforce the same code.
 POLICY_SRC := policy.c policy_store.c policy_live.c policy_geo.c
@@ -1271,7 +1273,7 @@ check-apid-concurrency: apid_debug
 check-mdnsd-lookup: tests/test_mdnsd_lookup.c mdnsd.c $(WIRE_SRC) $(WIRE_HDR) | ossl-sanity
 	@echo "  CC [TEST]  tests/test_mdnsd_lookup"
 	$(CC) $(CSTD) $(WARN) -Wno-unused-function $(DEBUG_FLAGS) $(INCLUDES) -I. \
-	      -o tests/test_mdnsd_lookup tests/test_mdnsd_lookup.c $(WIRE_SRC) $(LIBS)
+	      -o tests/test_mdnsd_lookup tests/test_mdnsd_lookup.c $(WIRE_SRC) svc_listen.c $(LIBS)
 	./tests/test_mdnsd_lookup
 
 # PERF-001 (CLAUDE-perf.md P1): with no PING before each command, a Valkey
@@ -2348,7 +2350,7 @@ check-acme-challenges: tests/test_certd_challenges.c certd.c $(WIRE_SRC) $(WIRE_
 	@echo "  CC [TEST]  tests/test_certd_challenges (RFC 8737 TLS-ALPN-01 + RFC 8738 IP identifiers)"
 	$(CC) $(CSTD) -Wall -Wextra -Wno-unused-function -DUNIT_TEST $(DEBUG_FLAGS) \
 	      $(INCLUDES) -I. -o tests/test_certd_challenges \
-	      tests/test_certd_challenges.c $(WIRE_SRC) $(LIBS)
+	      tests/test_certd_challenges.c $(WIRE_SRC) svc_listen.c $(LIBS)
 	./tests/test_certd_challenges
 
 # CLAUDE-certd.md Integration item: honor CAA (8659) before requesting
@@ -2392,6 +2394,40 @@ check-caa: certd_debug | ossl-sanity
 	 grep -q "Directory failed" /tmp/certd_caa_raw.log || { echo "  FAIL  several CAA records, one for this CA: refused"; cat /tmp/certd_caa_raw.log; exit 1; }; \
 	 grep -q "Directory failed" /tmp/certd_caa_none.log || { echo "  FAIL  no-CAA case did not proceed to attempt the CA"; cat /tmp/certd_caa_none.log; exit 1; }; \
 	 echo "  OK  mismatched CAA issue refuses (climbed to the zone apex); matching issue and absent CAA both proceed"
+
+# Listen address lists (CLAUDE-anycast.md Add 1): what is refused, and how a socket is bound.
+check-svc-listen: tests/test_svc_listen.c svc_listen.c svc_listen.h
+	@echo "  CHECK  listen address lists"
+	@$(CC) $(STD) $(WARN) -g -fsanitize=address,undefined -o tests/test_svc_listen tests/test_svc_listen.c svc_listen.c
+	@./tests/test_svc_listen; rc=$$?; rm -f tests/test_svc_listen; exit $$rc
+
+# Listen addresses (CLAUDE-anycast.md): asked from another network namespace.
+# Needs root; without it SKIPs, unless CHECK_STRICT=1.
+check-listen-dnsd: $(BIN_DEBUG) apid_debug
+	@echo "  CHECK  dnsd on listen addresses"
+	@python3 tests/test_listen_dnsd.py
+
+# doqd and doh3d need OpenSSL 4: the test takes their debug builds if they are
+# there, and says SKIP for one that is not.
+check-listen-front: $(BIN_DEBUG) resolverd_debug
+	@echo "  CHECK  resolverd, doqd, doh3d on listen addresses"
+	@python3 tests/test_listen_front.py
+
+check-listen-rest: $(BIN_DEBUG) eppd_debug mdnsd_debug
+	@echo "  CHECK  eppd and mdnsd on listen addresses"
+	@python3 tests/test_listen_rest.py
+
+check-anycast: $(BIN_DEBUG)
+	@echo "  CHECK  anycast: two nodes and a router"
+	@python3 tests/test_anycast.py
+
+check-anycastd: tools/anycastd tests/test_anycastd.py
+	@echo "  CHECK  anycastd with a stub birdc"
+	@python3 tests/test_anycastd.py
+
+check-listen-apid: $(BIN_DEBUG) apid_debug
+	@echo "  CHECK  apid on listen addresses"
+	@python3 tests/test_listen_apid.py
 
 # CLAUDE-certd.md Roadmap item: RFC 8739 STAR (short-term, automatically
 # renewed certs). tests/star_stub.py implements just enough ACME (dns-01
@@ -2544,7 +2580,7 @@ fuzz-doq: fuzz/fuzz_doq.c doqd.c quic_srv.c $(WIRE_SRC) $(WIRE_HDR) quic_srv.h |
 	clang -g -O1 -fsanitize=fuzzer,address,undefined -DUNIT_TEST -I. -I$(OSSL_INC) \
 	      -Wno-unused-function \
 	      -o fuzz/fuzz_doq \
-	      fuzz/fuzz_doq.c quic_srv.c $(WIRE_SRC) \
+	      fuzz/fuzz_doq.c quic_srv.c $(WIRE_SRC) svc_listen.c \
 	      -L$(OSSL_LIB) -lssl -lcrypto -lpthread -Wl,-rpath,$(OSSL_LIB)
 	mkdir -p fuzz/corpus_doq
 	./fuzz/fuzz_doq -max_total_time=60 fuzz/corpus_doq
@@ -4152,7 +4188,7 @@ DOQ_SKIP_RC = $(if $(filter 1,$(CHECK_STRICT)),1,0)
 check-doq: $(BIN_DEBUG) doqd_debug
 	@echo "  CC [TEST]  tests/test_doq"
 	@clang -std=c99 -D_GNU_SOURCE -g -fsanitize=address,undefined -DUNIT_TEST -I. \
-	      -Wno-unused-function -I$(OSSL_INC) -o tests/test_doq tests/test_doq.c quic_srv.c $(WIRE_SRC) \
+	      -Wno-unused-function -I$(OSSL_INC) -o tests/test_doq tests/test_doq.c quic_srv.c $(WIRE_SRC) svc_listen.c \
 	      -L$(OSSL_LIB) -lssl -lcrypto -lpthread -Wl,-rpath,$(OSSL_LIB)
 	./tests/test_doq
 	@echo "  CHECK  RFC 9250 DNS-over-QUIC (requires Valkey + kdig +quic + openssl)"

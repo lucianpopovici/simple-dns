@@ -839,6 +839,12 @@ void vkc_drop(vkc_conn_t *c);
 int vkc_call_to(vkc_conn_t *c, const char *host, int port, const char *pass, int retry,
                 vkc_reply_t *r, int argc, ...);
 
+/* GET key into out, telling absent from unreadable: 1 found, 0 absent, -1 it
+ * cannot be read or does not fit. For a setting whose absence means "open to
+ * everyone", as a listen address list does (CLAUDE-anycast.md). */
+int vkc_get3(vkc_conn_t *c, const char *host, int port, const char *pass, const char *key,
+             char *out, size_t olen);
+
 /* Per-key callback for a live keyspace-notification pmessage. `key` has the
  * "__keyspace@<db>__:" channel prefix already stripped — just the Valkey key
  * that changed. */

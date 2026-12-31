@@ -94,7 +94,9 @@ int quic_cert_loaded(quic_cert_slot_t *s) {
     return ok;
 }
 
-int quic_bind(int family, int port, const char **what) {
+int quic_bind(int family, const svc_addr_t *a, int port, const char **what) {
+    if (a)
+        return svc_bind(a, port, SOCK_DGRAM, 0, 0, what);
     *what = "socket";
     int fd = socket(family, SOCK_DGRAM, 0);
     if (fd < 0)

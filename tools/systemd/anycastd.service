@@ -1,0 +1,18 @@
+[Unit]
+Description=simple-dns anycast checker (announces a service address while its daemon answers)
+After=bird.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/anycastd run
+# A checker that crashes, hangs or is stopped withdraws the node.
+ExecStopPost=/usr/local/bin/anycastd withdraw
+WatchdogSec=15
+Restart=always
+RestartSec=2
+RuntimeDirectory=simple-dns-anycast
+RuntimeDirectoryPreserve=yes
+
+[Install]
+WantedBy=multi-user.target

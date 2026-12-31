@@ -1,0 +1,554 @@
+#!/usr/bin/env python3
+"""anycastd: announces a service address only while its daemon gives right
+answers (CLAUDE-anycast.md Add 6).
+
+    anycastd run                 the checker (a systemd service)
+    anycastd drain NAME          withdraw NAME and wait; before stopping it
+    anycastd undrain NAME        allow it again
+    anycastd status              state of every address
+    anycastd withdraw            disable the svc_ routes (ExecStopPost=)
+
+Settings: /etc/simple-dns/anycast.toml (-c, or ANYCASTD_CONFIG). It speaks to
+BIRD through birdc and changes nothing else: not the addresses, not Valkey.
+BIRD protocols are svc_<name>4 / 6 and, on the last-resort node, last_<name>4 / 6
+(tools/anycast/bird.conf.example). Python 3.11 or later, standard library only.
+"""
+import argparse
+import contextlib
+import fcntl
+import ipaddress
+import json
+import os
+import re
+import secrets
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import tomllib
+
+CONFIG = "/etc/simple-dns/anycast.toml"
+RUN_DIR = "/run/simple-dns-anycast"
+BIRD_SOCKET = "/run/bird/bird.ctl"
+QTYPE_A, QTYPE_SOA = 1, 6
+NOERROR, NXDOMAIN = 0, 3
+TCP_EVERY = 5  # rounds
+
+
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+class ConfigError(Exception):
+    pass
+
+
+# ── settings ────────────────────────────────────────────────────────────────
+class Service:
+    def __init__(self, name, t):
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,40}", name):
+            raise ConfigError(f"service name {name!r}: letters, digits and _ only")
+        self.name = name
+        known = {"addresses", "kind", "zone", "names", "port", "interval", "timeout",
+                 "fail_after", "healthy_after", "drain_wait", "last_resort"}
+        if set(t) - known:
+            raise ConfigError(f"{name}: unknown setting {sorted(set(t) - known)[0]!r}")
+        self.families = {}  # 4 / 6 -> addresses
+        for a in t.get("addresses", []):
+            try:
+                ip = ipaddress.ip_address(a)
+            except ValueError:
+                raise ConfigError(f"{name}: {a!r} is not an address") from None
+            if "%" in str(a) or ip.is_unspecified or ip.is_multicast:
+                raise ConfigError(f"{name}: {a!r} cannot be a service address")
+            self.families.setdefault(ip.version, []).append(str(ip))
+        if not self.families:
+            raise ConfigError(f"{name}: no addresses")
+        self.kind = t.get("kind", "authoritative")
+        self.zone = str(t.get("zone", "")).rstrip(".")
+        self.names = [str(n).rstrip(".") for n in t.get("names", [])]
+        if self.kind == "authoritative":
+            if not self.zone:
+                raise ConfigError(f"{name}: an authoritative service needs zone")
+        elif self.kind == "recursive":
+            if len({".".join(n.lower().split(".")[-2:]) for n in self.names}) < 2:
+                raise ConfigError(f"{name}: names needs two names in different domains")
+        else:
+            raise ConfigError(f"{name}: kind is authoritative or recursive")
+        try:
+            for n in [self.zone] if self.kind == "authoritative" else self.names:
+                encode_name(n)
+        except ValueError:
+            raise ConfigError(f"{name}: not a domain name: {n!r}") from None
+
+        def number(key, default, low):
+            v = t.get(key, default)
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not low <= v <= 86400:
+                raise ConfigError(f"{name}: {key} must be a number from {low}")
+            return v
+
+        self.port = int(number("port", 53, 1))
+        self.interval = number("interval", 2, 0.1)
+        self.timeout = number("timeout", 1, 0.1)
+        self.fail_after = int(number("fail_after", 3, 1))
+        self.healthy_after = number("healthy_after", 30, 0)
+        self.drain_wait = number("drain_wait", 10, 0)
+        self.last_resort = t.get("last_resort", False)
+        if not isinstance(self.last_resort, bool):
+            raise ConfigError(f"{name}: last_resort is true or false")
+
+    def protocols(self, family):
+        """(svc_, last_ or None)"""
+        return (f"svc_{self.name}{family}",
+                f"last_{self.name}{family}" if self.last_resort else None)
+
+    def drain_file(self):
+        return os.path.join(run_dir(), f"{self.name}.drain")
+
+
+class Config:
+    def __init__(self, path):
+        try:
+            with open(path, "rb") as f:
+                t = tomllib.load(f)
+        except (OSError, tomllib.TOMLDecodeError) as e:
+            raise ConfigError(f"{path}: {e}") from None
+        self.bird_socket = t.get("bird_socket", BIRD_SOCKET)
+        self.services = {n: Service(n, s) for n, s in t.get("service", {}).items()}
+        if not self.services:
+            raise ConfigError(f"{path}: no [service.<name>]")
+
+
+def run_dir():
+    return os.environ.get("ANYCASTD_RUN", RUN_DIR)
+
+
+@contextlib.contextmanager
+def bird_lock():
+    """Held around "look for the drain file, then set BIRD", so that a check in
+    progress cannot enable a route that drain has just disabled."""
+    os.makedirs(run_dir(), mode=0o755, exist_ok=True)
+    with open(os.path.join(run_dir(), "lock"), "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+# ── BIRD ────────────────────────────────────────────────────────────────────
+class Bird:
+    def __init__(self, socket_path):
+        self.argv = [os.environ.get("ANYCASTD_BIRDC", "birdc"), "-s", socket_path]
+
+    def _run(self, *cmd):
+        try:
+            r = subprocess.run([*self.argv, *cmd], capture_output=True, text=True, timeout=3,
+                               check=False)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return None, str(e)
+        if r.returncode != 0:
+            return None, (r.stderr or r.stdout).strip() or f"birdc status {r.returncode}"
+        return r.stdout, ""
+
+    def set(self, protocol, enabled):
+        """None, or why it failed. birdc exits 0 for errors too."""
+        out, why = self._run("enable" if enabled else "disable", protocol)
+        if out is None:
+            return why
+        if f"{protocol}: " not in out:
+            return out.strip().splitlines()[-1] if out.strip() else "no answer"
+        return None
+
+    def state(self, protocol):
+        """"up", "down", ... or None if BIRD does not answer"""
+        out, _ = self._run("show", "protocols", protocol)
+        for line in (out or "").splitlines():
+            field = line.split()
+            if len(field) >= 4 and field[0] == protocol:
+                return field[3]
+        return None
+
+    def running(self):
+        out, _ = self._run("show", "status")
+        return out is not None and "BIRD" in out
+
+
+# ── the check ───────────────────────────────────────────────────────────────
+def encode_name(name):
+    out = b""
+    for label in name.split("."):
+        raw = label.encode("ascii")
+        if not 0 < len(raw) < 64:
+            raise ValueError(name)
+        out += bytes([len(raw)]) + raw
+    if len(out) > 254:
+        raise ValueError(name)
+    return out + b"\0"
+
+
+def skip_name(msg, off):
+    while True:
+        if off >= len(msg):
+            raise ValueError("cut off")
+        n = msg[off]
+        if n >= 0xC0:
+            if off + 2 > len(msg):
+                raise ValueError("cut off")
+            return off + 2
+        if n >= 0x40:
+            raise ValueError("bad label")
+        off += 1 + n
+        if n == 0:
+            return off
+
+
+def parse_answer(msg, qid, question):
+    """(rcode, aa, types in the answer section); ValueError if it is not an
+    answer to this query."""
+    if len(msg) < 12 + len(question):
+        raise ValueError("cut off")
+    rid, flags, qd, an = struct.unpack(">HHHH", msg[:8])
+    if rid != qid or not flags & 0x8000 or qd != 1:
+        raise ValueError("not the answer")
+    got = msg[12:12 + len(question)]
+    if got[:-4].lower() != question[:-4].lower() or got[-4:] != question[-4:]:
+        raise ValueError("another question")
+    off = 12 + len(question)
+    types = []
+    for _ in range(an):
+        off = skip_name(msg, off)
+        if off + 10 > len(msg):
+            raise ValueError("cut off")
+        rtype, _cls, _ttl, rdlen = struct.unpack(">HHIH", msg[off:off + 10])
+        off += 10 + rdlen
+        if off > len(msg):
+            raise ValueError("cut off")
+        types.append(rtype)
+    return flags & 0x000F, bool(flags & 0x0400), types
+
+
+def recv_exact(s, n, deadline):
+    b = b""
+    while len(b) < n:
+        s.settimeout(max(0.001, deadline - time.monotonic()))
+        got = s.recv(n - len(b))
+        if not got:
+            raise OSError("closed early")
+        b += got
+    return b
+
+
+def ask(addr, port, name, qtype, timeout, tcp=False, rd=False):
+    qid = secrets.randbits(16)
+    question = encode_name(name) + struct.pack(">HH", qtype, 1)
+    query = struct.pack(">HHHHHH", qid, 0x0100 if rd else 0, 1, 0, 0, 0) + question
+    deadline = time.monotonic() + timeout
+    family = socket.AF_INET6 if ":" in addr else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM) as s:
+        s.settimeout(timeout)
+        s.connect((addr, port))  # an answer from another address does not arrive
+        if tcp:
+            s.sendall(struct.pack(">H", len(query)) + query)
+            n = struct.unpack(">H", recv_exact(s, 2, deadline))[0]
+            return parse_answer(recv_exact(s, n, deadline), qid, question)
+        s.send(query)
+        while True:  # a late answer to an earlier query is not this one
+            s.settimeout(max(0.001, deadline - time.monotonic()))
+            msg = s.recv(4096)
+            if msg[:2] == query[:2]:
+                return parse_answer(msg, qid, question)
+
+
+def check_soa(svc, addr, tcp):
+    rcode, aa, types = ask(addr, svc.port, svc.zone, QTYPE_SOA, svc.timeout, tcp=tcp)
+    if rcode != NOERROR or not aa or QTYPE_SOA not in types:
+        return f"SOA over {'TCP' if tcp else 'UDP'}: rcode {rcode}, AA {int(aa)}"
+    return None
+
+
+def check_random(svc, addr):
+    """A name not asked before: it has to come from the store, not from memory."""
+    name = f"{secrets.token_hex(8)}.{svc.zone}"
+    rcode, _aa, _types = ask(addr, svc.port, name, QTYPE_A, svc.timeout)
+    return None if rcode in (NOERROR, NXDOMAIN) else f"a new name: rcode {rcode}"
+
+
+def check_resolves(svc, addr, name, tcp):
+    rcode, _aa, types = ask(addr, svc.port, name, QTYPE_A, svc.timeout, tcp=tcp, rd=True)
+    return None if rcode == NOERROR and types else f"{name}: rcode {rcode}, {len(types)} records"
+
+
+def parallel(calls, limit):
+    """Run (label, function) pairs together; the result of each, None for a pass."""
+    out = [f"{label}: no result" for label, _ in calls]
+
+    def one(i, label, fn):
+        try:
+            why = fn()
+        except (OSError, ValueError) as e:
+            why = f"{label}: {e}"
+        out[i] = why
+
+    threads = [threading.Thread(target=one, args=(i, *c), daemon=True)
+               for i, c in enumerate(calls)]
+    for t in threads:
+        t.start()
+    end = time.monotonic() + limit
+    for t in threads:
+        t.join(max(0, end - time.monotonic()))
+    return list(out)
+
+
+def check_address(svc, addr, round_no):
+    """None, or why the daemon does not give a right answer at this address."""
+    tcp = round_no % TCP_EVERY == 0
+    if svc.kind == "authoritative":
+        calls = [("SOA over UDP", lambda: check_soa(svc, addr, False)),
+                 ("a new name", lambda: check_random(svc, addr))]
+        if tcp:
+            calls.append(("SOA over TCP", lambda: check_soa(svc, addr, True)))
+        return next((w for w in parallel(calls, svc.timeout + 0.5) if w), None)
+    for over_tcp in [False, True] if tcp else [False]:
+        results = parallel([(n, lambda n=n, t=over_tcp: check_resolves(svc, addr, n, t))
+                            for n in svc.names], svc.timeout + 0.5)
+        if all(results):  # one that resolves is enough
+            return results[0]
+    return None
+
+
+# ── state ───────────────────────────────────────────────────────────────────
+class Route:
+    """One service and address family: one svc_ route, judged on its own."""
+
+    def __init__(self, svc, family):
+        self.svc, self.family = svc, family
+        self.state = "down"
+        self.since = time.time()
+        self.failures = 0
+        self.ok_since = None
+        self.last = {a: None for a in svc.families[family]}  # addr -> (time, why)
+
+    def round(self, results, drained, now):
+        """results: {addr: why or None}"""
+        for addr, why in results.items():
+            if why:
+                self.last[addr] = (time.time(), why)
+        bad = next((f"{a}: {w}" for a, w in results.items() if w), None)
+        if bad:
+            self.failures += 1
+            self.ok_since = None
+        else:
+            self.failures = 0
+            if self.ok_since is None:
+                self.ok_since = now
+        new = self.state
+        if drained:
+            new = "drained"
+        elif self.state == "drained":
+            new = "down"
+            self.ok_since = None if bad else now
+        elif self.state == "up" and self.failures >= self.svc.fail_after:
+            new = "down"
+        elif (self.state == "down" and self.ok_since is not None
+              and now - self.ok_since >= self.svc.healthy_after):
+            new = "up"
+        if new != self.state:
+            log(f"{self.svc.name} IPv{self.family}: {self.state} -> {new}"
+                + (f" ({bad})" if new == "down" and bad else ""))
+            self.state = new
+            self.since = time.time()
+
+    def wanted(self):
+        """[(protocol, enabled)]"""
+        svc_p, last_p = self.svc.protocols(self.family)
+        out = [(svc_p, self.state == "up")]
+        if last_p:
+            out.append((last_p, self.state != "drained"))
+        return out
+
+
+class Watcher(threading.Thread):
+    def __init__(self, svc, bird, publish):
+        super().__init__(daemon=True, name=svc.name)
+        self.svc, self.bird, self.publish = svc, bird, publish
+        self.routes = [Route(svc, f) for f in sorted(svc.families)]
+        self.beat = time.monotonic()
+        self.stop = threading.Event()
+        self.bird_error = None
+
+    def run(self):
+        round_no = 0
+        due = time.monotonic()
+        while not self.stop.is_set():
+            round_no += 1
+            addrs = [a for r in self.routes for a in r.svc.families[r.family]]
+            results = dict(zip(addrs, parallel(
+                [(a, lambda a=a: check_address(self.svc, a, round_no)) for a in addrs],
+                2 * self.svc.timeout + 1.5)))
+            error = None
+            with bird_lock():
+                drained = os.path.exists(self.svc.drain_file())
+                now = time.monotonic()
+                for r in self.routes:
+                    r.round({a: results[a] for a in self.svc.families[r.family]}, drained, now)
+                    for protocol, enabled in r.wanted():  # every round: BIRD may have restarted
+                        error = self.bird.set(protocol, enabled) or error
+            if error != self.bird_error:
+                log(f"{self.svc.name}: BIRD: {error}" if error
+                    else f"{self.svc.name}: BIRD answers again")
+                self.bird_error = error
+            self.publish()
+            self.beat = time.monotonic()
+            due = max(due + self.svc.interval, time.monotonic())
+            self.stop.wait(due - time.monotonic())
+
+    def limit(self):
+        """longer than this without a round: stuck"""
+        return self.svc.interval + 2 * self.svc.timeout + 12
+
+
+def sd_notify(message):
+    path = os.environ.get("NOTIFY_SOCKET")
+    if not path:
+        return
+    if path.startswith("@"):
+        path = "\0" + path[1:]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+        with contextlib.suppress(OSError):
+            s.sendto(message.encode(), path)
+
+
+def cmd_run(cfg, _args):
+    bird = Bird(cfg.bird_socket)
+    os.makedirs(run_dir(), mode=0o755, exist_ok=True)
+    status_path = os.path.join(run_dir(), "status.json")
+    write_lock = threading.Lock()
+    watchers = []
+
+    def publish():
+        rows = [{"service": w.svc.name, "address": a, "state": r.state, "since": r.since,
+                 "last": r.last[a]}
+                for w in watchers for r in w.routes for a in w.svc.families[r.family]]
+        with write_lock:
+            with open(status_path + ".new", "w") as f:
+                json.dump({"written": time.time(), "rows": rows}, f)
+            os.replace(status_path + ".new", status_path)
+
+    watchers.extend(Watcher(s, bird, publish) for s in cfg.services.values())
+    done = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: done.set())
+    signal.signal(signal.SIGINT, lambda *_: done.set())
+    for w in watchers:
+        w.start()
+    sd_notify("READY=1")
+    while not done.wait(1):
+        for w in watchers:
+            if not w.is_alive() or time.monotonic() - w.beat > w.limit():
+                log(f"{w.svc.name}: the check has stopped; exiting")
+                return 1  # ExecStopPost= withdraws, Restart= starts again
+        sd_notify("WATCHDOG=1")
+    for w in watchers:
+        w.stop.set()
+    return 0
+
+
+# ── commands ────────────────────────────────────────────────────────────────
+def service(cfg, name):
+    if name not in cfg.services:
+        raise ConfigError(f"no [service.{name}] in the settings")
+    return cfg.services[name]
+
+
+def cmd_drain(cfg, args):
+    svc = service(cfg, args.name)
+    bird = Bird(cfg.bird_socket)
+    protocols = [p for f in svc.families for p in svc.protocols(f) if p]
+    with bird_lock():
+        with open(svc.drain_file(), "w"):
+            pass
+        if not bird.running():
+            log("drain: BIRD does not answer, so nothing is announced")
+            return 0
+        errors = [e for p in protocols if (e := bird.set(p, False))]
+        states = {p: bird.state(p) for p in protocols}
+    still = [p for p, s in states.items() if s != "down"]
+    if errors or still:
+        log(f"drain: not withdrawn: {', '.join(still)} {'; '.join(errors)}")
+        return 1
+    log(f"drain: {svc.name} withdrawn; waiting {svc.drain_wait} s")
+    time.sleep(svc.drain_wait)
+    return 0
+
+
+def cmd_undrain(cfg, args):
+    svc = service(cfg, args.name)
+    with bird_lock(), contextlib.suppress(FileNotFoundError):
+        os.unlink(svc.drain_file())
+    log(f"undrain: {svc.name} is announced after {svc.healthy_after} s of good checks")
+    return 0
+
+
+def cmd_status(cfg, _args):
+    try:
+        with open(os.path.join(run_dir(), "status.json")) as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        log(f"status: no checker has written its state: {e}")
+        return 1
+
+    def when(t):
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t))
+
+    stale = time.time() - data["written"] > 30
+    if stale:
+        print(f"NOT RUNNING: this is the state of {when(data['written'])}")
+    for row in data["rows"]:
+        last = f"  last failure {when(row['last'][0])}: {row['last'][1]}" if row["last"] else ""
+        print(f"{row['service']:<10} {row['address']:<39} {row['state']:<8} "
+              f"since {when(row['since'])}{last}")
+    return 1 if stale else 0
+
+
+def cmd_withdraw(args):
+    """Disable the svc_ routes, leave the last_ ones. It also runs after a crash,
+    so it does not give up when the settings cannot be read."""
+    try:
+        cfg = Config(args.config)
+        bird = Bird(cfg.bird_socket)
+        protocols = [s.protocols(f)[0] for s in cfg.services.values() for f in s.families]
+    except ConfigError as e:
+        log(f"withdraw: {e}; disabling every svc_ protocol")
+        bird = Bird(BIRD_SOCKET)
+        protocols = ['"svc_*"']
+        out, why = bird._run("disable", protocols[0])
+        return 0 if out is not None else 1
+    with bird_lock():
+        errors = [f"{p}: {e}" for p in protocols if (e := bird.set(p, False))]
+    if errors:
+        log("withdraw: " + "; ".join(errors))
+    return 1 if errors else 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="anycastd", description=__doc__.split("\n\n")[0])
+    ap.add_argument("-c", "--config", default=os.environ.get("ANYCASTD_CONFIG", CONFIG))
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("run", "status", "withdraw"):
+        sub.add_parser(name)
+    for name in ("drain", "undrain"):
+        sub.add_parser(name).add_argument("name")
+    args = ap.parse_args(argv)
+    try:
+        if args.cmd == "withdraw":
+            return cmd_withdraw(args)
+        cfg = Config(args.config)
+        return {"run": cmd_run, "status": cmd_status, "drain": cmd_drain,
+                "undrain": cmd_undrain}[args.cmd](cfg, args)
+    except ConfigError as e:
+        log(f"anycastd: {e}")
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
