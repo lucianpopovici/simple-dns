@@ -935,7 +935,13 @@ static int startup_config(void) {
     int doh_tls = config_int("config:doh_tls_port", 0, 1, 65535);
     char backend[32] = "dnsd";
     vk_get("config:doh_backend", backend, sizeof(backend));
-    if (g_port == https || (g_port == doh_tls && strcmp(backend, "resolverd"))) {
+    /* With a management address of its own apid's https_port is another origin
+     * (CLAUDE-anycast.md Add 4). */
+    char mgmt[8] = "";
+    const char *env = getenv("APID_MGMT_LISTEN");
+    int separate =
+        (env && *env) || (vk_get("config:apid_mgmt_listen", mgmt, sizeof(mgmt)) && mgmt[0]);
+    if ((g_port == https && !separate) || (g_port == doh_tls && strcmp(backend, "resolverd"))) {
         dns_log(LOG_ERR, "[doh3d] config:doh3_port %d is a port apid answers from dnsd\n", g_port);
         return -1;
     }

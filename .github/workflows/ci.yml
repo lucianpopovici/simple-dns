@@ -515,7 +515,7 @@ jobs:
         # Built first, so that nothing in the tree is made by root.
         run: |
           make debug apid_debug resolverd_debug OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
-          sudo env CHECK_STRICT=1 PYTHONDONTWRITEBYTECODE=1 make check-listen-dnsd check-listen-front OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+          sudo env CHECK_STRICT=1 PYTHONDONTWRITEBYTECODE=1 make check-listen-dnsd check-listen-front check-listen-apid OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
       - name: Response policy enforced by dnsd (denial proofs validated)
         if: ${{ !cancelled() }}

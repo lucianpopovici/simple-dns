@@ -127,6 +127,19 @@ another number serves HTTP/1.0 there while 8053 speaks HTTP/2.
 **Breaking change:** the TLS port speaks only HTTP/2, so clients must offer ALPN
 `h2`. Management is not possible over HTTP/1.0: it needs HTTPS.
 
+### Management and public DoH on their own addresses
+
+`config:apid_mgmt_listen` (env `APID_MGMT_LISTEN`) takes `https_port`,
+`http_port` and `http1_port`; `config:apid_doh_listen` (`APID_DOH_LISTEN`) takes
+`doh_tls_port`. With both set, public DoH and management may use the same port,
+443 for example. `apid` does not start with a DoH list and no management list, or
+with an address in both.
+
+**Release note:** without `apid_mgmt_listen`, `apid` now listens on IPv6 as well
+as IPv4. On a host with IPv6 the management ports become reachable over it.
+Management still needs the client certificate, but the cleartext port (8053:
+DoH, metrics, DDNS) does not. **Check the firewall before upgrading.**
+
 ### Public DoH
 
 `config:doh_tls_port` (for example `443`) serves DoH to clients without a

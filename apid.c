@@ -18,6 +18,12 @@
  *     read-only endpoint).
  *
  * Listeners, one protocol each (CLAUDE-apid-http2.md Add 3); 0 turns one off:
+ *   config:apid_mgmt_listen   Addresses of http_port, http1_port and https_port
+ *   config:apid_doh_listen    Addresses of doh_tls_port (public DoH)
+ *                             (env APID_MGMT_LISTEN / APID_DOH_LISTEN win;
+ *                             CLAUDE-anycast.md). Not set: the wildcard, IPv4
+ *                             and IPv6. apid_doh_listen needs apid_mgmt_listen,
+ *                             and no address may be in both.
  *   config:http_port   (8053) cleartext — is_mgmt=0: DoH, health, metrics,
  *                      DDNS /update + /delete gated by config:ddns_secret and
  *                      config:ddns_allow_suffix. HTTP/1.0 unless http1_port
@@ -74,6 +80,7 @@
 #include "relay_pool.h"
 #include "policy_live.h"
 #include "sandbox.h"
+#include "svc_listen.h"
 
 #define HTTP_BUF 16384
 #define MAX_PEM 65536
@@ -1163,7 +1170,8 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
         int restart = !strcmp(cfgkey, "http_port") || !strcmp(cfgkey, "https_port") ||
                       !strcmp(cfgkey, "http1_port") || !strcmp(cfgkey, "doh_tls_port") ||
                       !strcmp(cfgkey, "doh_backend") || !strcmp(cfgkey, "doh_resolver_port") ||
-                      !strcmp(cfgkey, "doh_max_conns");
+                      !strcmp(cfgkey, "doh_max_conns") || !strcmp(cfgkey, "apid_mgmt_listen") ||
+                      !strcmp(cfgkey, "apid_doh_listen");
         snprintf(rb, sizeof(rb), "ok: config:%s updated (%s)\n", cfgkey,
                  restart ? "restart apid" : "dnsd applies it live");
         api_send(rs, 200, rb);
@@ -1722,17 +1730,28 @@ static void h2_cfg_public(apid_h2_cfg_t *cfg) {
 }
 
 /* ── Listeners ───────────────────────────────────────────────────────────── */
-static int listen_on(int port) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+/* A socket on the wildcard address of one family. */
+static int listen_wildcard(int family, int port) {
+    int fd = socket(family, SOCK_STREAM, 0);
     if (fd < 0)
         return -1;
     int opt = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-    struct sockaddr_in sa = {.sin_family = AF_INET,
-                             .sin_port = htons(port),
-                             .sin_addr.s_addr = INADDR_ANY};
-    if (bind(fd, (struct sockaddr *) &sa, sizeof(sa)) < 0) {
-        dns_log(LOG_ERR, "[apid] bind :%d failed: %s\n", port, strerror(errno));
+    struct sockaddr_storage ss;
+    socklen_t len;
+    memset(&ss, 0, sizeof(ss));
+    ss.ss_family = (sa_family_t) family;
+    if (family == AF_INET6) {
+        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &opt, sizeof(opt));
+        ((struct sockaddr_in6 *) &ss)->sin6_port = htons((uint16_t) port);
+        len = sizeof(struct sockaddr_in6);
+    } else {
+        ((struct sockaddr_in *) &ss)->sin_port = htons((uint16_t) port);
+        len = sizeof(struct sockaddr_in);
+    }
+    if (bind(fd, (struct sockaddr *) &ss, len) < 0) {
+        dns_log(LOG_ERR, "[apid] bind %s :%d failed: %s\n", family == AF_INET6 ? "[::]" : "0.0.0.0",
+                port, strerror(errno));
         close(fd);
         return -1;
     }
@@ -1855,16 +1874,114 @@ static void apid_dispatch(int cfd, listener_t kind) {
 
 /* Listener sockets are bound in main() before sandbox_apply() (a port < 1024
  * needs root); the accept loops only serve them. */
-static int g_listen_fd[LISTEN_COUNT] = {-1, -1, -1, -1};
+/* One socket for each kind and address, at most. */
+#define LISTENERS_MAX (LISTEN_COUNT * SVC_ADDR_MAX)
+static apid_conn_t g_listeners[LISTENERS_MAX];
+static int g_nlisteners = 0;
+
+static void listener_add(int fd, listener_t kind) {
+    if (g_nlisteners >= LISTENERS_MAX) { /* cannot happen: the lists are bounded */
+        close(fd);
+        return;
+    }
+    g_listeners[g_nlisteners].fd = fd;
+    g_listeners[g_nlisteners].kind = kind;
+    g_nlisteners++;
+}
 
 static void *accept_thread(void *arg) {
-    listener_t kind = (listener_t) (intptr_t) arg;
+    const apid_conn_t *l = arg;
     for (;;) {
-        int cfd = accept(g_listen_fd[kind], NULL, NULL);
+        int cfd = accept(l->fd, NULL, NULL);
         if (cfd >= 0)
-            apid_dispatch(cfd, kind);
+            apid_dispatch(cfd, l->kind);
     }
     return NULL;
+}
+
+/* ── Listen address lists (CLAUDE-anycast.md Add 4) ─────────────────────────
+ * config:apid_mgmt_listen takes the three management ports, and
+ * config:apid_doh_listen the public DoH port, so that public DoH can sit on an
+ * anycast address where nothing answers for management. Without a list: the
+ * wildcard, IPv4 and IPv6. */
+typedef struct {
+    svc_addr_t a[SVC_ADDR_MAX];
+    int n;
+} listen_list_t;
+static listen_list_t g_mgmt_listen;
+static listen_list_t g_doh_listen;
+
+static int load_listen_list(const char *var, const char *key, listen_list_t *l) {
+    char list[2048] = "";
+    const char *env = getenv(var);
+    if (!env || !*env) {
+        pthread_mutex_lock(&g_vk_mutex);
+        int rc =
+            vkc_get3(&vk, g_valkey_host, g_valkey_port, g_valkey_pass, key, list, sizeof(list));
+        pthread_mutex_unlock(&g_vk_mutex);
+        if (rc < 0) {
+            dns_log(LOG_ERR, "[apid] FATAL: %s cannot be read\n", key);
+            return -1;
+        }
+    }
+    l->n = svc_listen_load(var, key, list, l->a, SVC_ADDR_MAX, dns_log);
+    return l->n < 0 ? -1 : 0;
+}
+
+/* The separation of management and public DoH is enforced, not left to care. */
+static int load_listen_config(void) {
+    if (load_listen_list("APID_MGMT_LISTEN", "config:apid_mgmt_listen", &g_mgmt_listen) != 0 ||
+        load_listen_list("APID_DOH_LISTEN", "config:apid_doh_listen", &g_doh_listen) != 0)
+        return -1;
+    if (g_doh_listen.n && !g_mgmt_listen.n) {
+        dns_log(LOG_ERR, "[apid] FATAL: config:apid_doh_listen is set and config:apid_mgmt_listen "
+                         "is not: management would answer on the DoH address too\n");
+        return -1;
+    }
+    for (int i = 0; i < g_mgmt_listen.n; i++)
+        for (int j = 0; j < g_doh_listen.n; j++)
+            if (svc_addr_equal(&g_mgmt_listen.a[i], &g_doh_listen.a[j])) {
+                char text[INET6_ADDRSTRLEN];
+                dns_log(LOG_ERR,
+                        "[apid] FATAL: %s is in config:apid_mgmt_listen and in "
+                        "config:apid_doh_listen\n",
+                        svc_addr_text(&g_mgmt_listen.a[i], text));
+                return -1;
+            }
+    return 0;
+}
+
+/* Open one kind of listener. -1: apid must not start. */
+static int listeners_open(listener_t kind, int port, const char *what) {
+    const listen_list_t *l = kind == LISTEN_DOH ? &g_doh_listen : &g_mgmt_listen;
+    char text[INET6_ADDRSTRLEN];
+    for (int i = 0; i < l->n; i++) {
+        const char *step = "";
+        int fd = svc_bind(&l->a[i], port, SOCK_STREAM, 16, 0, &step);
+        if (fd < 0) {
+            int e = errno;
+            dns_log(LOG_ERR, "[apid] FATAL: %s: cannot listen on %s port %d (%s): %s\n", what,
+                    svc_addr_text(&l->a[i], text), port, step, strerror(e));
+            return -1;
+        }
+        listener_add(fd, kind);
+        dns_log(LOG_NOTICE, "[apid] %s on %s port %d\n", what, svc_addr_text(&l->a[i], text), port);
+    }
+    if (l->n)
+        return 0;
+    int fd = listen_wildcard(AF_INET, port);
+    if (fd >= 0) {
+        listener_add(fd, kind);
+        dns_log(LOG_NOTICE, "[apid] %s on :%d\n", what, port);
+    } else if (kind == LISTEN_HTTP1 || kind == LISTEN_DOH) {
+        /* a silently missing port is worse than a failed start */
+        dns_log(LOG_ERR, "[apid] FATAL: %s :%d cannot be bound\n", what, port);
+        return -1;
+    }
+    fd = listen_wildcard(AF_INET6, port); /* not needed to start: a host without IPv6 */
+    if (fd >= 0)
+        listener_add(fd, kind);
+    return 0;
 }
 
 /* CSA-SBX-002: apid parses untrusted HTTP/TLS, so it confines itself like
@@ -1905,7 +2022,8 @@ static int load_port(const char *key, int *port) {
 }
 
 /* Each port speaks one protocol, so no two may share a number, except that
- * http1_port == http_port means "HTTP/1.0 only there". */
+ * http1_port == http_port means "HTTP/1.0 only there", and that public DoH and
+ * a management port may, when both have their own addresses. */
 static int check_ports(void) {
     const struct {
         const char *key;
@@ -1919,6 +2037,9 @@ static int check_ports(void) {
             if (!p[i].port || p[i].port != p[j].port)
                 continue;
             if (!strcmp(p[i].key, "config:http_port") && !strcmp(p[j].key, "config:http1_port"))
+                continue;
+            /* config:doh_tls_port is the last one: the only one on other addresses */
+            if (!strcmp(p[j].key, "config:doh_tls_port") && g_mgmt_listen.n && g_doh_listen.n)
                 continue;
             dns_log(LOG_ERR, "[apid] FATAL: %s and %s are both %d\n", p[i].key, p[j].key,
                     p[i].port);
@@ -1969,7 +2090,7 @@ static int load_config(void) {
         return -1;
     if (g_http1_port < 0)
         g_http1_port = g_http_port;
-    if (check_ports() != 0 || load_doh_config() != 0)
+    if (load_listen_config() != 0 || check_ports() != 0 || load_doh_config() != 0)
         return -1;
     if (vk_get("config:dns_port", val, sizeof(val)) && val[0])
         g_dns_port = atoi(val);
@@ -2028,23 +2149,15 @@ int main(int argc, char **argv) {
         "HTTP/2 cleartext (DoH + DDNS)", "HTTP/1.0 cleartext (DoH + DDNS)",
         "HTTP/2 over TLS (DoH + mgmt)", "HTTP/2 over TLS (public DoH)"};
     dns_log(LOG_NOTICE, "[apid] Starting: dnsd at 127.0.0.1:%d\n", g_dns_port);
-    int bound = 0;
     for (int i = 0; i < LISTEN_COUNT; i++) {
         if (!ports[i]) {
             dns_log(LOG_NOTICE, "[apid] %s: off\n", what[i]);
             continue;
         }
-        g_listen_fd[i] = listen_on(ports[i]);
-        if (g_listen_fd[i] >= 0) {
-            dns_log(LOG_NOTICE, "[apid] %s on :%d\n", what[i], ports[i]);
-            bound++;
-        } else if (i == LISTEN_HTTP1 || i == LISTEN_DOH) {
-            /* a silently missing port is worse than a failed start */
-            dns_log(LOG_ERR, "[apid] FATAL: %s :%d cannot be bound\n", what[i], ports[i]);
+        if (listeners_open((listener_t) i, ports[i], what[i]) != 0)
             return 1;
-        }
     }
-    if (!bound) {
+    if (!g_nlisteners) {
         dns_log(LOG_ERR, "[apid] FATAL: no listener could be bound\n");
         return 1;
     }
@@ -2080,11 +2193,9 @@ int main(int argc, char **argv) {
     kcfg.tag = "apid";
     if (pthread_create(&t3, NULL, keyspace_watch_loop, &kcfg) == 0)
         pthread_detach(t3);
-    for (int i = 0; i < LISTEN_COUNT; i++) {
+    for (int i = 0; i < g_nlisteners; i++) {
         pthread_t tid;
-        if (g_listen_fd[i] < 0)
-            continue;
-        if (pthread_create(&tid, NULL, accept_thread, (void *) (intptr_t) i) != 0) {
+        if (pthread_create(&tid, NULL, accept_thread, &g_listeners[i]) != 0) {
             dns_log(LOG_ERR, "[apid] FATAL: cannot start a listener thread\n");
             return 1;
         }

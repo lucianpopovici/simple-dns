@@ -202,6 +202,16 @@ def quic(lab, resolverd, dot_env, listed):
         check(h.poll() is None and "Sanitizer" not in lab.log("doh3d16"),
               "16 addresses: no sanitiser report")
         lab.stop(h)
+        # apid's https_port is another origin once management has its own address
+        lab.kv("del", "config:doh3d_listen")
+        lab.kv("set", "config:https_port", str(DOH3_PORT))
+        p = lab.spawn("refused", [DOH3D])
+        check(lab.exits(p) == 1, "doh3_port = https_port, no management list: status 1")
+        lab.kv("set", "config:apid_mgmt_listen", netlab.SVC4[0])
+        h = lab.spawn("doh3d-same", [DOH3D])
+        netlab.time.sleep(2)
+        check(h.poll() is None, "with config:apid_mgmt_listen set, doh3d starts")
+        lab.stop(h)
         lab.stop(r)
         lab.stop(d)
     else:
