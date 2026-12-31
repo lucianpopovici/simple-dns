@@ -160,7 +160,8 @@ vk DEL config:primary_host
 ```
 
 Set what a primary needs: `config:notify_targets` (the other secondaries),
-`config:axfr_allow`, `config:tsig_*`, `config:update_*`. Restart its `dnsd`. On each other
+`config:axfr_allow`, `config:tsig_*`, `config:update_*`, and for each view its own `axfr_allow`
+and `notify` (README, "Different records for some clients"). Restart its `dnsd`. On each other
 secondary set `config:primary_host` to it, and restart. If the DNSSEC keys are not there,
 go to section 6 before you start it.
 
@@ -325,7 +326,7 @@ The same service address on several nodes, announced by BGP (`CLAUDE-anycast.md`
 
 | Case | What to do |
 |------|------------|
-| Add a node | Zone data, keys (`dns-secret copy`) and the same `config:cookie_secret` first; ask it over unicast; then `anycastd undrain dnsd` |
+| Add a node | Zone data, views, policy, keys (`dns-secret copy`) and the same `config:cookie_secret` first; every view in `views` of its `anycast.toml`; ask it over unicast; then `anycastd undrain dnsd` |
 | Maintenance | One node at a time. See on the router that another one is announced, then `systemctl stop dnsd` (the drop-in drains first) |
 | Which node answers? | `dig CH TXT id.server @192.0.2.53` |
 | A node stays withdrawn | `anycastd status`, then the reason it gives |
@@ -333,7 +334,7 @@ The same service address on several nodes, announced by BGP (`CLAUDE-anycast.md`
 
 | Same on all nodes | Different on each node |
 |-------------------|------------------------|
-| `config:cookie_secret`, DNSSEC keys, policy, certificates | `config:nsid` (not set: the host name, which is right) |
+| `config:cookie_secret`, DNSSEC keys, policy, views, certificates | `config:nsid` (not set: the host name, which is right) |
 | Zone data, within the time a transfer needs | Unicast address; `DNS_LISTEN` if Valkey is shared |
 
 **Unicast only:** transfers, NOTIFY, UPDATE, Valkey, `eppd`, `apid` management,

@@ -1,16 +1,16 @@
 # Split-horizon views — different records for different clients
 
 Feature spec for `dnsd`. D1–D4 and P1–P4 were decided by the owner 2026-12-31.
-**Status: Adds 1–3 built 2026-12-31 (`make check-views`). Next: Add 4.**
+**Status: all built 2026-12-31 (`make check-views`).**
 
 | Add | Feature | Component | Status |
 |----:|---------|-----------|--------|
 | 1 | View zones, and answers from them | dnsd | **Done** |
 | 2 | `view` in a policy | libpolicy, `policy-test` | **Done** |
 | 3 | Writing records into a view | apid, dashboard | **Done** |
-| 4 | Views on the secondaries | dnsd | Specced |
+| 4 | Views on the secondaries | dnsd, `anycastd` | **Done** |
 
-Order: 1, 2, 3, 4. Do not enable views on a zone with secondaries before Add 4.
+A zone with secondaries: set them up in the order that the README gives.
 
 ---
 
@@ -136,8 +136,7 @@ names: 1–32 of `a-z 0-9 -`. A view whose base zone is not served is ignored, a
   clients get SERVFAIL.
 - A transfer is answered only for the exact name of a zone. Before, any name below a zone
   returned the whole zone; for a view's name that would have been the public one.
-- A secondary does not transfer views yet. One that lists a view answers SERVFAIL in it.
-- NOTIFY and the serial of a view are left alone until Adds 3 and 4.
+- A secondary that lists a view and has not loaded it answers SERVFAIL in it.
 
 ---
 
@@ -208,12 +207,23 @@ daemon refuses to load the version.
 `dnsd` has one TSIG key. A third-party secondary that shares it must not be in the view's
 `axfr_allow`.
 
+**As built:**
+
+- **An SOA query for the view's name is not answered**, not even with TSIG. `dnsd` pulls with
+  IXFR, which carries the serial, so nothing needs it.
+- Without a TSIG key the primary gives out no view, and a secondary does not ask for one.
+- The refusal is byte for byte that of a view that does not exist. The log has the reason.
+- Records with a name outside the zone are ignored and logged, for ordinary zones as well.
+- `/zone/add` with `view=` and `axfr_allow=` or `notify=` also changes a view that exists.
+- `dns_view_ready{view,zone}` is 1 if the zone and the view are loaded and a policy in force
+  gives the view. `anycastd` announces a node only with all of the `views` in its settings
+  ready. They have to be listed there: a node cannot know what it lacks.
+
 ---
 
 ## Test
 
-`make check-views` (own Valkeys) covers Adds 1–3. With Add 4: one primary, one `dnsd`
-secondary, clients on two loopback addresses in different policies. Every acceptance line above, on both servers;
+`make check-views` (own Valkeys): one primary, one `dnsd` secondary, clients on two loopback addresses in different policies. Every acceptance line above, on both servers;
 the validator as each client; Valkey stopped, and a view not loaded yet, never give the
 public answer inside; a transfer without TSIG, from a wrong address, and with a view name
 that does not exist look the same. ThreadSanitizer run while views come and go.

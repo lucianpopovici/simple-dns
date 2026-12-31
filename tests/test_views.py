@@ -3,11 +3,14 @@
 
   test_views.py DNSD POLICY_TEST        answers inside and outside
   test_views.py write DNSD POLICY_TEST APID   the records written by apid (Add 3)
+  test_views.py replicate DNSD POLICY_TEST    views on a secondary (Add 4)
   test_views.py tsan DNSD POLICY_TEST   views come and go under load
 
 Starts its own Valkey. A client at IN is in the view, one at OUT is not.
 """
 import os
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -22,6 +25,8 @@ import dns.message
 import dns.query
 import dns.rcode
 import dns.rdatatype
+import dns.tsig
+import dns.tsigkeyring
 import dns.zone
 
 import dnssec_keys as K
@@ -31,6 +36,7 @@ from dnssec_validate import bitmap_types, denial_record, dnskeys, validate_secti
 IN, OUT = "127.0.0.2", "127.0.0.3"
 V = "inside._view." + A
 T = dns.rdatatype
+SERVER = PORT  # the one that ask() asks
 POLICY = """policy staff
   identify net=%s
   view inside
@@ -63,7 +69,7 @@ def ask(src, name, rdtype="A", do=True, tcp=False, co=False, options=None, timeo
     if co:
         q.ednsflags |= 0x4000
     fn = dns.query.tcp if tcp else dns.query.udp
-    r = fn(q, "127.0.0.1", port=PORT, source=src, timeout=timeout)
+    r = fn(q, "127.0.0.1", port=SERVER, source=src, timeout=timeout)
     return ask(src, name, rdtype, do, True, co, options, timeout) if r.flags & dns.flags.TC else r
 
 
@@ -172,7 +178,7 @@ def proofs(s):
         print("  -- validator, " + mode)
         s.v("SET", "config:dnssec_nsec_mode", mode)
         time.sleep(1.5)
-        keys, _ = dnskeys("127.0.0.1", PORT, A + ".")
+        keys, _ = dnskeys("127.0.0.1", SERVER, A + ".")
 
         def valid(r):
             return (validate_section(r.answer, A + ".", keys, "answer") +
@@ -281,34 +287,154 @@ def without_valkey(s, stale):
     print("        " + " ".join(lines))
 
 
-def secondary(s, exe, tool):
-    """Views are not transferred yet (Add 4): one that is listed on a secondary has no records
-    there, so its clients must get no answer rather than the public one."""
-    print("  -- on a secondary")
-    main_port, K.VPORT = K.VPORT, K.VPORT + 1
-    try:
-        v2 = K.Valkey()
-        K.running.append(v2.proc)
-        v2.setup(policy_enabled=1, zone_role="secondary", primary_host="127.0.0.1", primary_port=PORT,
-                 primary_tls=0, soa_refresh=3600, soa_retry=1, metrics_port=METRICS + 20,
-                 dot_port=K.DOT + 20)
-        for k in v2("KEYS", "zone:*"):
-            v2("DEL", k)
-        v2("SET", "zone_table:" + V, "ns1.%s|hostmaster.%s|7|3600|900|604800|300||" % (A, A))
-        s.policy(POLICY)
-        d = K.Dnsd(exe, os.path.join(v2.dir, "dnsd.log"), port=PORT + 20, metrics=METRICS + 20)
+SECRET, KEYNAME = "c2VjcmV0LWZvci10aGUtdGVzdC1vZi12aWV3cw==", "xfr-key"
+PORT2, METRICS2 = PORT + 20, METRICS + 20
 
-        def at(src):
-            q = dns.message.make_query(n("www"), "A")
-            return dns.query.udp(q, "127.0.0.1", port=PORT + 20, source=src, timeout=4)
-        check(until(lambda: data(at(OUT)) == ["192.0.2.1"], 20), "the zone is loaded")
-        r = at(IN)
-        check(rc(r) == "SERVFAIL" and not r.answer, "SERVFAIL inside", r)
-        check(d.alive(), "dnsd still runs")
-        d.stop()
-        v2.proc.kill()
+
+class Secondary(Setup):
+    """A dnsd that has the view in its zone_table and nothing else of it."""
+
+    def __init__(self, exe, tool, primary, **config):
+        main_port, K.VPORT = K.VPORT, K.VPORT + 1
+        try:
+            self.vport, self.tool = K.VPORT, tool
+            self.v = v = K.Valkey()
+            K.running.append(v.proc)
+            v.setup(**dict(dict(policy_enabled=1, zone_role="secondary", primary_host="127.0.0.1",
+                                primary_port=PORT, primary_tls=0, soa_refresh=3600, soa_retry=1,
+                                metrics_port=METRICS2, dot_port=K.DOT + 20, tsig_key_name=KEYNAME,
+                                tsig_secret_b64=SECRET), **config))
+            for k in v("KEYS", "zone:*"):
+                v("DEL", k)
+            for k in primary.v("KEYS", "dnssec:%s:*" % A):  # dns-secret copy
+                v("SET", k, primary.v("GET", k))
+            self.policy(POLICY)
+            self.d = K.Dnsd(exe, os.path.join(v.dir, "dnsd.log"), port=PORT2, metrics=METRICS2)
+        finally:
+            K.VPORT = main_port
+
+    def policy(self, text):
+        main_port, K.VPORT = K.VPORT, self.vport
+        try:
+            return super().policy(text)
+        finally:
+            K.VPORT = main_port
+
+    def list_view(self):
+        self.v("SET", "zone_table:" + V, "a|b|1|3600|1|604800|300||")
+
+
+def ready(port):
+    with urllib.request.urlopen("http://127.0.0.1:%d/metrics" % port, timeout=5) as f:
+        m = [x for x in f.read().decode().splitlines() if x.startswith("dns_view_ready")]
+    return m[0].split()[-1] if m else None
+
+
+def transfer(zone, src="127.0.0.1", signed=True):
+    """The records, or the bytes of the refusal without its ID."""
+    q = dns.message.make_query(zone, "AXFR")
+    if signed:
+        q.use_tsig(dns.tsigkeyring.from_text({KEYNAME: SECRET}), KEYNAME, algorithm=dns.tsig.HMAC_SHA256)
+    out, soas = [], 0
+    with socket.create_connection(("127.0.0.1", PORT), 5, (src, 0)) as s:
+        f = s.makefile("rb")
+        w = q.to_wire()
+        s.sendall(len(w).to_bytes(2, "big") + w)
+        while soas < 2:
+            w = f.read(int.from_bytes(f.read(2), "big"))
+            if w[3] & 15:
+                return w[2:4], w[4:12]
+            for rr in dns.message.from_wire(w, ignore_trailing=True, keyring=False).answer:
+                soas += rr.rdtype == T.SOA
+                out.append((rr.name.to_text(), T.to_text(rr.rdtype)))
+    return out
+
+
+def replicate(exe, tool):
+    global SERVER
+    s = Setup(exe, tool, tsig_key_name=KEYNAME, tsig_secret_b64=SECRET, notify_targets="127.0.0.1:%d" % PORT2)
+    s2 = None
+
+    def lists(allow, notify=""):
+        s.v("SET", "zone_table:" + V, "a|b|7|3600|900|604800|300|%s|%s" % (allow, notify))
+        time.sleep(1)
+    try:
+        print("  -- who may transfer a view")
+        nowhere = "none._view." + A
+        refused = transfer(nowhere)
+        check(transfer(V) == refused, "no list: refused, also to addresses in config:axfr_allow", refused)
+        lists("127.0.0.1", "127.0.0.1:%d" % PORT2)
+        check(transfer(V, "127.0.0.9") == refused, "an address not in it: like a view that does not exist")
+        check(transfer(V, signed=False) == transfer(nowhere, signed=False), "unsigned: the same")
+        got_ = transfer(V)
+        check(("www.%s." % A, "A") in got_ and ("deep.under.ent.%s." % A, "A") in got_ and
+              not [x for x in got_ if x[1] == "DNSKEY"], "in it and signed: its records, with their names", got_)
+        check(("only.%s." % A, "A") not in transfer(A), "the zone's transfer has nothing of it")
+        check(ready(METRICS) == "1", "ready on the primary")
+
+        print("  -- on a secondary")
+        s.v("SET", "zone:%s:A:www.evil.test" % V, "300|10.6.6.6")
+        s2 = Secondary(exe, tool, s)
+        SERVER = PORT2
+        check(until(lambda: got(OUT, n("www")) == ["192.0.2.1"], 20), "the zone is loaded")
+        check(ready(METRICS2) is None, "not ready without the view")
+        s.d.proc.send_signal(signal.SIGSTOP)
+        s2.list_view()
+        seen = set()
+        until(lambda: seen.add((rc(ask(IN, n("www"), timeout=9)))) or "SERVFAIL" in seen, 5)
+        check("SERVFAIL" in seen and ready(METRICS2) == "0", "listed but not loaded: SERVFAIL, and not ready")
+        s.d.proc.send_signal(signal.SIGCONT)
+        check(until(lambda: got(IN, n("www")) == ["10.0.0.1"], 25), "loaded")
+        check(ready(METRICS2) == "1", "ready")
+        check(not s2.v("KEYS", "zone:*evil*") and "outside the zone" in s2.d.text(),
+              "a name outside the zone is ignored, and logged")
+        answers(s2)
+        proofs(s2)
+
+        print("  -- changes")
+
+        def change(what, src, name, want, t="A"):
+            s.v("INCR", "config:zone:%s:serial" % V)
+            check(until(lambda: got(src, n(name), t) == want, 8), what, got(src, n(name), t))
+        s.v("SET", key(V, "A:new"), "300|10.0.0.20")
+        change("a new record arrives by NOTIFY", IN, "new", ["10.0.0.20"])
+        check(got(OUT, n("new")) == [], "and not outside")
+        s.v("DEL", key(V, "A:www"))
+        change("a name taken out: the public one", IN, "www", ["192.0.2.1"])
+        s.v("SET", key(V, "A:www"), "300|10.0.0.1")
+        change("and back", IN, "www", ["10.0.0.1"])
+        s2.policy("policy everyone\n identify any\n allow\n")
+        check(until(lambda: ready(METRICS2) == "0", 5), "not ready without a policy that gives it")
+        s2.policy(POLICY)
+        check(until(lambda: ready(METRICS2) == "1", 5), "ready again")
+        s2.v("DEL", "zone_table:" + V)
+        check(until(lambda: ready(METRICS2) == "0", 5), "not ready when removed")
+        s.v("SET", key(V, "A:new"), "300|10.0.0.21")
+        s.v("INCR", "config:zone:%s:serial" % V)
+        time.sleep(1.5)
+        s2.list_view()
+        check(until(lambda: got(IN, n("new")) == ["10.0.0.21"], 10), "listed again: transferred again")
+        lists("127.0.0.9")
+        s2.v("SET", "zone_table:" + V, "a|b|1|1|1|604800|300||")
+        time.sleep(3)
+        check(got(IN, n("www")) == ["10.0.0.1"], "a refused transfer leaves the copy")
+        without_valkey(s2, True)
+        s2.stop()
+
+        s.v("SET", "config:tsig_secret_b64", "")
+        time.sleep(1.5)
+        lists("127.0.0.1")
+        check(transfer(V, signed=False) == transfer(nowhere, signed=False) != [] and
+              ("www.%s." % A, "A") in transfer(A, signed=False), "without a TSIG key, no view is given out")
+        s2 = Secondary(exe, tool, s, tsig_secret_b64="")
+        s2.list_view()
+        check(until(lambda: "only transferred with a TSIG key" in s2.d.text(), 10) and
+              rc(ask(IN, n("www"))) == "SERVFAIL", "nor asked for")
     finally:
-        K.VPORT = main_port
+        SERVER = PORT
+        if s2:
+            check(s2.stop(), "the secondary still runs")
+        check(s.stop(), "the primary still runs")
 
 
 def main(exe, tool):
@@ -320,7 +446,6 @@ def main(exe, tool):
                 proofs(s)
                 hidden(s)
                 live(s)
-                secondary(s, exe, tool)
             without_valkey(s, stale)
         finally:
             check(s.stop(), "dnsd still runs")
@@ -384,6 +509,15 @@ def writing(exe, tool, api):
         check(req("POST", "/zone/add", "name=%s&view=inside" % A) == 201, "the view is made")
         check(v("GET", "zone_table:" + V).split("|")[7:] == ["", ""], "without transfers or NOTIFY")
         refused(409, "POST", "/zone/add", "name=%s&view=inside" % A, "again")
+        refused(400, "POST", "/zone/add", "name=%s&view=inside&axfr_allow=a%%7Cb" % A, "a bad list")
+        check(req("POST", "/zone/add", "name=%s&view=inside&axfr_allow=192.0.2.9,2001:db8::/48&notify=192.0.2.9:53"
+                  % A) == 200 and
+              v("GET", "zone_table:" + V).split("|")[2:] == ["1", "3600", "900", "604800", "300",
+                                                             "192.0.2.9,2001:db8::/48", "192.0.2.9:53"],
+              "who may transfer it can be set")
+        check(req("POST", "/zone/add", "name=%s&view=inside&axfr_allow=" % A) == 200 and
+              v("GET", "zone_table:" + V).split("|")[7:] == ["", "192.0.2.9:53"], "and emptied, by itself")
+        check(req("POST", "/zone/add", "name=%s&view=inside&notify=" % A) == 200, "so can NOTIFY")
         serial = int(v("GET", "config:zone_serial") or 0)
         check(req("POST", "/zone", rec + "&view=inside") == 201, "a record")
         check(req("POST", "/zone?view=inside", rec.replace("www", "q")) == 201, "with view= in the query")
@@ -466,6 +600,8 @@ if __name__ == "__main__":
     try:
         if sys.argv[1] == "tsan":
             tsan(sys.argv[2], sys.argv[3])
+        elif sys.argv[1] == "replicate":
+            replicate(sys.argv[2], sys.argv[3])
         elif sys.argv[1] == "write":
             writing(*sys.argv[2:5])
         else:

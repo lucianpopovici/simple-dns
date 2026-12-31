@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """tools/anycastd against a DNS server that can be made to fail, with a stub in
 place of birdc (CLAUDE-anycast.md Add 6; `make check-anycastd`)."""
+import http.server
 import json
 import os
 import shutil
@@ -339,6 +340,43 @@ def main():
     check(rec.on("svc_res4"), "one name that resolves is enough")
     rec.stop()
 
+    print("-- views")
+    page = {"text": ""}
+
+    class Metrics(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(page["text"].encode())
+
+        def log_message(self, *a):
+            pass
+    dns.mode = "ok"
+    web = http.server.HTTPServer(("127.0.0.1", 0), Metrics)
+    threading.Thread(target=web.serve_forever, daemon=True).start()
+    vw = Node(tmp, settings(dns.port, ["127.0.0.1"], name="vw", last=False,
+                            extra='zone = "example.com"\nviews = ["inside", "lab@Other.test"]\n'
+                                  f"metrics_port = {web.server_address[1]}"))
+    ready = ('dns_view_ready{view="inside",zone="example.com"} 1\n'
+             'dns_view_ready{view="lab",zone="other.test"} %d\n')
+    vw.start()
+    time.sleep(3)
+    check(not vw.on("svc_vw4"), "not announced without the views")
+    page["text"] = ready % 0
+    time.sleep(3)
+    check(not vw.on("svc_vw4") and "view lab of other.test is not ready" in vw.cmd("status").stdout,
+          "nor when one is not ready, and status says which")
+    page["text"] = ready % 1
+    check(vw.wait(lambda: vw.on("svc_vw4"), 8), "announced with both")
+    page["text"] = ready % 0
+    check(vw.wait(lambda: not vw.on("svc_vw4"), 5), "withdrawn when one goes")
+    page["text"] = ready % 1
+    vw.wait(lambda: vw.on("svc_vw4"), 8)
+    web.shutdown()
+    web.server_close()
+    check(vw.wait(lambda: not vw.on("svc_vw4"), 5), "and when dnsd does not say")
+    vw.stop()
+
     print("-- settings that are refused")
     for why, text in (
             ("no zone", settings(dns.port, hosts, extra="")),
@@ -346,6 +384,7 @@ def main():
             ("a name that is not a BIRD symbol", settings(dns.port, hosts, name='"a b"')),
             ("one domain only", settings(dns.port, hosts,
                                          extra='kind="recursive"\nnames=["a.same.test", "b.same.test."]')),
+            ("a bad view", settings(dns.port, hosts, extra='zone="x.test"\nviews=["A b"]')),
             ("an unknown setting", settings(dns.port, hosts,
                                             extra='zone="x.test"\nfail_afer=1'))):
         bad = Node(tmp, text)

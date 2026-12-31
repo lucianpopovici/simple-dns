@@ -552,6 +552,9 @@ BIRD; IPv4 and IPv6. A client asks all along over UDP, one retry allowed.
 
 ## As built
 
+- `views = ["inside"]` (CLAUDE-views.md Add 4): the node is announced only while `dnsd`'s
+  `/metrics` says `dns_view_ready` 1 for each. A node without a view, or without the policy that
+  gives it, would answer internal clients with the public records.
 - `anycastd` holds a lock file around "look for the drain file, then set BIRD", so that a
   check in progress cannot enable a route that `drain` has just disabled. The queries of one
   round run together, so that a daemon that hangs is still withdrawn within 10 s.

@@ -578,6 +578,13 @@ int pol_live_enabled(void) {
     return atomic_load_explicit(&g.enabled, memory_order_relaxed);
 }
 
+int pol_live_gives_view(const char *view) {
+    struct pol_snapshot *s = pol_live_enabled() ? snapshot_get() : NULL;
+    int yes = s && s->p && policy_gives_view(s->p, view);
+    snapshot_put(s);
+    return yes;
+}
+
 /* ── Decisions ───────────────────────────────────────────────────────────── */
 static pol_action_t with_default(pol_action_t a) {
     if (a != POL_UNDECIDED)

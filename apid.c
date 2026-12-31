@@ -872,6 +872,33 @@ static int view_for_record(api_resp_t *rs, const char *view, const char *name, u
     return 1;
 }
 
+/* A comma-separated list of addresses, with a prefix length or a port. */
+static int addr_list_ok(const char *v) {
+    return strspn(v, "0123456789abcdefABCDEF.:/, ") == strlen(v);
+}
+
+/* Put new lists (NULL: keep) into fields 8 and 9 of a zone_table value. */
+static int view_set_lists(const char *old, const char *allow, const char *notify, char *head,
+                          size_t hcap, char *out, size_t cap) {
+    const char *f[9] = {old};
+    for (int i = 1; i < 9; i++) {
+        const char *bar = strchr(f[i - 1], '|');
+        if (!bar)
+            return 0;
+        f[i] = bar + 1;
+    }
+    if ((size_t) (f[7] - old) >= hcap)
+        return 0;
+    memcpy(head, old, (size_t) (f[7] - old));
+    head[f[7] - old] = 0;
+    const char *rest = f[8] + strcspn(f[8], "|"); /* "" or |soa_ttl */
+    int n =
+        snprintf(out, cap, "%s%.*s|%.*s%s", head,
+                 allow ? (int) strlen(allow) : (int) (f[8] - f[7] - 1), allow ? allow : f[7],
+                 notify ? (int) strlen(notify) : (int) (rest - f[8]), notify ? notify : f[8], rest);
+    return n > 0 && (size_t) n < cap;
+}
+
 /* How many zone_table entries match, or -1. */
 static int count_zones(const char *pattern) {
     char keys[MAX_ZONES_LIST][256];
@@ -1315,11 +1342,38 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
                     api_send(rs, 404, "zone not found\n");
                 return;
             }
+            /* who may transfer it, and whom to tell: with one of these, also for a view that
+             * exists; what is not given stays */
+            char allow[1024] = "", notify[1024] = "";
+            int lists = qs_get(bdy, "axfr_allow", allow, sizeof(allow)) ? 1 : 0;
+            lists |= qs_get(bdy, "notify", notify, sizeof(notify)) ? 2 : 0;
+            if (!addr_list_ok(allow) || !addr_list_ok(notify)) {
+                api_send(rs, 400, "bad axfr_allow or notify: addresses, separated by commas\n");
+                return;
+            }
             int there = view_lookup(rs, view, zn, vz, sizeof(vz));
             if (there < 0)
                 return;
-            if (there) {
+            if (there && !lists) {
                 api_send(rs, 409, "that view exists\n");
+                return;
+            }
+            snprintf(zkey, sizeof(zkey), "zone_table:%s", vz);
+            if (there) {
+                char head[700], new[2900];
+                if (!vk_get(zkey, val, sizeof(val)) ||
+                    !view_set_lists(val, lists & 1 ? allow : NULL, lists & 2 ? notify : NULL, head,
+                                    sizeof(head), new, sizeof(new))) {
+                    if (!api_valkey_down(rs))
+                        api_send(rs, 409, "the view's zone_table entry is not usable\n");
+                    return;
+                }
+                if (!vk_set(zkey, new, 0)) {
+                    api_send(rs, 503, "not stored: Valkey did not take the change\n");
+                    return;
+                }
+                dns_log(LOG_NOTICE, "[Zone] Changed the transfers of view %s of %s\n", view, zn);
+                api_send(rs, 200, "ok: changed\n");
                 return;
             }
             int nz = count_zones("zone_table:*");
@@ -1333,9 +1387,10 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
                 return;
             }
             snprintf(zkey, sizeof(zkey), "zone_table:%s", vz);
-            /* no transfers and no NOTIFY: nobody gets the view unless he is named */
-            snprintf(zval, sizeof(zval), "%s|%s|1|3600|900|604800|300||", zmn, zrn);
-            if (!vk_set(zkey, zval, 0)) {
+            char vval[2900];
+            snprintf(vval, sizeof(vval), "%s|%s|1|3600|900|604800|300|%s|%s", zmn, zrn, allow,
+                     notify); /* no list: nobody can transfer it, nobody is told */
+            if (!vk_set(zkey, vval, 0)) {
                 api_send(rs, 503, "not stored: Valkey did not take the change\n");
                 return;
             }

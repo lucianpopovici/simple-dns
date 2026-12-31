@@ -57,6 +57,8 @@ void pol_live_start(const pol_live_cfg_t *cfg);
 void pol_live_reload(void);
 
 int pol_live_enabled(void);
+/* Is a policy in force that puts its clients in this view (CLAUDE-views.md)? */
+int pol_live_gives_view(const char *view);
 /* 0 if policy is off (nothing to release). */
 int pol_live_eval(const pol_client_t *c, const char *qname, uint16_t qtype, int count,
                   pol_decision_t *d);

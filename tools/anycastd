@@ -29,6 +29,7 @@ import sys
 import threading
 import time
 import tomllib
+import urllib.request
 
 CONFIG = "/etc/simple-dns/anycast.toml"
 RUN_DIR = "/run/simple-dns-anycast"
@@ -53,7 +54,8 @@ class Service:
             raise ConfigError(f"service name {name!r}: letters, digits and _ only")
         self.name = name
         known = {"addresses", "kind", "zone", "names", "port", "interval", "timeout",
-                 "fail_after", "healthy_after", "drain_wait", "last_resort"}
+                 "fail_after", "healthy_after", "drain_wait", "last_resort", "views",
+                 "metrics_port"}
         if set(t) - known:
             raise ConfigError(f"{name}: unknown setting {sorted(set(t) - known)[0]!r}")
         self.families = {}  # 4 / 6 -> addresses
@@ -90,6 +92,14 @@ class Service:
                 raise ConfigError(f"{name}: {key} must be a number from {low}")
             return v
 
+        self.views = []  # (view, zone) that this node must have
+        for v in t.get("views", []):
+            view, _, zone = str(v).partition("@")
+            zone = (zone or self.zone).rstrip(".").lower()
+            if self.kind != "authoritative" or not re.fullmatch("[a-z0-9-]{1,32}", view) or not zone:
+                raise ConfigError(f"{name}: views: {v!r} is not VIEW or VIEW@ZONE")
+            self.views.append((view, zone))
+        self.metrics_port = int(number("metrics_port", 8054, 1))
         self.port = int(number("port", 53, 1))
         self.interval = number("interval", 2, 0.1)
         self.timeout = number("timeout", 1, 0.1)
@@ -274,6 +284,19 @@ def check_random(svc, addr):
     return None if rcode in (NOERROR, NXDOMAIN) else f"a new name: rcode {rcode}"
 
 
+def check_views(svc):
+    """dnsd has the views, and a policy that gives them: a node without one would answer
+    internal clients with the public records."""
+    url = f"http://127.0.0.1:{svc.metrics_port}/metrics"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(url, timeout=svc.timeout) as f:
+        lines = set(f.read(1 << 20).decode(errors="replace").lower().splitlines())
+    for view, zone in svc.views:
+        if f'dns_view_ready{{view="{view}",zone="{zone}"}} 1' not in lines:
+            return f"view {view} of {zone} is not ready"
+    return None
+
+
 def check_resolves(svc, addr, name, tcp):
     rcode, _aa, types = ask(addr, svc.port, name, QTYPE_A, svc.timeout, tcp=tcp, rd=True)
     return None if rcode == NOERROR and types else f"{name}: rcode {rcode}, {len(types)} records"
@@ -308,6 +331,8 @@ def check_address(svc, addr, round_no):
                  ("a new name", lambda: check_random(svc, addr))]
         if tcp:
             calls.append(("SOA over TCP", lambda: check_soa(svc, addr, True)))
+        if svc.views:
+            calls.append(("views", lambda: check_views(svc)))
         return next((w for w in parallel(calls, svc.timeout + 0.5) if w), None)
     for over_tcp in [False, True] if tcp else [False]:
         results = parallel([(n, lambda n=n, t=over_tcp: check_resolves(svc, addr, n, t))

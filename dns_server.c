@@ -717,17 +717,22 @@ static zone_entry_t *zone_for_qname(const char *qname) {
     return best;
 }
 
-/* The zone entry that holds view `view` of `z`, or NULL. */
-static zone_entry_t *view_zone(const zone_entry_t *z, const char *view) {
-    char name[DNS_VIEW_LEN + sizeof(DNS_VIEW_LABEL) + 256];
+/* The view with this zone name, or NULL. */
+static zone_entry_t *view_entry(const char *name) {
     zone_entry_t *v = NULL;
-    snprintf(name, sizeof(name), "%s" DNS_VIEW_LABEL "%s", view, z->name);
     pthread_mutex_lock(&g_zones_mutex);
     for (int i = 0; i < g_zone_count && !v; i++)
         if (g_zones[i].active && g_zones[i].is_view && strcasecmp(g_zones[i].name, name) == 0)
             v = &g_zones[i];
     pthread_mutex_unlock(&g_zones_mutex);
     return v;
+}
+
+/* The zone entry that holds view `view` of `z`, or NULL. */
+static zone_entry_t *view_zone(const zone_entry_t *z, const char *view) {
+    char name[DNS_VIEW_LEN + sizeof(DNS_VIEW_LABEL) + 256];
+    snprintf(name, sizeof(name), "%s" DNS_VIEW_LABEL "%s", view, z->name);
+    return view_entry(name);
 }
 
 /* The zone whose records of this name and type the client gets: a name with any record in
@@ -857,6 +862,10 @@ static int zone_upsert(const char *name, const char *mname, const char *rname, u
     ZU_STR(axfr_allow, axfr_allow ? axfr_allow : "127.0.0.1");
     ZU_STR(notify_targets, notify_targets ? notify_targets : "");
     ZU_NUM(is_view, dns_view_base(name) != NULL);
+    if (z->is_view && !z->active) {
+        z->xfr_next_check = 0; /* removed, and there again: its copy may be old */
+        added = 1;
+    }
     ZU_NUM(active, 1); /* (re)affirm the slot; catalog_origin is preserved across upserts */
 #undef ZU_STR
 #undef ZU_NUM
@@ -10966,6 +10975,7 @@ typedef struct {
     int ixfr;
     uint32_t ixfr_serial;
     uint16_t query_id;
+    int tsig_ok;    /* signed with our key */
     char zone[256]; /* requested zone (AXFR/IXFR question name) */
 } axfr_conn_t;
 
@@ -12110,6 +12120,11 @@ static int xfr_tsig_verify_msg(xfr_tsig_t *x, const uint8_t *msg, int mlen, int 
 static int xfr_pull(const char *zone) {
     if (!g_primary_host[0])
         return -1;
+    const char *base = dns_view_base(zone);
+    if (base && g_tsig_secret_len <= 0) {
+        dns_log(LOG_ERR, "[XFR] %s: a view is only transferred with a TSIG key\n", zone);
+        return -1;
+    }
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof(hints));
     hints.ai_socktype = SOCK_STREAM;
@@ -12245,7 +12260,7 @@ static int xfr_pull(const char *zone) {
      * serial equals the target), an odd count begins an addition section. */
     xfr_rec_t *recs = malloc(sizeof(xfr_rec_t) * XFR_MAX_RECORDS);
     xfr_skip_t skipped[XFR_SKIP_TYPES] = {0};
-    int nrec = 0, ok = 0, overflow = 0, up_to_date = 0;
+    int nrec = 0, ok = 0, overflow = 0, up_to_date = 0, outside = 0;
     int soa_count = 0;   /* total SOAs seen */
     int mode = 0;        /* 0 unknown, 1 AXFR-style full, 2 incremental */
     int in_add = 0;      /* current incremental section: 1 = additions, 0 = deletions */
@@ -12333,6 +12348,11 @@ static int xfr_pull(const char *zone) {
                         xfr_skip(skipped, rtype, sign);
                     continue;
                 }
+                /* a view's records have the names of its zone, not of the transfer */
+                if (!name_in_zone(rname, base ? base : zone)) {
+                    outside++;
+                    continue;
+                }
                 if (nrec >= (mode == 2 ? XFR_MAX_DIFFS : XFR_MAX_RECORDS)) {
                     overflow = 1;
                     goto stream_done;
@@ -12376,6 +12396,9 @@ static int xfr_pull(const char *zone) {
         SSL_CTX_free(cctx);
     }
     close(fd);
+    if (outside)
+        dns_log(LOG_WARNING, "[XFR] %s: ignored %d record(s) with a name outside the zone\n", zone,
+                outside);
     if (!ok) {
         dns_log(LOG_WARNING,
                 "[XFR] %s: transfer from %s:%d failed (incomplete) — store unchanged\n", zone,
@@ -12506,7 +12529,7 @@ static int xfr_check_loaded(void) {
         }
         zone_entry_t *z = &g_zones[i];
         safe_strcpy(name, z->name, sizeof(name));
-        todo = !atomic_load(&z->xfr_loaded);
+        todo = !(z->is_view && !z->active) && !atomic_load(&z->xfr_loaded);
         if (z->xfr_last_ok == 0)
             __atomic_store_n(&z->xfr_last_ok, time(NULL), __ATOMIC_RELAXED);
         pthread_mutex_unlock(&g_zones_mutex);
@@ -12551,12 +12574,12 @@ static void *xfr_refresh_thread(void *arg) {
         time_t now = time(NULL);
         pthread_mutex_lock(&g_zones_mutex);
         for (int i = 0; i < g_zone_count && nz < MAX_ZONES; i++) {
+            if (g_zones[i].is_view && !g_zones[i].active)
+                continue; /* removed */
             safe_strcpy(names[nz], g_zones[i].name, sizeof(names[0]));
             refresh[nz] = g_zones[i].soa_refresh ? g_zones[i].soa_refresh : 3600;
             retry[nz] = g_zones[i].soa_retry ? g_zones[i].soa_retry : 900;
             due[nz] = g_zones[i].xfr_next_check;
-            if (g_zones[i].is_view)
-                continue; /* not transferred (CLAUDE-views.md Add 4) */
             if (due[nz] == 0 || now >= due[nz])
                 g_zones[i].xfr_next_check = XFR_PULLING;
             nz++;
@@ -12591,6 +12614,8 @@ static void *xfr_refresh_thread(void *arg) {
         long sleep_s = unknown ? 5 : 3600;
         pthread_mutex_lock(&g_zones_mutex);
         for (int i = 0; i < g_zone_count; i++) {
+            if (g_zones[i].is_view && !g_zones[i].active)
+                continue;
             long d = (long) (g_zones[i].xfr_next_check - now);
             if (d < sleep_s) /* 0 = added, or kicked, during this pass */
                 sleep_s = d;
@@ -12618,12 +12643,15 @@ static void *axfr_thread(void *arg) {
 
     /* Select the requested zone; all SOA/keys/static records below are scoped
      * to t_zone.  Refuse if we are not authoritative for it. */
-    zone_select(zone_for_qname(c.zone));
+    zone_entry_t *view = view_entry(c.zone);
+    zone_select(view ? view : zone_for_qname(c.zone));
     const char *allow = (t_zone && t_zone->axfr_allow[0]) ? t_zone->axfr_allow : g_axfr_allow;
+    if (view) /* only its own list, and none is nobody; the refusal is that of any other name */
+        allow = c.tsig_ok && view->axfr_allow[0] ? view->axfr_allow : NULL;
     /* a zone without its keys would go out unsigned, and one that is not loaded
      * would go out empty: the secondary keeps its copy */
     if (!t_zone || strcasecmp(t_zone->name, c.zone) != 0 || t_keys->bad || g_tsig_secret_invalid ||
-        xfr_zone_state(t_zone) != XFR_ZONE_OK || !axfr_ip_allowed(&c.addr, allow)) {
+        xfr_zone_state(t_zone) != XFR_ZONE_OK || !allow || !axfr_ip_allowed(&c.addr, allow)) {
         dns_log(LOG_ERR, "[AXFR] REFUSED %s for %s\n", cip, c.zone);
         /* Send REFUSED response */
         uint8_t ref[12] = {0};
@@ -13224,7 +13252,8 @@ static void notify_send(void) {
     int n = g_zone_count;
     pthread_mutex_unlock(&g_zones_mutex);
     for (int i = 0; i < n; i++) {
-        if (!g_zones[i].notify_targets[0] || zone_keys_bad(&g_zones[i]) || g_zones[i].is_view)
+        if (!g_zones[i].notify_targets[0] || zone_keys_bad(&g_zones[i]) ||
+            (g_zones[i].is_view && !g_zones[i].active))
             continue;
         atomic_store(&g_zones[i].notify_serial, 1ULL << 32 | zone_serial_now(&g_zones[i]));
         notify_zone(g_zones[i].name, g_zones[i].notify_targets);
@@ -13275,9 +13304,8 @@ static void notify_moved(void) {
             xfr_zone_state(z) != XFR_ZONE_OK)
             continue;
         pthread_mutex_lock(&g_zones_mutex);
-        int any = z->active && !z->is_view &&
-                  (z->notify_targets[0] ||
-                   (strcasecmp(z->name, g_legacy_zone) == 0 && g_legacy_notify[0]));
+        int any = z->active && (z->notify_targets[0] ||
+                                (strcasecmp(z->name, g_legacy_zone) == 0 && g_legacy_notify[0]));
         pthread_mutex_unlock(&g_zones_mutex);
         if (!any)
             continue;            /* told as soon as there is a target */
@@ -14173,6 +14201,7 @@ static void dot_thread_body(dot_conn_t *cp) {
                 free(ac);
                 goto dot_done;
             }
+            ac->tsig_ok = g_tsig_secret_len > 0 && trc == TSIG_OK;
             axfr_thread(ac);
             return;
         }
@@ -14430,10 +14459,20 @@ static void handle_metrics(int fd) {
         const char *base = g_zones[i].is_view ? dns_view_base(g_zones[i].name) : NULL;
         if (!base)
             continue;
+        char view[DNS_VIEW_LEN + 1];
+        snprintf(view, sizeof(view), "%.*s",
+                 (int) (base - g_zones[i].name - (long) strlen(DNS_VIEW_LABEL)), g_zones[i].name);
+        const zone_entry_t *of = NULL;
+        for (int k = 0; k < g_zone_count && g_zones[i].active && !of; k++)
+            if (g_zones[k].active && strcasecmp(g_zones[k].name, base) == 0)
+                of = &g_zones[k];
+        /* loaded, and some client can get it: anycastd looks at this */
+        int ready = of && xfr_zone_state(of) == XFR_ZONE_OK &&
+                    xfr_zone_state(&g_zones[i]) == XFR_ZONE_OK && pol_live_gives_view(view);
         ln = snprintf(body + used, sizeof(body) - used,
-                      "dns_view_answers_total{view=\"%.*s\",zone=\"%s\"} %llu\n",
-                      (int) (base - g_zones[i].name - (long) strlen(DNS_VIEW_LABEL)),
-                      g_zones[i].name, base, atomic_load(&g_zones[i].view_answers));
+                      "dns_view_answers_total{view=\"%s\",zone=\"%s\"} %llu\n"
+                      "dns_view_ready{view=\"%s\",zone=\"%s\"} %d\n",
+                      view, base, atomic_load(&g_zones[i].view_answers), view, base, ready);
         if (ln > 0 && (size_t) ln < sizeof(body) - used)
             used += (size_t) ln;
     }

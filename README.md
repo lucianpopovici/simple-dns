@@ -1034,9 +1034,23 @@ public records. Deleting a view leaves its records in Valkey, as for a zone.
 - `verified=yes` leaves out clients that use plain UDP without a cookie: they get the public
   answers. Without it a forged address matches, but the reply goes to that address.
 - **Upgrade every daemon before the first `view` line.** An older one rejects the policy.
-- **Not on a zone with secondaries yet.** They do not receive the view: a `dnsd` secondary
-  that does not list it gives internal clients the public answers.
-- `tools/policy-test eval` shows a client's view. `/metrics`: `dns_view_answers_total`.
+- `tools/policy-test eval` shows a client's view. `/metrics`: `dns_view_answers_total`, and
+  `dns_view_ready`, which is 1 if the view is loaded and a policy gives it.
+
+**Secondaries.** Each `dnsd` secondary needs the view too, or it gives internal clients the
+public answers. In this order:
+
+1. A TSIG key on all of them (`config:tsig_*`). Without one a view is never transferred. TSIG
+   does not encrypt: use `config:primary_tls=1` where others can read the traffic.
+2. On the primary, say who may fetch the view and who gets a NOTIFY:
+   `api https://ns1:8443/zone/add -d 'name=example.com&view=inside&axfr_allow=192.0.2.2&notify=192.0.2.2:53'`.
+   This also works for a view that exists. An empty list is nobody; `config:axfr_allow` does
+   not count here.
+3. On each secondary: `api https://ns2:8443/zone/add -d 'name=example.com&view=inside'`. Until
+   it is loaded, its clients get SERVFAIL there. `dns_view_ready` must become 1.
+4. Copy the policy last (`tools/sync-policy.sh`).
+
+Servers of other makes cannot take a view. Keep internal clients away from them.
 
 ### Copying policy to other instances
 

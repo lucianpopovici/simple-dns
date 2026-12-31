@@ -1499,6 +1499,13 @@ int policy_has_token(const policy_t *p, const uint8_t hash[POL_HASH_LEN]) {
     return 0;
 }
 
+int policy_gives_view(const policy_t *p, const char *view) {
+    for (int i = 0; i < p->npol; i++)
+        if (p->pol[i].view_line && !p->pol[i].log_only && !strcmp(p->pol[i].view, view))
+            return 1;
+    return 0;
+}
+
 int policy_allows_something(const policy_t *p) {
     for (int i = 0; i < p->npol; i++)
         if (p->pol[i].def == 1)

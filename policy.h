@@ -180,6 +180,8 @@ int policy_has_token(const policy_t *p, const uint8_t hash[POL_HASH_LEN]);
 /* 1 if anything in it can allow a query; with policy_default=deny and 0,
  * every client is refused. */
 int policy_allows_something(const policy_t *p);
+/* Does a policy that is enforced here put its clients in this view? */
+int policy_gives_view(const policy_t *p, const char *view);
 /* The name of policy `index` if it allows something and finds its clients by
  * asn= without rpki=valid, where `priority` offers BGP data; else NULL. */
 const char *policy_trusts_asn(const policy_t *p, int index, const pol_srclist_t *priority);

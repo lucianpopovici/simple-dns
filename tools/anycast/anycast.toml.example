@@ -8,6 +8,9 @@ addresses     = ["192.0.2.53", "2001:db8::53"]
 kind          = "authoritative"   # or "recursive"
 zone          = "example.com"
 # port        = 53
+# views       = ["inside"]   # or "inside@other.example": views that this node must have,
+#                            # with a policy that gives them, before it is announced
+# metrics_port = 8054        # dnsd's config:metrics_port, asked on 127.0.0.1 for views
 interval      = 2      # seconds between checks
 timeout       = 1
 fail_after    = 3      # consecutive failures before withdrawing

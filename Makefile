@@ -1846,6 +1846,7 @@ check-views: $(BIN_DEBUG) dns_server_tsan apid_debug tools/policy-test tests/tes
 	@python3 -c 'import dns.query, h2' 2>/dev/null || { echo "  SKIP  python3 dnspython/h2 not installed"; exit $(if $(filter 1,$(CHECK_STRICT)),1,0); }; \
 	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_views.py ./$(BIN_DEBUG) ./tools/policy-test && \
 	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_views.py write ./$(BIN_DEBUG) ./tools/policy-test ./apid_debug && \
+	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_views.py replicate ./$(BIN_DEBUG) ./tools/policy-test && \
 	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_views.py tsan ./dns_server_tsan ./tools/policy-test
 	@$(DASH_PY) tests/dashboard_views.py; rc=$$?; \
 	 if [ $$rc = 77 ]; then echo "  SKIP  dashboard records page: set DASH_PY"; exit 0; fi; exit $$rc

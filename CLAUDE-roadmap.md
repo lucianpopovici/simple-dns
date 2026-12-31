@@ -629,7 +629,7 @@ Specs: `CLAUDE-views.md`, `CLAUDE-ksk-hsm.md`. Behind the security-sensitive cha
 | 3 | **Done** — View zones, and answers from them | views Add 1 | — |
 | 4 | **Done** — `view` in a policy | views Add 2 | 3 |
 | 5 | **Done** — Writing records into a view | views Add 3 | 3 |
-| 6 | Views on the secondaries | views Add 4 | 3 |
+| 6 | **Done** — Views on the secondaries | views Add 4 | 3 |
 | 7 | Stored signatures, `ksk-signer`, rollover | ksk-hsm Adds 1–3 | 1, 2 |
 | 8 | Secondaries, dashboard, runbook | ksk-hsm Add 4 | 7 |
 
