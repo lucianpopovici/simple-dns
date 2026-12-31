@@ -168,7 +168,7 @@ int b64std_dec(const char *in, uint8_t *out, int olen) {
         out[o++] = (uint8_t) ((a << 2) | (b >> 4));
         if (c >= 0 && o < olen)
             out[o++] = (uint8_t) ((b << 4) | (c >> 2));
-        if (d >= 0 && o < olen)
+        if (c >= 0 && d >= 0 && o < olen) /* c < 0: the group ended at it */
             out[o++] = (uint8_t) ((c << 6) | d);
 #endif
     }
