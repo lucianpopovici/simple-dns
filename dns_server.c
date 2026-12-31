@@ -4080,7 +4080,7 @@ static void zidx_rebuild_zone(const char *zone) {
     int added = 0;
     for (int ni = 0; ni < 3; ni++) {
         char pat[320];
-        snprintf(pat, sizeof(pat), "%s:%s:*", nss[ni], zone);
+        snprintf(pat, sizeof(pat), "%s:%.255s:*", nss[ni], zone);
         char **keys = NULL;
         int nk = vk_list_keys(pat, &keys);
         for (int i = 0; i < nk; i++) {
@@ -4091,7 +4091,7 @@ static void zidx_rebuild_zone(const char *zone) {
         added += nk;
     }
     char zk[300];
-    snprintf(zk, sizeof(zk), "zidx:%s", zone);
+    snprintf(zk, sizeof(zk), "zidx:%.255s", zone);
     strlower(zk);
     /* Collect members first (ZREM while walking ranges would shift indexes). */
     char **mem = NULL;
