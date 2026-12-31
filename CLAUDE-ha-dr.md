@@ -585,7 +585,7 @@ although it still had the old one in memory. It now keeps that one and logs an e
 
 ## Not part of this
 
-- Encrypted Valkey connections (TLS in the shared client). Worth its own spec; a VPN until
+- Encrypted Valkey connections: `CLAUDE-valkey-tls.md`, specced, not built. A VPN until
   then.
 - Several primaries for one zone. One writer per zone stays.
 - Registry data escrow (RFC 8909, RFC 9022): a duty towards others, not a backup.
