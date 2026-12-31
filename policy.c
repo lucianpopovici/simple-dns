@@ -95,8 +95,10 @@ typedef struct {
     int has_any;
     pol_srclist_t sources; /* asn-source; n 0 = the priority list */
     uint32_t sources_line;
-    uint32_t only_mask; /* only-on: bit per instance */
-    uint32_t only_line; /* 0: applies everywhere */
+    uint32_t only_mask;          /* only-on: bit per instance */
+    uint32_t only_line;          /* 0: applies everywhere */
+    char view[POL_VIEW_LEN + 1]; /* "" = none */
+    uint32_t view_line;
 } pol_t;
 
 typedef struct {
@@ -818,6 +820,18 @@ static int parse_line(parser_t *ps, char *line) {
         pol->sources_line = ps->line;
         return 0;
     }
+    if (!strcmp(w, "view")) {
+        char *v = word(&rest);
+        size_t len = v ? strlen(v) : 0;
+        if (pol->view_line)
+            return fail(ps, "view given twice");
+        if (!len || word(&rest) || len > POL_VIEW_LEN ||
+            strspn(v, "abcdefghijklmnopqrstuvwxyz0123456789-") != len)
+            return fail(ps, "view takes one name: 1 to %d of a-z, 0-9 and '-'", POL_VIEW_LEN);
+        safe_strcpy(pol->view, v, sizeof(pol->view));
+        pol->view_line = ps->line;
+        return 0;
+    }
     int a = action_of(w);
     if (a < 0)
         return fail(ps, "unknown keyword '%.40s'", w);
@@ -940,6 +954,32 @@ static unsigned list_mask(const pol_srclist_t *l) {
     for (int i = 0; i < l->n; i++)
         m |= 1u << l->src[i];
     return m;
+}
+
+/* A view that no served zone has: its clients get the public answers. */
+static void check_views(parser_t *ps) {
+    const policy_t *p = ps->p;
+    for (int i = 0; i < p->npol && ps->opts && ps->opts->napexes; i++) {
+        char want[POL_VIEW_LEN + sizeof(POL_VIEW_LABEL)];
+        if (!p->pol[i].view_line)
+            continue;
+        snprintf(want, sizeof(want), "%s" POL_VIEW_LABEL, p->pol[i].view);
+        int k = 0;
+        while (k < ps->opts->napexes && strncasecmp(ps->opts->apexes[k], want, strlen(want)) != 0)
+            k++;
+        if (k == ps->opts->napexes)
+            warn(ps, "line %u: no zone has a view %s", p->pol[i].view_line, p->pol[i].view);
+    }
+    int said = -1;
+    for (int i = 0; i < p->nids; i++) {
+        const ident_t *id = &p->ids[i];
+        const pol_t *pol = &p->pol[id->policy];
+        if (!pol->view_line || pol->log_only || id->policy == said || id->any ||
+            id->verified == 1 || id->has_token || id->has_cert || id->user.n || id->role.n)
+            continue; /* nothing to forge, or warned about already */
+        warn(ps, "line %u: view without verified=yes: a forged source address matches", id->line);
+        said = id->policy;
+    }
 }
 
 /* What the conditions ask of the sources. It needs the whole policy: its
@@ -1148,6 +1188,7 @@ static int compile_text(const char *text, const pol_opts_t *opts, policy_t **out
         return -1;
     }
     check_reach(&ps);
+    check_views(&ps);
     *out = ps.p;
     return 0;
 }
@@ -1386,6 +1427,7 @@ void policy_decide(const policy_t *p, const pol_identity_t *id, const char *qnam
     const pol_t *pol = &p->pol[id->policy];
     out->policy = pol->name;
     out->as = id->as;
+    out->view = pol->view_line && !pol->log_only ? pol->view : NULL;
     char name[NAME_MAX_LEN];
     if (canon_name(qname, name, sizeof(name)) != 0) {
         out->action = POL_REFUSE; /* not a name any rule could be checked against */

@@ -724,6 +724,10 @@ jobs:
           sudo apt-get install -y bind9-utils
           make check-ksk-ds CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
+      - name: Split-horizon views (CLAUDE-views.md)
+        if: ${{ !cancelled() }}
+        run: make check-views CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
       - name: ENUM in a zone of its own
         if: ${{ !cancelled() }}
         run: make check-enum-zone CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB

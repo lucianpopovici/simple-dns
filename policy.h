@@ -8,6 +8,7 @@
  *     allow|refuse|nxdomain|nodata|drop|tcp|filter [zone=] [name=] [type=]
  *             [keep=|remove=] [ttl=] [reason=] [mode=log]
  *     default allow|deny
+ *     view <name>                       (dnsd: CLAUDE-views.md)
  *
  *   asn-source <source>[,<source>...]   (live, online, offline, db)
  *     only-on <instance>[,<instance>...]
@@ -35,6 +36,9 @@
 #define POL_HASH_LEN 32 /* SHA-256 */
 #define POL_MAX_INSTANCES 32
 #define POL_INSTANCE_LEN 32 /* a-z, 0-9 and '-' */
+#define POL_VIEW_LEN 32     /* the same */
+/* A view of a zone is stored as a zone of its own: <view>._view.<zone> */
+#define POL_VIEW_LABEL "._view."
 
 typedef struct policy policy_t;
 typedef struct pol_filter pol_filter_t;
@@ -118,6 +122,7 @@ typedef struct {
     const pol_filter_t *filter;
     const char *policy; /* NULL if no policy identified the client */
     const char *as;     /* the identify line's as= label, or NULL */
+    const char *view;   /* the policy's view line, or NULL */
     uint32_t line;      /* of the rule or default that decided, 0 if none */
     uint32_t log_line;  /* a mode=log rule that matched on the way, or 0 */
     pol_action_t log_action;

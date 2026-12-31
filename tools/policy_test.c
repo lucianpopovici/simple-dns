@@ -187,11 +187,13 @@ static void answer(const policy_t *p, const pol_client_t *cl, const char *name, 
         printf("no rule or default matches: config:policy_default applies\n");
     else if (v.policy)
         printf("%s (line %u)\n", policy_action_name(v.action), v.line);
+    if (v.view)
+        printf("view %s\n", v.view);
     if (v.ttl_max)
         printf("ttl capped at %u\n", v.ttl_max);
     if (summary)
-        snprintf(summary, cap, "%s/%s/%u/%u", v.policy ? v.policy : "-",
-                 policy_action_name(v.action), v.line, v.ttl_max);
+        snprintf(summary, cap, "%s/%s/%u/%u/%s", v.policy ? v.policy : "-",
+                 policy_action_name(v.action), v.line, v.ttl_max, v.view ? v.view : "-");
 }
 
 static int kv(const pol_store_t *st, const char *key, char *out, size_t n) {

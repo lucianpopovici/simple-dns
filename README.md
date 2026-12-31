@@ -995,6 +995,40 @@ Before you rely on it:
 - A rule with `type=` matches the type asked for.
 - Transfers, UPDATE and NOTIFY are not affected, also with a `deny` default.
 
+### Different records for some clients (views)
+
+A view holds the records that some clients get instead of the public ones, for example
+internal addresses. The normal zone stays the public one.
+
+    policy staff
+      identify  net=10.0.0.0/8
+      view      inside
+      default   allow
+
+The view `inside` of `example.com` is stored as a zone named `inside._view.example.com`.
+Its records have their real names. `apid` and the dashboard cannot write it yet:
+
+    redis-cli set zone:inside._view.example.com:A:www.example.com "300|10.0.0.5"
+    redis-cli set zone_table:inside._view.example.com \
+        "ns1.example.com|hostmaster.example.com|1|3600|900|604800|300||"
+
+- **A name in the view replaces the whole public name.** If the view has only an A record
+  for `www`, these clients get no AAAA for it. At the zone's own name, types are replaced one
+  by one; SOA, NS, DS, DNSKEY, CDS, CDNSKEY, ZONEMD and CSYNC are always the public ones.
+- Names that are not in the view get the public answer, dynamic records included. To hide a
+  public name, use a policy rule (`nxdomain`).
+- The answers are signed with the zone's keys, so the DS does not change.
+- If the view cannot be read, its clients get SERVFAIL, never the public answer. With policy
+  off, no matching policy, or `mode=log`, a client gets the public answers.
+- **`dnsd` sees the resolver, not the person.** Do not let internal and other clients share a
+  resolver; `resolverd` is one client too, and ignores the `view` line.
+- `verified=yes` leaves out clients that use plain UDP without a cookie: they get the public
+  answers. Without it a forged address matches, but the reply goes to that address.
+- **Upgrade every daemon before the first `view` line.** An older one rejects the policy.
+- **Not on a zone with secondaries yet.** They do not receive the view: a `dnsd` secondary
+  that does not list it gives internal clients the public answers.
+- `tools/policy-test eval` shows a client's view. `/metrics`: `dns_view_answers_total`.
+
 ### Copying policy to other instances
 
 Each instance reads policy from its own Valkey, and zone transfers do not carry

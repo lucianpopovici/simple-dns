@@ -29,6 +29,7 @@ ZONE = "ecs.test"
 ALLOWED, OTHER = "127.0.0.1", "127.0.0.3"
 DE, JP, NOWHERE = "203.0.113.0", "198.51.100.0", "5.5.5.0"
 FR_RESOLVER = "8.8.8.8"
+DE_RESOLVER = "203.0.113.9"
 ALL = ["10.1.1.1", "192.0.2.1", "198.51.100.1"]
 CONFIG = {"policy_enabled": "1", "metrics_port": str(METRICS), "ecs_allow": ALLOWED + "/32",
           "policy_default": None, "dnsd_policy_default": None, "zone_name": None,
@@ -65,6 +66,8 @@ RECORDS = {
     "zone:%s:A:secret.%s" % (ZONE, ZONE): "300|192.0.2.2",
     "zone:%s:A:gone.%s" % (ZONE, ZONE): "300|192.0.2.3",
     "zone:%s:A:txt.%s" % (ZONE, ZONE): "300|192.0.2.4",
+    "zone_table:inside._view." + ZONE: "ns1.ecs.test|hostmaster.ecs.test|1|3600|900|604800|300||",
+    "zone:inside._view.%s:A:www.%s" % (ZONE, ZONE): "300|10.9.9.9",
 }
 
 
@@ -208,6 +211,15 @@ def main():
         time.sleep(1.2)
         answers()
         malformed()
+        tool(policy_test, POLICY.replace("identify country=DE", "identify country=DE\n  view inside")
+             .replace("identify net=203.0.113.0/24", "identify net=10.99.0.0/16")
+             .replace("keep=192.0.2.0/24", "keep=192.0.2.0/24,10.9.9.9/32", 1))
+        time.sleep(1.5)
+        r = ask("www", DE)
+        check(addrs(r) == ALL, "a subnet never moves a resolver into a view")
+        vk("set", "config:ecs_allow", "%s/32,%s/32" % (ALLOWED, DE_RESOLVER))
+        time.sleep(1.5)
+        check(addrs(relayed(DE_RESOLVER, "www", JP)) == ["10.9.9.9"], "nor out of one")
         vk("set", "config:ecs_allow", "")
         time.sleep(1.5)
         r = ask("www", DE)

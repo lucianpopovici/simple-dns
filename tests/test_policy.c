@@ -30,12 +30,13 @@ static const char *lists(void *ctx, const char *name) {
     return strcmp(name, "office") ? NULL : "# office\n198.51.100.0/24, 2001:db8:5::/48\n";
 }
 
-static const char *const apexes[] = {"example.com.", "corp.example.com"};
+static const char *const apexes[] = {"example.com.", "corp.example.com",
+                                     "inside._view.example.com"};
 
 static pol_opts_t opts_with(char *warnings, size_t n) {
     pol_opts_t o = {.list = lists,
                     .apexes = apexes,
-                    .napexes = 2,
+                    .napexes = 3,
                     .have_geo = 1,
                     .warnings = warnings,
                     .warnlen = n};
@@ -495,6 +496,44 @@ static void only_on(void) {
     policy_free(p);
 }
 
+static const char *view_of(const policy_t *p, const char *addr, const char *name) {
+    who_t who = {.addr = addr};
+    pol_verdict_t v = ask(p, who, name, "A");
+    return v.view ? v.view : "-";
+}
+
+/* The view of a client does not depend on what it asks (CLAUDE-views.md P1). */
+static void views(void) {
+    char w[2000];
+    policy_t *p =
+        compile("policy staff\n identify net=10.0.0.0/8\n refuse zone=x.test\n"
+                " view inside\n default allow\n"
+                "policy trial mode=log\n identify net=192.0.2.0/24\n view inside\n allow\n"
+                "policy all\n identify any\n allow\n",
+                w, sizeof(w));
+    if (!p)
+        return;
+    check(!strcmp(view_of(p, "10.1.1.1", "www.example.com"), "inside") &&
+              !strcmp(view_of(p, "10.1.1.1", "a.x.test"), "inside"),
+          "view: the same for every name");
+    check(!strcmp(view_of(p, "198.51.100.1", "www.example.com"), "-"), "view: none elsewhere");
+    check(!strcmp(view_of(p, "192.0.2.1", "www.example.com"), "-"), "view: not with mode=log");
+    check(strstr(w, "line 2: view without verified=yes") && !strstr(w, "no zone has"),
+          "view: warns about a forged address");
+    policy_free(p);
+    p = compile("policy staff\n identify net=10.0.0.0/8 verified=yes\n view lab\n allow\n", w,
+                sizeof(w));
+    check(strstr(w, "line 3: no zone has a view lab") && !strstr(w, "forged"),
+          "view: warns when no zone has it");
+    policy_free(p);
+    rejects("policy a\n identify any\n view a\n view b\n", "line 4", "twice");
+    rejects("policy a\n identify any\n view\n", "line 3", "one name");
+    rejects("policy a\n identify any\n view a b\n", "line 3", "one name");
+    rejects("policy a\n identify any\n view a.b\n", "line 3", "one name");
+    rejects("policy a\n identify any\n view abcdefghijklmnopqrstuvwxyz0123456\n", "line 3",
+            "one name");
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "speed")) {
         test_speed();
@@ -506,6 +545,7 @@ int main(int argc, char **argv) {
         test_warnings();
         bgp_conditions();
         only_on();
+        views();
     }
     if (g_fail)
         printf("  FAILED\n");

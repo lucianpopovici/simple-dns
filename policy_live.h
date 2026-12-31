@@ -41,6 +41,7 @@ typedef struct {
     int ede;             /* reason= of the rule, or -1 */
     uint32_t ttl_max;    /* 0 = no cap */
     const pol_filter_t *filter;
+    const char *view; /* of the policy (CLAUDE-views.md), or NULL; valid like filter */
     pol_identity_t id;
     pol_binding_t binding; /* of the client's address, all empty if none */
     struct pol_snapshot *snap;

@@ -574,6 +574,8 @@ void pol_deny_warnings(const policy_t *p, const pol_env_t *env) {
     }
     static const uint16_t apex_types[] = {DNS_TYPE_SOA, DNS_TYPE_NS, DNS_TYPE_DNSKEY};
     for (int a = 0; env && a < env->napexes; a++) {
+        if (strstr(env->apexes[a], POL_VIEW_LABEL))
+            continue; /* nobody asks for a view by its name */
         for (size_t t = 0; t < sizeof(apex_types) / sizeof(apex_types[0]); t++) {
             int served = 0;
             for (int i = 0; i < policy_count(p) && !served; i++) {

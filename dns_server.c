@@ -302,6 +302,9 @@
  *                              (SRV ttl|prio|weight|port|target; CAA ttl|flags|tag|value;
  *                               SSHFP ttl|alg|fptype|fp_hex; TLSA ttl|usage|sel|mtype|hex;
  *                               DNAME ttl|target; LOC ttl|loc_wire_hex; …)
+ *                              A view is a zone named <view>._view.<zone>, with a
+ *                              zone_table: entry; its records keep their real names
+ *                              (CLAUDE-views.md).
  *   ddns:<zone>:<TYPE>:<name>  Dynamic record (RFC 2136 / HTTP /update)
  *   ixfr:<zone>:journal        RFC 1995 IXFR journal (RPUSH list, capped at
  *                              IXFR_JOURNAL_MAX): "<from>|<to>|<A|D>|<name>|<value>"
@@ -472,7 +475,7 @@ typedef struct {
  * Valkey key: zone_table:<zone_name>
  * Value:      mname|rname|serial|refresh|retry|expire|minimum|axfr_allow|notify_targets[|soa_ttl]
  * ======================================================================= */
-#define MAX_ZONES 16
+#define MAX_ZONES 64     /* a view takes one too */
 #define XFR_SKIP_TYPES 8 /* record types counted that a transfer leaves out */
 
 /* One zone's DNSSEC keys (dnssec:<name>:*) and rollover state, as loaded in one
@@ -565,8 +568,12 @@ typedef struct {
      * compacting the array, so a request thread that already holds a zone
      * pointer never dereferences freed memory. zone_for_qname skips inactive
      * slots; a member that reappears reuses its slot by name and reactivates. */
-    int active;               /* 1 = served; 0 = deprovisioned (slot retained) */
-    char catalog_origin[256]; /* owning catalog zone, or "" if operator-defined */
+    int active; /* 1 = served; 0 = deprovisioned (slot retained) */
+    /* A view (CLAUDE-views.md): the records of the zone <view>._view.<zone> that some
+     * clients get instead of the zone's own. Never the zone of a query. */
+    int is_view;
+    atomic_ullong view_answers; /* to clients in it, from its records */
+    char catalog_origin[256];   /* owning catalog zone, or "" if operator-defined */
 } zone_entry_t;
 
 /* ZSK rollover phases (RFC 6781 §4.1.1.1 Pre-Publish). */
@@ -611,7 +618,27 @@ static zone_keys_t g_no_keys;
 static __thread zone_keys_t *t_keys = &g_no_keys;
 static zone_keys_t *zone_keys_get(zone_entry_t *z);
 static void zone_keys_put(zone_keys_t *k);
+/* The view of t_zone that this client is in, or NULL; what is known of it so far in this
+ * request; and whether something could not be read: then SERVFAIL, for the public answer
+ * would be the wrong one (CLAUDE-views.md). */
+static __thread zone_entry_t *t_view = NULL;
+static __thread int t_view_failed;
+#define VIEW_MEMO 6
+static __thread struct {
+    int n;
+    char name[VIEW_MEMO][256];
+    unsigned mask[VIEW_MEMO];
+} t_vmemo;
+static unsigned view_types(const char *name);
+static int view_owns(const char *name, uint16_t type);
+static void view_select(zone_entry_t *v) {
+    t_view = v;
+    t_view_failed = 0;
+    t_vmemo.n = 0;
+}
+
 static void zone_select(zone_entry_t *z) {
+    view_select(NULL);
     zone_keys_t *old = t_keys;
     t_keys = zone_keys_get(z);
     t_zone = z;
@@ -669,8 +696,8 @@ static zone_entry_t *zone_for_qname(const char *qname) {
     pthread_mutex_lock(&g_zones_mutex);
     for (int i = 0; i < g_zone_count; i++) {
         zone_entry_t *z = &g_zones[i];
-        if (!z->active)
-            continue; /* deprovisioned catalog member — not served */
+        if (!z->active || z->is_view)
+            continue; /* deprovisioned catalog member, or not a zone to ask for */
         size_t zl = strlen(z->name);
         if (zl == 0 || zl > ql)
             continue;
@@ -689,20 +716,48 @@ static zone_entry_t *zone_for_qname(const char *qname) {
     return best;
 }
 
+/* The part of a view's zone name after "<view>._view.", or NULL: not a view. */
+static const char *view_base(const char *zone) {
+    const char *l = strstr(zone, POL_VIEW_LABEL);
+    size_t n = l ? (size_t) (l - zone) : 0;
+    if (!n || n > POL_VIEW_LEN || strspn(zone, "abcdefghijklmnopqrstuvwxyz0123456789-") != n)
+        return NULL;
+    return l + strlen(POL_VIEW_LABEL);
+}
+
+/* The zone entry that holds view `view` of `z`, or NULL. */
+static zone_entry_t *view_zone(const zone_entry_t *z, const char *view) {
+    char name[POL_VIEW_LEN + sizeof(POL_VIEW_LABEL) + 256];
+    zone_entry_t *v = NULL;
+    snprintf(name, sizeof(name), "%s" POL_VIEW_LABEL "%s", view, z->name);
+    pthread_mutex_lock(&g_zones_mutex);
+    for (int i = 0; i < g_zone_count && !v; i++)
+        if (g_zones[i].active && g_zones[i].is_view && strcasecmp(g_zones[i].name, name) == 0)
+            v = &g_zones[i];
+    pthread_mutex_unlock(&g_zones_mutex);
+    return v;
+}
+
+/* The zone whose records of this name and type the client gets: a name with any record in
+ * its view comes from there alone. */
+static const char *rec_zone(const char *type, const char *name) {
+    if (t_view && view_owns(name, str2type(type)))
+        return t_view->name;
+    return t_zone ? t_zone->name : "";
+}
+
 /* Build "zone:<zone>:<type>:<name>" for the current request's zone. */
 static int zkey(char *buf, size_t sz, const char *type, const char *name) {
-    const char *zn = t_zone ? t_zone->name : "";
-    return snprintf(buf, sz, "zone:%s:%s:%s", zn, type, name);
+    return snprintf(buf, sz, "zone:%s:%s:%s", rec_zone(type, name), type, name);
 }
 /* Build "ddns:<zone>:<type>:<name>" for the current request's zone. */
 static int dkey(char *buf, size_t sz, const char *type, const char *name) {
-    const char *zn = t_zone ? t_zone->name : "";
-    return snprintf(buf, sz, "ddns:%s:%s:%s", zn, type, name);
+    /* a view has none of these, so its names get none */
+    return snprintf(buf, sz, "ddns:%s:%s:%s", rec_zone(type, name), type, name);
 }
 /* Build "srp:<zone>:<type>:<name>" for the current request's zone (RFC 9665). */
 static int skey(char *buf, size_t sz, const char *type, const char *name) {
-    const char *zn = t_zone ? t_zone->name : "";
-    return snprintf(buf, sz, "srp:%s:%s:%s", zn, type, name);
+    return snprintf(buf, sz, "srp:%s:%s:%s", rec_zone(type, name), type, name);
 }
 
 /* Is `name` equal to, or a subdomain of, `zone`? Same longest-suffix match
@@ -723,7 +778,9 @@ static int name_in_zone(const char *name, const char *zone) {
  * is not z's own apex)? Walks qname upward toward (but excluding) the apex,
  * stopping at the first (most specific / closest enclosing) match. Builds
  * the Valkey key directly from `z->name` (not via zkey(), which reads the
- * thread-local t_zone) so this doesn't depend on the caller's call order. On
+ * thread-local t_zone) so this doesn't depend on the caller's call order. A
+ * name in the client's view is a cut if the view has an NS there, and if not,
+ * the view has taken it, and what is below it, over from the zone. On
  * a hit, fills `cut_out` with the delegation's owner name and `val_out` with
  * its stored "ttl|ns1|ns2|..." value and returns 1; returns 0 for an
  * ordinary in-zone name or the apex's own NS RRset (signed, authoritative
@@ -740,11 +797,14 @@ static int zone_delegation_cut(zone_entry_t *z, const char *qname, char *cut_out
         if (cl <= zl)
             return 0; /* reached the apex (or shorter) without finding a cut */
         char k[900];
-        snprintf(k, sizeof(k), "zone:%s:NS:%s", z->name, cand);
+        int own = t_view && view_types(cand) != 0;
+        snprintf(k, sizeof(k), "zone:%s:NS:%s", own ? t_view->name : z->name, cand);
         if (vk_get(k, val_out, (int) valsz)) {
             safe_strcpy(cut_out, cand, cutsz);
             return 1;
         }
+        if (own)
+            return 0;
         char *dot = strchr(cand, '.');
         if (!dot)
             return 0;
@@ -802,6 +862,7 @@ static int zone_upsert(const char *name, const char *mname, const char *rname, u
     pthread_mutex_unlock(&g_soa_mutex);
     ZU_STR(axfr_allow, axfr_allow ? axfr_allow : "127.0.0.1");
     ZU_STR(notify_targets, notify_targets ? notify_targets : "");
+    ZU_NUM(is_view, view_base(name) != NULL);
     ZU_NUM(active, 1); /* (re)affirm the slot; catalog_origin is preserved across upserts */
 #undef ZU_STR
 #undef ZU_NUM
@@ -2231,18 +2292,28 @@ static void rcache_absent_key(char *out, size_t cap, const char *zone, const cha
 /* A record key changed: drop it, and what is known about its owner name and the
  * names above that (they may have become, or stopped being, non-terminals). */
 static void rcache_invalidate(const char *key) {
-    if (!g_rcache || !stale_eligible(key))
+    char zone[256], owner[256], tk[RCACHE_KEYLEN];
+    if (!stale_eligible(key))
+        return;
+    int parsed = zidx_parse_key(key, zone, sizeof(zone), owner, sizeof(owner));
+    /* the names in a view's zone are below the zone that it is a view of */
+    const char *base = parsed ? view_base(zone) : NULL;
+    size_t zl = parsed ? strlen(base ? base : zone) : 0;
+    for (const char *n = base ? owner : NULL; n && strlen(n) >= zl;
+         n = strchr(n, '.'), n = n ? n + 1 : NULL) {
+        rcache_types_key(tk, sizeof(tk), zone, n);
+        stale_forget(tk);
+    }
+    if (!g_rcache)
         return;
     atomic_fetch_add(&g_rcache_epoch, 1);
     rcache_drop(key);
-    char zone[256], owner[256], tk[RCACHE_KEYLEN];
-    if (!zidx_parse_key(key, zone, sizeof(zone), owner, sizeof(owner)))
+    if (!parsed)
         return;
     rcache_absent_key(tk, sizeof(tk), zone, "A", owner);
     rcache_drop(tk);
     rcache_absent_key(tk, sizeof(tk), zone, "AAAA", owner);
     rcache_drop(tk);
-    size_t zl = strlen(zone);
     for (const char *n = owner; n && strlen(n) >= zl; n = strchr(n, '.'), n = n ? n + 1 : NULL) {
         rcache_types_key(tk, sizeof(tk), zone, n);
         rcache_drop(tk);
@@ -2567,11 +2638,35 @@ static uint32_t zone_serial_load(const char *zone, uint32_t initial) {
     return serial;
 }
 
+static int store_check(void);
+
+/* Stop serving the views whose zone_table: entry is gone. Only when Valkey says so, and is
+ * the one that dnsd started with: their clients get the public answers from then on. */
+static void views_drop_removed(void) {
+    for (int i = 0; i < MAX_ZONES; i++) {
+        char k[300], name[256] = "", val[8];
+        pthread_mutex_lock(&g_zones_mutex);
+        if (i < g_zone_count && g_zones[i].active && g_zones[i].is_view)
+            safe_strcpy(name, g_zones[i].name, sizeof(name));
+        pthread_mutex_unlock(&g_zones_mutex);
+        snprintf(k, sizeof(k), "zone_table:%s", name);
+        if (!name[0] || vk_get3(k, val, sizeof(val)) != 0 || store_check() != 1)
+            continue;
+        pthread_mutex_lock(&g_zones_mutex);
+        g_zones[i].active = 0;
+        pthread_mutex_unlock(&g_zones_mutex);
+        dns_log(LOG_INFO, "[Zone] view %s removed\n", name);
+    }
+}
+
 static void zones_load_from_valkey(void) {
     int primary_listed = 0;
     char **zkeys;
     int total = vk_list_keys("zone_table:*", &zkeys);
     int nk = total > MAX_ZONES ? MAX_ZONES : total;
+    if (total > MAX_ZONES)
+        dns_log(LOG_ERR, "[Zone] zone_table has %d entries: only %d are served\n", total,
+                MAX_ZONES);
     /* Now fetch each zone entry */
     for (int i = 0; i < total; i++) {
         if (i >= nk) {
@@ -2580,7 +2675,12 @@ static void zones_load_from_valkey(void) {
         }
         const char *zname = zkeys[i] + 11; /* skip "zone_table:" */
         char val[2048] = "";
-        if (!vk_get(zkeys[i], val, sizeof(val))) {
+        int got = vk_get3(zkeys[i], val, sizeof(val));
+        /* A view that cannot be read is there all the same: without it, its clients
+         * would get the public answers. */
+        if (got <= 0 && !view_base(zname))
+            got = vk_get(zkeys[i], val, sizeof(val));
+        if (got == 0) {
             free(zkeys[i]);
             continue;
         }
@@ -2616,6 +2716,7 @@ static void zones_load_from_valkey(void) {
         free(zkeys[i]);
     }
     free(zkeys);
+    views_drop_removed();
     if (g_zone_name[0] && !primary_listed) {
         uint32_t was = zone_serial_now(NULL);
         xfr_note_serial(g_zone_name, zone_serial_load(g_zone_name, was), was);
@@ -3892,7 +3993,8 @@ static int zidx_parse_key(const char *key, char *zone, size_t zc, char *owner, s
     memcpy(owner, n, nl);
     owner[nl] = 0;
     strlower(owner);
-    return name_in_zone(owner, zone);
+    const char *base = view_base(zone); /* the names in a view are those of its zone */
+    return name_in_zone(owner, base ? base : zone);
 }
 
 static int zidx_zone_configured(const char *zone) {
@@ -5110,6 +5212,8 @@ static int zone_keys_same(const zone_keys_t *a, const zone_keys_t *b) {
  * and publish them in one step. If they cannot be read, the set in memory stays in
  * use; a zone that has none yet answers SERVFAIL until a later call succeeds. */
 static int zone_dnssec_reload(zone_entry_t *z) {
+    if (z->is_view)
+        return KEY_OK; /* its records are signed with the keys of its zone */
     /* one load at a time: the keyspace and rollover threads both come here, and an
      * older read must not be published over a newer one */
     static pthread_mutex_t load_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -5828,8 +5932,8 @@ static void rollover_tick(void) {
     pthread_mutex_unlock(&g_zones_mutex);
     for (int i = 0; i < n; i++) {
         zone_entry_t *z = &g_zones[i];
-        if (!z->active)
-            continue; /* deprovisioned catalog member — no key rollover */
+        if (!z->active || z->is_view)
+            continue; /* deprovisioned catalog member, or a view — no key rollover */
         if (zone_dnssec_ensure(z) < 0)
             continue; /* keys unreadable: this was the retry */
         if (g_zone_secondary)
@@ -5988,6 +6092,11 @@ static void zones_post_load(void) {
         zone_apply_config(&g_zones[i]);
         zone_dnssec_ensure(&g_zones[i]);
         zonemd_seed_if_stale(&g_zones[i]);
+        const char *base = g_zones[i].is_view ? view_base(g_zones[i].name) : NULL;
+        const zone_entry_t *of = base ? zone_for_qname(base) : NULL;
+        if (base && (!of || strcasecmp(of->name, base) != 0))
+            dns_log(LOG_WARNING, "[Zone] %s is a view of a zone that is not served: ignored\n",
+                    g_zones[i].name);
     }
 }
 static void dnssec_init(void) {
@@ -6148,8 +6257,8 @@ static void catalog_scan_all(void) {
     int ncand = 0;
     pthread_mutex_lock(&g_zones_mutex);
     for (int i = 0; i < g_zone_count && ncand < MAX_ZONES; i++) {
-        if (!g_zones[i].active || g_zones[i].catalog_origin[0])
-            continue; /* inactive, or itself a catalog member — not a catalog */
+        if (!g_zones[i].active || g_zones[i].catalog_origin[0] || g_zones[i].is_view)
+            continue; /* inactive, a view, or itself a catalog member — not a catalog */
         zone_entry_t *z = &g_zones[i];
         catalog_tmpl_t *t = &cand[ncand++];
         safe_strcpy(t->name, z->name, sizeof(t->name));
@@ -8081,8 +8190,14 @@ static void static_types_at(const char *name, uint16_t *types, int *n, int max) 
  * connection vk_get would use (CSA-PROTO-001 — NODATA vs NXDOMAIN must be
  * decided by name existence, not by whether the queried type was found).
  * Called only for negative answers. */
+static int zone_types_at(const char *zn, const char *name, unsigned *out, int *ent);
+
 static int name_types_present(const char *name, uint16_t *types, int max, int *ent) {
     int n = 0;
+    unsigned own = t_view ? view_types(name) : 0, mask = 0;
+    int below = 0, vbelow = 0, apex = t_zone && streq_ci(name, t_zone->name);
+    if (t_view_failed)
+        return -1;
     if (ent) {
         /* Empty non-terminal in the static zone: a static owner below `name`. */
         *ent = 0;
@@ -8094,8 +8209,9 @@ static int name_types_present(const char *name, uint16_t *types, int max, int *e
                 *ent = 1;
         }
     }
-    static_types_at(name, types, &n, max);
-    if (t_zone && streq_ci(name, t_zone->name)) {
+    if (!own || apex)
+        static_types_at(name, types, &n, max);
+    if (apex) {
         types_add(types, &n, max, DNS_TYPE_SOA);
         if (t_keys->zsk)
             types_add(types, &n, max, DNS_TYPE_DNSKEY);
@@ -8104,8 +8220,30 @@ static int name_types_present(const char *name, uint16_t *types, int max, int *e
             types_add(types, &n, max, DNS_TYPE_CDNSKEY);
         }
     }
+    if ((!own || apex || ent) &&
+        zone_types_at(t_zone ? t_zone->name : "", name, &mask, ent ? &below : NULL) < 0)
+        return -1;
+    if (own && !apex)
+        mask = 0; /* the view's records are the only ones at a name that it has */
+    if (t_view && ent) {
+        unsigned again;
+        if (zone_types_at(t_view->name, name, &again, &vbelow) < 0)
+            return -1;
+    }
+    for (size_t i = 0; i < sizeof(k_served_types) / sizeof(k_served_types[0]); i++)
+        if (((mask | own) & (1u << i)) &&
+            (!apex || !(own & (1u << i)) || view_owns(name, k_served_types[i].type) ||
+             (mask & (1u << i))))
+            types_add(types, &n, max, k_served_types[i].type);
+    if (ent && (below || vbelow))
+        *ent = 1;
+    return n;
+}
+
+/* The records of one zone at `name`: a bit per k_served_types entry, and with `ent`
+ * whether anything exists at or below it. 0, or -1 if Valkey could not be asked. */
+static int zone_types_at(const char *zn, const char *name, unsigned *out, int *ent) {
     const int nk = (int) (sizeof(k_served_types) / sizeof(k_served_types[0]));
-    const char *zn = t_zone ? t_zone->name : "";
     /* "<bit per k_served_types entry, hex>|<1 = something exists at or below>" */
     _Static_assert(sizeof(k_served_types) / sizeof(k_served_types[0]) <= 32, "mask too small");
     char tk[RCACHE_KEYLEN], tv[32];
@@ -8114,13 +8252,10 @@ static int name_types_present(const char *name, uint16_t *types, int max, int *e
     rcache_types_key(tk, sizeof(tk), zn, name);
     if (rcache_lookup(tk, tv, sizeof(tv), &cached) && cached) {
         char *bar = NULL;
-        mask = (unsigned) strtoul(tv, &bar, 16);
-        for (int i = 0; i < nk; i++)
-            if (mask & (1u << i))
-                types_add(types, &n, max, k_served_types[i].type);
-        if (ent && bar && strcmp(bar, "|1") == 0)
-            *ent = 1;
-        return n;
+        *out = (unsigned) strtoul(tv, &bar, 16);
+        if (ent)
+            *ent = bar && strcmp(bar, "|1") == 0;
+        return 0;
     }
     int below = 0;
     char cmds[16384];
@@ -8179,10 +8314,8 @@ static int name_types_present(const char *name, uint16_t *types, int max, int *e
                 rc = -1; /* error reply: keep reading so the stream stays in sync */
                 continue;
             }
-            if (atol(line + 1) > 0) {
-                types_add(types, &n, max, k_served_types[i].type);
+            if (atol(line + 1) > 0)
                 mask |= 1u << i;
-            }
         }
         if (ent && rc == 0) {
             /* ZRANGEBYLEX reply: "*0" or "*1" + one bulk member. */
@@ -8201,7 +8334,7 @@ static int name_types_present(const char *name, uint16_t *types, int max, int *e
                         rc = -1;
                 }
                 if (rc == 0 && cnt > 0)
-                    *ent = below = 1;
+                    below = 1;
             }
         }
         if (rc == 0) {
@@ -8227,8 +8360,51 @@ static int name_types_present(const char *name, uint16_t *types, int max, int *e
     if (ent) { /* else the names below were not looked for */
         snprintf(tv, sizeof(tv), "%x|%d", mask, below);
         rcache_store(tk, tv, 1, epoch);
+        *ent = below;
     }
-    return n;
+    *out = mask;
+    return 0;
+}
+
+/* The types that the client's view has at `name`, as in zone_types_at; 0 = the name is not
+ * in it. If that cannot be found out, t_view_failed is set. */
+static unsigned view_types(const char *name) {
+    for (int i = 0; i < t_vmemo.n && i < VIEW_MEMO; i++)
+        if (streq_ci(t_vmemo.name[i], name))
+            return t_vmemo.mask[i];
+    unsigned mask = 0;
+    int below;
+    char tk[RCACHE_KEYLEN], tv[32];
+    rcache_types_key(tk, sizeof(tk), t_view->name, name);
+    if (zone_types_at(t_view->name, name, &mask, &below) == 0) {
+        if (stale_due()) {
+            snprintf(tv, sizeof(tv), "%x", mask);
+            stale_store(tk, tv);
+        }
+    } else if (!atomic_load(&g_store_lost) && stale_lookup(tk, tv, sizeof(tv))) {
+        mask = (unsigned) strtoul(tv, NULL, 16); /* like the records: what it was last */
+    } else {
+        t_view_failed = 1;
+    }
+    int at = t_vmemo.n++ % VIEW_MEMO;
+    safe_strcpy(t_vmemo.name[at], name, sizeof(t_vmemo.name[at]));
+    t_vmemo.mask[at] = mask;
+    return mask;
+}
+
+/* Does the client get this type at `name` from its view? At the apex, only the types that
+ * the view has, and never those that make up the zone. */
+static int view_owns(const char *name, uint16_t type) {
+    unsigned mask = view_types(name);
+    if (!mask || !t_zone || !streq_ci(name, t_zone->name))
+        return mask != 0;
+    if (type == DNS_TYPE_SOA || type == DNS_TYPE_NS || type == DNS_TYPE_DS ||
+        type == DNS_TYPE_CNAME || type == DNS_TYPE_ZONEMD || type == DNS_TYPE_CSYNC)
+        return 0;
+    for (size_t i = 0; i < sizeof(k_served_types) / sizeof(k_served_types[0]); i++)
+        if (k_served_types[i].type == type && (mask & (1u << i)))
+            return 1;
+    return 0;
 }
 
 static int axfr_ip_allowed(const client_addr_t *cip, const char *allow_list);
@@ -8367,6 +8543,7 @@ static void dnsd_policy_eval(const char *qname, uint16_t qtype, const client_add
             return;
     }
     pol_client_t c;
+    char view[POL_VIEW_LEN + 1] = "";
     dnsd_policy_client(&c, cip, is_tcp, ei);
     /* ecs_echo: the sender is allowed. Only answers from a zone use it. */
     if (ei && ei->ecs_echo && !t_ecs_ignore && t_zone) {
@@ -8376,8 +8553,12 @@ static void dnsd_policy_eval(const char *qname, uint16_t qtype, const client_add
             pol_live_eval(&c, qname, qtype, 0, &own);
             c.geo_addr = subnet;
             pol_live_eval(&c, qname, qtype, 0, &moved);
-            /* only the addresses a filter keeps may differ */
-            t_ecs_used = pol_positive(&own) && pol_positive(&moved);
+            /* Only the addresses a filter keeps may differ. A resolver may give an answer
+             * with a scope to all of the subnet, so never one from a view that its own
+             * address is not in, or the other way round. */
+            safe_strcpy(view, own.view ? own.view : "", sizeof(view));
+            t_ecs_used = pol_positive(&own) && pol_positive(&moved) &&
+                         strcmp(view, moved.view ? moved.view : "") == 0;
             pol_live_release(&own);
             pol_live_release(&moved);
             if (!t_ecs_used)
@@ -8385,7 +8566,7 @@ static void dnsd_policy_eval(const char *qname, uint16_t qtype, const client_add
         }
     }
     pol_live_eval(&c, qname, qtype, !t_ecs_ignore, &t_pol);
-    if (t_ecs_used && !pol_positive(&t_pol)) {
+    if (t_ecs_used && (!pol_positive(&t_pol) || strcmp(view, t_pol.view ? t_pol.view : "") != 0)) {
         /* the policy changed between the two */
         pol_live_release(&t_pol);
         t_ecs_used = 0;
@@ -8520,6 +8701,8 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
                 return dnsd_policy_reply(query, off, qname, qtype, resp, resp_len, is_tcp, &ei,
                                          cip);
         }
+        if (in_zone && t_pol.view)
+            view_select(view_zone(t_zone, t_pol.view));
         if (!in_zone && !is_local_zone(qname)) {
             /* Out-of-zone forwarding (CLAUDE-forwarder.md Gap 2). Only here for
              * TCP/DoT/DoH, which already run one thread per connection so the
@@ -8559,6 +8742,8 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
     /* Secondary: a zone that was never loaded has no answers yet, and one past its
      * SOA expire has none any more (RFC 1035 §4.3.5), until a transfer succeeds. */
     int xs = t_zone ? xfr_zone_state(t_zone) : XFR_ZONE_OK;
+    if (xs == XFR_ZONE_OK && t_view)
+        xs = xfr_zone_state(t_view); /* not the public answer instead */
     if (xs != XFR_ZONE_OK) {
         dns_log(LOG_DEBUG, "[XFR] %s %s — SERVFAIL\n", t_zone->name,
                 xs == XFR_ZONE_EXPIRED ? "is past its SOA expire"
@@ -8671,13 +8856,16 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
             if (parent && strlen(parent + 1) >= zl)
                 snprintf(pk[pn++], RCACHE_KEYLEN, "zone:%s:%s:*.%s", t_zone->name, tn, parent + 1);
         }
-        if (pn > 1)
+        int own_name = t_view && view_types(qname) != 0;
+        if (own_name)
+            atomic_fetch_add(&t_view->view_answers, 1);
+        if (pn > 1 && !own_name) /* those are the zone's keys */
             vk_prefetch(pk, pn, absent_key, own);
         char cut[256], cutval[ZVAL_MAX];
         int at_cut = zone_delegation_cut(t_zone, qname, cut, sizeof(cut), cutval, sizeof(cutval));
         if (at_cut && qtype == DNS_TYPE_DS && streq_ci(qname, cut)) {
             char dsval[900], dk[900];
-            snprintf(dk, sizeof(dk), "zone:%s:DS:%s", t_zone->name, cut);
+            zkey(dk, sizeof(dk), "DS", cut);
             if (vk_get(dk, dsval, sizeof(dsval))) {
                 found = 1;
                 rh->flags = htons(DNS_QR | DNS_AA | DNS_RCODE_NOERROR); /* parent-authoritative */
@@ -8713,11 +8901,11 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
                 if (!name_in_zone(ns, t_zone->name))
                     continue; /* out of bailiwick — not ours to glue */
                 char gk[900], gval[LB_VAL_MAX];
-                snprintf(gk, sizeof(gk), "zone:%s:A:%s", t_zone->name, ns);
+                zkey(gk, sizeof(gk), "A", ns);
                 if (vk_get(gk, gval, sizeof(gval)))
                     off = emit_addr_rrset(resp, off, resp_len, ns, DNS_TYPE_A, gval,
                                           0 /* unsigned */, &glue_count);
-                snprintf(gk, sizeof(gk), "zone:%s:AAAA:%s", t_zone->name, ns);
+                zkey(gk, sizeof(gk), "AAAA", ns);
                 if (vk_get(gk, gval, sizeof(gval)))
                     off = emit_addr_rrset(resp, off, resp_len, ns, DNS_TYPE_AAAA, gval,
                                           0 /* unsigned */, &glue_count);
@@ -8873,7 +9061,7 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
     /* Static zone */
     for (int i = 0; i < static_zone_sz; i++) {
         dns_rec_t *r = &static_zone[i];
-        if (!streq_ci(r->name, qname))
+        if (!streq_ci(r->name, qname) || (t_view && view_owns(qname, r->type)))
             continue;
         found = 1;
         if (r->type != qtype && qtype != DNS_TYPE_ANY)
@@ -9029,7 +9217,7 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
          * sweepers use) rather than a single vk_get. */
         {
             char pat[900];
-            snprintf(pat, sizeof(pat), "srp:%s:PTR:%s:*", t_zone ? t_zone->name : "", qname);
+            snprintf(pat, sizeof(pat), "srp:%s:PTR:%s:*", rec_zone("PTR", qname), qname);
             char **keys = NULL;
             int nk = vk_list_keys_strict(pat, &keys);
             for (int i = 0; i < nk; i++) {
@@ -9188,8 +9376,10 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
      * index is consulted, lazily and only when a wildcard owner is found. */
     int qname_exists = -1;
 #define QNAME_EXISTS()                                                                             \
-    (qname_exists < 0 ? (qname_exists = (t_zone && zidx_name_exists(t_zone->name, qname) == 1))    \
-                      : qname_exists)
+    (qname_exists < 0                                                                              \
+         ? (qname_exists = (t_zone && (zidx_name_exists(t_zone->name, qname) == 1 ||               \
+                                       (t_view && zidx_name_exists(t_view->name, qname) != 0))))   \
+         : qname_exists)
     if (!found) {
         /* Build wildcard name: *.one-label-up */
         char *dot = strchr(qname, '.');
@@ -9281,6 +9471,14 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
 
 #undef QNAME_EXISTS
 finish_answer:
+    if (t_view_failed) {
+        t_pend.active = 0;
+        rh->ancount = rh->nscount = rh->arcount = 0;
+        rh->flags = htons(DNS_QR | DNS_RCODE_SERVFAIL);
+        STAT_INC(g_stat_servfail);
+        return dnsd_edns_opt(resp, 12 + qsec, resp_len, is_tcp, dnssec_ok, 0, &ei, cip,
+                             EDE_NETWORK_ERROR, "zone data unavailable");
+    }
     if (t_ecs_used && (t_pol_hid_a || t_pol_hid_aaaa) && !t_pol_kept)
         return DNSD_ECS_RETRY;
     off = rrset_flush(resp, off, resp_len);
@@ -11245,7 +11443,7 @@ static void zonemd_update(zone_entry_t *z, uint32_t new_serial) {
  * a large zone does not rehash on every keyspace notification. */
 static void zonemd_seed_if_stale(zone_entry_t *z) {
     const char *zname = z ? z->name : g_zone_name;
-    if (roll_cfg(zname, "zonemd", 0) == 0)
+    if ((z && z->is_view) || roll_cfg(zname, "zonemd", 0) == 0)
         return; /* not enabled for this zone */
     uint32_t cur = zone_serial_now(z);
     char key[768], val[700];
@@ -12365,6 +12563,8 @@ static void *xfr_refresh_thread(void *arg) {
             refresh[nz] = g_zones[i].soa_refresh ? g_zones[i].soa_refresh : 3600;
             retry[nz] = g_zones[i].soa_retry ? g_zones[i].soa_retry : 900;
             due[nz] = g_zones[i].xfr_next_check;
+            if (g_zones[i].is_view)
+                continue; /* not transferred (CLAUDE-views.md Add 4) */
             if (due[nz] == 0 || now >= due[nz])
                 g_zones[i].xfr_next_check = XFR_PULLING;
             nz++;
@@ -12430,8 +12630,8 @@ static void *axfr_thread(void *arg) {
     const char *allow = (t_zone && t_zone->axfr_allow[0]) ? t_zone->axfr_allow : g_axfr_allow;
     /* a zone without its keys would go out unsigned, and one that is not loaded
      * would go out empty: the secondary keeps its copy */
-    if (!t_zone || t_keys->bad || g_tsig_secret_invalid || xfr_zone_state(t_zone) != XFR_ZONE_OK ||
-        !axfr_ip_allowed(&c.addr, allow)) {
+    if (!t_zone || strcasecmp(t_zone->name, c.zone) != 0 || t_keys->bad || g_tsig_secret_invalid ||
+        xfr_zone_state(t_zone) != XFR_ZONE_OK || !axfr_ip_allowed(&c.addr, allow)) {
         dns_log(LOG_ERR, "[AXFR] REFUSED %s for %s\n", cip, c.zone);
         /* Send REFUSED response */
         uint8_t ref[12] = {0};
@@ -13032,7 +13232,7 @@ static void notify_send(void) {
     int n = g_zone_count;
     pthread_mutex_unlock(&g_zones_mutex);
     for (int i = 0; i < n; i++) {
-        if (!g_zones[i].notify_targets[0] || zone_keys_bad(&g_zones[i]))
+        if (!g_zones[i].notify_targets[0] || zone_keys_bad(&g_zones[i]) || g_zones[i].is_view)
             continue;
         atomic_store(&g_zones[i].notify_serial, 1ULL << 32 | zone_serial_now(&g_zones[i]));
         notify_zone(g_zones[i].name, g_zones[i].notify_targets);
@@ -13083,8 +13283,9 @@ static void notify_moved(void) {
             xfr_zone_state(z) != XFR_ZONE_OK)
             continue;
         pthread_mutex_lock(&g_zones_mutex);
-        int any = z->active && (z->notify_targets[0] ||
-                                (strcasecmp(z->name, g_legacy_zone) == 0 && g_legacy_notify[0]));
+        int any = z->active && !z->is_view &&
+                  (z->notify_targets[0] ||
+                   (strcasecmp(z->name, g_legacy_zone) == 0 && g_legacy_notify[0]));
         pthread_mutex_unlock(&g_zones_mutex);
         if (!any)
             continue;            /* told as soon as there is a target */
@@ -14160,7 +14361,7 @@ static void handle_metrics(int fd) {
     if (head > 0 && (size_t) head < sizeof(body) - used)
         used += (size_t) head;
     for (int i = 0; i < g_zone_count; i++) {
-        if (!g_zones[i].active)
+        if (!g_zones[i].active || g_zones[i].is_view)
             continue;
         int n = snprintf(body + used, sizeof(body) - used, "dnssec_key_error{zone=\"%s\"} %d\n",
                          g_zones[i].name, zone_keys_bad(&g_zones[i]));
@@ -14230,6 +14431,17 @@ static void handle_metrics(int fd) {
             continue;
         ln = snprintf(body + used, sizeof(body) - used,
                       "dns_rollover_waiting_servers{zone=\"%s\"} %d\n", g_zones[i].name, waiting);
+        if (ln > 0 && (size_t) ln < sizeof(body) - used)
+            used += (size_t) ln;
+    }
+    for (int i = 0; i < g_zone_count; i++) {
+        const char *base = g_zones[i].is_view ? view_base(g_zones[i].name) : NULL;
+        if (!base)
+            continue;
+        ln = snprintf(body + used, sizeof(body) - used,
+                      "dns_view_answers_total{view=\"%.*s\",zone=\"%s\"} %llu\n",
+                      (int) (base - g_zones[i].name - (long) strlen(POL_VIEW_LABEL)),
+                      g_zones[i].name, base, atomic_load(&g_zones[i].view_answers));
         if (ln > 0 && (size_t) ln < sizeof(body) - used)
             used += (size_t) ln;
     }
