@@ -76,6 +76,35 @@ def main():
     upsert(name="www." + V, value="192.0.2.9")
     check("zone:%s:A:www.%s" % (A, V) in keys(), "without a view, a name never gets into one")
 
+    def serials():
+        return [int(v("GET", k) or 0) for k in ("config:zone_serial", "config:zone:%s:serial" % B)]
+
+    print("  -- public records")
+    for zone, n in ((A, 0), (B, 1)):
+        was, k = serials(), "zone:%s:%%s:p.%s" % (zone, zone)
+        upsert(name="p." + zone, value="192.0.2.5")
+        check(v("GET", k % "A") == "300|192.0.2.5" and v("TTL", k % "A") == "-1", "kept, with its TTL: " + zone)
+        post("/records/delete", key=k % "A")
+        now = serials()
+        check(v("GET", k % "A") is None and now[n] == was[n] + 2 and now[1 - n] == was[1 - n],
+              "each change steps the serial of its zone only", (was, now))
+    for rtype, value, want in (("A", "60|192.0.2.5", None), ("A", "192.0.2.5|192.0.2.6", "300|192.0.2.5|192.0.2.6"),
+                               ("MX", "10|mx.test", "300|10|mx.test"), ("SRV", "1|2|443|x.test", "300|1|2|443|x.test"),
+                               ("TXT", "5|x", "300|5|x")):
+        upsert(name="t." + A, rtype=rtype, value=value)
+        check(v("GET", "zone:%s:%s:t.%s" % (A, rtype, A)) == (want or value), "stored: %s %s" % (rtype, value))
+    was = serials()
+    upsert(ns="ddns", name="d." + A, value="192.0.2.6")
+    check(0 < int(v("TTL", "ddns:%s:A:d.%s" % (A, A))) <= 300 and v("GET", "ddns:%s:A:d.%s" % (A, A)) == "192.0.2.6"
+          and serials()[0] == was[0] + 1, "a dynamic record is still a lease")
+    before = keys(), serials()
+    v("ACL", "SETUSER", "default", "resetkeys", "%R~*")
+    page = upsert(name="no." + A, value="192.0.2.7")
+    v("ACL", "SETUSER", "default", "allkeys")
+    check("Valkey error" in page and (keys(), serials()) == before, "refused by Valkey: an error, nothing stored")
+    upsert(name="yes." + A, value="192.0.2.7")
+    check("zone:%s:A:yes.%s" % (A, A) in keys(), "and it works again afterwards")
+
 
 try:
     main()

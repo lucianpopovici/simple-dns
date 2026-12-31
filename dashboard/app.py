@@ -1527,11 +1527,12 @@ RECORDS_TMPL = r"""
         <div class="form-field">
           <label>Value</label>
           <input name="value" placeholder="192.168.1.10" required>
-          <span class="hint">A/AAAA: IP · MX: prio|host · SRV: ttl|prio|weight|port|target · TXT: text</span>
+          <span class="hint">A/AAAA: IP · MX: prio|host · SRV: prio|weight|port|target · TXT: text</span>
         </div>
         <div class="form-field">
-          <label>TTL (0 = persist)</label>
+          <label>TTL (seconds)</label>
           <input name="ttl" type="number" value="300" min="0">
+          <span class="hint">A ddns record is also deleted after this time (0 = never).</span>
         </div>
         {% if views %}
         <div class="form-field">
@@ -1540,8 +1541,7 @@ RECORDS_TMPL = r"""
             <option value="">— public —</option>
             {% for z, v, base in views %}<option value="{{ z }}">{{ v }} ({{ base }})</option>{% endfor %}
           </select>
-          <span class="hint">A name in a view replaces the whole public name for its clients.
-            There the record does not expire: the TTL is only sent to clients.</span>
+          <span class="hint">A name in a view replaces the whole public name for its clients.</span>
         </div>
         {% endif %}
       </div>
@@ -1632,18 +1632,40 @@ def record_upsert():
     target = request.form.get("view", "")
     if target:
         return view_upsert(target, zone, ns, rtype, name, value, ttl)
-    key = f"{ns}:{zone}:{rtype}:{name}"
-    try:
-        vk.set(key, value, ex=ttl)
-        flash(f"Set {key} = {value[:60]}", "success")
-    except ValkeyError as e:
-        flash(f"Valkey error: {e}", "error")
+    if ns == "ddns":  # a lease: it expires by itself
+        store_record(zone, f"ddns:{zone}:{rtype}:{name}", value, max(ttl, 0))
+    else:
+        store_record(zone, f"zone:{zone}:{rtype}:{name}", with_ttl(rtype, value, ttl))
     return redirect(request.referrer or url_for("records"))
 
 
+def serial_key(zone: str) -> str:
+    """As in apid and dnsd: the primary zone has a key of its own."""
+    if zone.lower() == (vk_get("config:zone_name") or "").lower():
+        return "config:zone_serial"
+    return f"config:zone:{zone}:serial"
+
+
+def with_ttl(rtype: str, value: str, ttl: int) -> str:
+    """The stored form, ttl|value. A TTL that is in the value already stays."""
+    first, _, rest = value.partition("|")
+    fields = {"A": 2, "AAAA": 2, "CNAME": 2, "NS": 2, "PTR": 2, "MX": 3, "SRV": 5}.get(rtype)
+    if fields and rest and first.isdigit() and value.count("|") >= fields - 1:
+        return value
+    return f"{ttl if ttl > 0 else 300}|{value}"
+
+
+def store_record(zone: str, key: str, value: str, expire: int = 0) -> None:
+    """Store a record with one step of its zone's serial, so that secondaries fetch it."""
+    try:
+        vk.txn(("SET", key, value, *(("EX", expire) if expire else ())), ("INCR", serial_key(zone)))
+        flash(f"Set {key} = {value[:60]}", "success")
+    except ValkeyError as e:
+        flash(f"Valkey error: {e}", "error")
+
+
 def view_upsert(target: str, zone: str, ns: str, rtype: str, name: str, value: str, ttl: int):
-    """Store a record in the view `target` (its zone name) of `zone`, without an expiry:
-    once it is gone, the clients of the view get the public answer."""
+    """Store a record in the view `target` (its zone name) of `zone`."""
     view, base = view_split(target)
     back = redirect(request.referrer or url_for("records"))
     if ns != "zone":
@@ -1655,15 +1677,7 @@ def view_upsert(target: str, zone: str, ns: str, rtype: str, name: str, value: s
     elif name == base and rtype in VIEW_NOT_AT_APEX:
         flash(f"A view cannot have {rtype} at {base}.", "error")
     else:
-        key = f"zone:{target}:{rtype}:{name}"
-        if rtype != "SRV" or value.count("|") < 4:  # an SRV value may have its TTL
-            value = f"{ttl or 300}|{value}"
-        try:
-            vk.set(key, value)
-            vk.incr(f"config:zone:{target}:serial")
-            flash(f"Set {key} = {value[:60]}", "success")
-        except ValkeyError as e:
-            flash(f"Valkey error: {e}", "error")
+        store_record(target, f"zone:{target}:{rtype}:{name}", with_ttl(rtype, value, ttl))
     return back
 
 
@@ -1674,10 +1688,10 @@ def record_delete():
         flash("No key specified.", "error")
         return redirect(url_for("records"))
     try:
-        vk.delete(key)
-        target = key.split(":", 2)[1] if key.startswith("zone:") else ""
-        if view_split(target)[0]:
-            vk.incr(f"config:zone:{target}:serial")
+        if key.startswith(("zone:", "ddns:")):
+            vk.txn(("DEL", key), ("INCR", serial_key(key.split(":", 2)[1])))
+        else:
+            vk.delete(key)
         flash(f"Deleted {key}", "success")
     except ValkeyError as e:
         flash(f"Valkey error: {e}", "error")

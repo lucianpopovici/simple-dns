@@ -184,7 +184,8 @@ daemon refuses to load the version.
 - A write steps the view's own serial, not the zone's.
 - `DELETE /zone` without a type now takes URI, NAPTR, SVCB, HTTPS, PTR and DS as well. One
   that stayed would have kept the whole public name replaced.
-- Dashboard: a record in a view never expires in Valkey; its TTL is stored in the value.
+- Dashboard: static records, public ones too, no longer expire in Valkey; the TTL is stored in
+  the value. Each change steps the serial in the same transaction.
 
 ---
 

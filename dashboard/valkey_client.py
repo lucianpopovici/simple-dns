@@ -136,8 +136,26 @@ class ValkeyClient:
             return self._exec("SET", key, value, "EX", ex) == "OK"
         return self._exec("SET", key, value) == "OK"
 
-    def incr(self, key: str) -> int:
-        return self._exec("INCR", key)
+    def txn(self, *cmds: tuple) -> list:
+        """All of the commands, or none (MULTI/EXEC)."""
+        for last in (False, True):
+            try:
+                conn = self._get_conn()
+                conn._cmd("MULTI")
+                for c in cmds:
+                    conn._cmd(*c)
+                out = conn._cmd("EXEC")
+                if out is None:
+                    raise ValkeyError("not applied")
+                return out
+            except (OSError, ValkeyError) as e:
+                conn = getattr(self._local, "conn", None)
+                if conn:
+                    conn.close()
+                self._local.conn = None
+                # an idle connection may have been closed; anything else is final
+                if last or not (isinstance(e, OSError) or str(e) == "Connection closed"):
+                    raise ValkeyError(str(e))
 
     def delete(self, *keys: str) -> int:
         return self._exec("DEL", *keys)
