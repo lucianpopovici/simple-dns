@@ -70,6 +70,7 @@ jobs:
         run: |
           make check-dnssec           OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
           make check-wire             OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+          make check-svc-listen
           make check-relay-pool       OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
           make check-secret           OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
           POLICY_SPEED_LIMIT_US=10 make check-policy OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
@@ -959,7 +960,7 @@ jobs:
         run: |
           clang -g -O1 -fsanitize=fuzzer,address,undefined -DUNIT_TEST -I. \
                 -Wno-unused-function \
-                fuzz/fuzz_response.c dns_wire.c sandbox.c -o fuzz_response \
+                fuzz/fuzz_response.c dns_wire.c sandbox.c svc_listen.c -o fuzz_response \
                 -lssl -lcrypto -lpthread
       - name: Run 60s smoke + replay regression corpus
         run: |

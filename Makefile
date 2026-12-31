@@ -34,10 +34,12 @@
 SECRET_SRC := secret.c
 SECRET_HDR := secret.h
 WIRE_SRC   := dns_wire.c $(SECRET_SRC) secret_vk.c
-WIRE_HDR   := dns_wire.h $(SECRET_HDR) secret_vk.h
+WIRE_HDR   := dns_wire.h $(SECRET_HDR) secret_vk.h svc_listen.h
 # Shared privilege-drop / chroot / seccomp sandbox (sandbox.c/h); linked by the
 # daemons that confine themselves after binding (dnsd, resolverd).
-SANDBOX_SRC := sandbox.c
+# svc_listen.c/h (listen address lists, CLAUDE-anycast.md) goes with it: every
+# daemon that listens links both.
+SANDBOX_SRC := sandbox.c svc_listen.c
 # apid: HTTP front end; nghttp2 (HTTP/2) is its only extra dependency.
 # libpolicy and its runtime: dnsd and resolverd enforce the same code.
 POLICY_SRC := policy.c policy_store.c policy_live.c policy_geo.c
@@ -2392,6 +2394,12 @@ check-caa: certd_debug | ossl-sanity
 	 grep -q "Directory failed" /tmp/certd_caa_raw.log || { echo "  FAIL  several CAA records, one for this CA: refused"; cat /tmp/certd_caa_raw.log; exit 1; }; \
 	 grep -q "Directory failed" /tmp/certd_caa_none.log || { echo "  FAIL  no-CAA case did not proceed to attempt the CA"; cat /tmp/certd_caa_none.log; exit 1; }; \
 	 echo "  OK  mismatched CAA issue refuses (climbed to the zone apex); matching issue and absent CAA both proceed"
+
+# Listen address lists (CLAUDE-anycast.md Add 1): what is refused, and how a socket is bound.
+check-svc-listen: tests/test_svc_listen.c svc_listen.c svc_listen.h
+	@echo "  CHECK  listen address lists"
+	@$(CC) $(STD) $(WARN) -g -fsanitize=address,undefined -o tests/test_svc_listen tests/test_svc_listen.c svc_listen.c
+	@./tests/test_svc_listen; rc=$$?; rm -f tests/test_svc_listen; exit $$rc
 
 # CLAUDE-certd.md Roadmap item: RFC 8739 STAR (short-term, automatically
 # renewed certs). tests/star_stub.py implements just enough ACME (dns-01
