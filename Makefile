@@ -1273,7 +1273,7 @@ check-apid-concurrency: apid_debug
 check-mdnsd-lookup: tests/test_mdnsd_lookup.c mdnsd.c $(WIRE_SRC) $(WIRE_HDR) | ossl-sanity
 	@echo "  CC [TEST]  tests/test_mdnsd_lookup"
 	$(CC) $(CSTD) $(WARN) -Wno-unused-function $(DEBUG_FLAGS) $(INCLUDES) -I. \
-	      -o tests/test_mdnsd_lookup tests/test_mdnsd_lookup.c $(WIRE_SRC) $(LIBS)
+	      -o tests/test_mdnsd_lookup tests/test_mdnsd_lookup.c $(WIRE_SRC) svc_listen.c $(LIBS)
 	./tests/test_mdnsd_lookup
 
 # PERF-001 (CLAUDE-perf.md P1): with no PING before each command, a Valkey
@@ -2350,7 +2350,7 @@ check-acme-challenges: tests/test_certd_challenges.c certd.c $(WIRE_SRC) $(WIRE_
 	@echo "  CC [TEST]  tests/test_certd_challenges (RFC 8737 TLS-ALPN-01 + RFC 8738 IP identifiers)"
 	$(CC) $(CSTD) -Wall -Wextra -Wno-unused-function -DUNIT_TEST $(DEBUG_FLAGS) \
 	      $(INCLUDES) -I. -o tests/test_certd_challenges \
-	      tests/test_certd_challenges.c $(WIRE_SRC) $(LIBS)
+	      tests/test_certd_challenges.c $(WIRE_SRC) svc_listen.c $(LIBS)
 	./tests/test_certd_challenges
 
 # CLAUDE-certd.md Integration item: honor CAA (8659) before requesting
@@ -2412,6 +2412,10 @@ check-listen-dnsd: $(BIN_DEBUG) apid_debug
 check-listen-front: $(BIN_DEBUG) resolverd_debug
 	@echo "  CHECK  resolverd, doqd, doh3d on listen addresses"
 	@python3 tests/test_listen_front.py
+
+check-listen-rest: $(BIN_DEBUG) eppd_debug mdnsd_debug
+	@echo "  CHECK  eppd and mdnsd on listen addresses"
+	@python3 tests/test_listen_rest.py
 
 check-listen-apid: $(BIN_DEBUG) apid_debug
 	@echo "  CHECK  apid on listen addresses"

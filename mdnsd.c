@@ -20,6 +20,11 @@
  * Other config: config:mdns_enabled ("1" to run), config:mdns_hostname,
  * config:zone_name (hostname default). Env: DNS_VALKEY_HOST/PORT/PASSWORD.
  *
+ * config:mdnsd_listen (env MDNSD_LISTEN wins; CLAUDE-anycast.md): addresses of
+ * the unicast services below, never of the multicast sockets. Not set: the
+ * wildcard, IPv4 and IPv6. Never an anycast address: an answer about one link
+ * is not the same everywhere.
+ *
  * RFC 8766 Discovery Proxy (opt-in): bridges unicast DNS-SD queries under a
  * configured subdomain to link-local mDNS, so services that only advertise
  * on-link become reachable from other subnets. config:dp_enabled +
@@ -62,6 +67,8 @@
 #include "dns_wire.h"
 #include "secret_vk.h"
 #include "sandbox.h"
+#include "svc_listen.h"
+#include <poll.h>
 
 #define MDNS_PORT 5353
 #define MDNS_MCAST4 "224.0.0.251"
@@ -1230,38 +1237,118 @@ static void dp_handle_query(int srv_fd, const uint8_t *pkt, int plen, const stru
             type2str(qtype), qname, ancount, mdns_qname, nresp);
 }
 
-/* Bound in main() before sandbox_apply() (the DP port may be < 1024); the
- * thread only serves it. Returns the socket or -1. */
-static int dp_bind(void) {
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+/* The sockets of one unicast service (Discovery Proxy, or Push). */
+typedef struct {
+    int fd[SVC_ADDR_MAX];
+    int n;
+} dp_socks_t;
+
+/* A socket on the wildcard address of one family, -1 on failure. */
+static int unicast_wildcard(int family, int type, int port, const char *tag) {
+    int fd = socket(family, type, 0);
     if (fd < 0) {
-        dns_log(LOG_ERR, "[DP] socket failed: %s\n", strerror(errno));
+        if (errno != EAFNOSUPPORT) /* a host without IPv6 */
+            dns_log(LOG_ERR, "[%s] socket failed: %s\n", tag, strerror(errno));
         return -1;
     }
     int opt = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-    struct sockaddr_in sa = {.sin_family = AF_INET,
-                             .sin_port = htons((uint16_t) g_dp_port),
-                             .sin_addr.s_addr = INADDR_ANY};
-    if (bind(fd, (struct sockaddr *) &sa, sizeof(sa)) < 0) {
-        dns_log(LOG_ERR, "[DP] bind :%d failed: %s\n", g_dp_port, strerror(errno));
+    struct sockaddr_storage ss;
+    socklen_t len;
+    memset(&ss, 0, sizeof(ss));
+    ss.ss_family = (sa_family_t) family;
+    if (family == AF_INET6) {
+        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &opt, sizeof(opt));
+        ((struct sockaddr_in6 *) &ss)->sin6_port = htons((uint16_t) port);
+        len = sizeof(struct sockaddr_in6);
+    } else {
+        ((struct sockaddr_in *) &ss)->sin_port = htons((uint16_t) port);
+        len = sizeof(struct sockaddr_in);
+    }
+    if (bind(fd, (struct sockaddr *) &ss, len) < 0 || (type == SOCK_STREAM && listen(fd, 16) < 0)) {
+        dns_log(LOG_ERR, "[%s] bind %s :%d failed: %s\n", tag,
+                family == AF_INET6 ? "[::]" : "0.0.0.0", port, strerror(errno));
         close(fd);
         return -1;
     }
     return fd;
 }
 
+/* Bound in main() before sandbox_apply() (a port may be < 1024). With a list
+ * every address is needed (-1: do not start); without one, the wildcards. */
+static int unicast_bind(const svc_addr_t *list, int nlist, int type, int port, const char *tag,
+                        dp_socks_t *s) {
+    s->n = 0;
+    for (int i = 0; i < nlist; i++) {
+        const char *what = "";
+        int fd = svc_bind(&list[i], port, type, 16, 0, &what);
+        if (fd < 0) {
+            int e = errno;
+            char text[INET6_ADDRSTRLEN];
+            dns_log(LOG_ERR, "[%s] cannot listen on %s port %d (%s): %s\n", tag,
+                    svc_addr_text(&list[i], text), port, what, strerror(e));
+            return -1;
+        }
+        s->fd[s->n++] = fd;
+    }
+    if (nlist > 0)
+        return 0;
+    int v4 = unicast_wildcard(AF_INET, type, port, tag);
+    if (v4 >= 0)
+        s->fd[s->n++] = v4;
+    int v6 = unicast_wildcard(AF_INET6, type, port, tag); /* a host may have no IPv6 */
+    if (v6 >= 0)
+        s->fd[s->n++] = v6;
+    return 0;
+}
+
+/* config:mdnsd_listen / MDNSD_LISTEN: the number of addresses, 0 for no list,
+ * -1 if the list is refused or cannot be read. */
+static int unicast_listen_list(svc_addr_t *out) {
+    char list[2048] = "";
+    const char *env = getenv("MDNSD_LISTEN");
+    if (!env || !*env) {
+        pthread_mutex_lock(&g_vk_mutex);
+        int rc = vkc_get3(&vk, g_valkey_host, g_valkey_port, g_valkey_pass, "config:mdnsd_listen",
+                          list, sizeof(list));
+        pthread_mutex_unlock(&g_vk_mutex);
+        if (rc < 0) {
+            dns_log(LOG_ERR, "[DP] config:mdnsd_listen cannot be read\n");
+            return -1;
+        }
+    }
+    return svc_listen_load("MDNSD_LISTEN", "config:mdnsd_listen", list, out, SVC_ADDR_MAX, dns_log);
+}
+
+static void unicast_poll_set(const dp_socks_t *s, struct pollfd *pfd) {
+    for (int i = 0; i < s->n; i++) {
+        pfd[i].fd = s->fd[i];
+        pfd[i].events = POLLIN;
+        pfd[i].revents = 0;
+    }
+}
+
+/* One thread for all the sockets: queries are handled one at a time. */
 static void *dp_listen_thread(void *arg) {
-    int fd = (int) (intptr_t) arg;
+    const dp_socks_t *s = arg;
     dns_log(LOG_NOTICE, "[DP] Discovery Proxy listening on :%d for %d subdomain(s)\n", g_dp_port,
             g_dp_subdomain_count);
+    struct pollfd pfd[SVC_ADDR_MAX];
+    unicast_poll_set(s, pfd);
     uint8_t buf[MDNS_MAX_MSG];
     for (;;) {
-        struct sockaddr_in src;
-        socklen_t srclen = sizeof(src);
-        int n = (int) recvfrom(fd, buf, sizeof(buf), 0, (struct sockaddr *) &src, &srclen);
-        if (n > 0)
-            dp_handle_query(fd, buf, n, (struct sockaddr *) &src, srclen);
+        if (poll(pfd, (nfds_t) s->n, -1) < 0)
+            continue;
+        for (int i = 0; i < s->n; i++) {
+            if (!pfd[i].revents)
+                continue;
+            struct sockaddr_storage src;
+            socklen_t srclen = sizeof(src);
+            int n =
+                (int) recvfrom(pfd[i].fd, buf, sizeof(buf), 0, (struct sockaddr *) &src, &srclen);
+            if (n > 0)
+                dp_handle_query(pfd[i].fd, buf, n, (struct sockaddr *) &src, srclen);
+        }
     }
     return NULL;
 }
@@ -1780,73 +1867,59 @@ done:
     return NULL;
 }
 
-/* Bound in main() before sandbox_apply(), like dp_bind(). */
-static int dso_bind(void) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
-        dns_log(LOG_ERR, "[DSO] socket failed: %s\n", strerror(errno));
-        return -1;
+/* One new Push connection on a listening socket. */
+static void dso_accept(int fd) {
+    struct sockaddr_storage caddr;
+    socklen_t clen = sizeof(caddr);
+    int cfd = accept(fd, (struct sockaddr *) &caddr, &clen);
+    if (cfd < 0)
+        return;
+    pthread_mutex_lock(&g_dso_tls_mutex);
+    SSL_CTX *ctx = g_dso_ctx;
+    SSL *ssl = ctx ? SSL_new(ctx) : NULL;
+    if (ssl)
+        SSL_set_fd(ssl, cfd);
+    pthread_mutex_unlock(&g_dso_tls_mutex);
+    if (!ssl) { /* no cert yet — fail closed, never plaintext */
+        close(cfd);
+        return;
     }
-    int opt = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-    struct sockaddr_in sa = {.sin_family = AF_INET,
-                             .sin_port = htons((uint16_t) g_dso_port),
-                             .sin_addr.s_addr = INADDR_ANY};
-    if (bind(fd, (struct sockaddr *) &sa, sizeof(sa)) < 0) {
-        dns_log(LOG_ERR, "[DSO] bind :%d failed: %s\n", g_dso_port, strerror(errno));
-        close(fd);
-        return -1;
+    if (SSL_accept(ssl) <= 0) {
+        SSL_free(ssl);
+        close(cfd);
+        return;
     }
-    if (listen(fd, 16) < 0) {
-        dns_log(LOG_ERR, "[DSO] listen failed: %s\n", strerror(errno));
-        close(fd);
-        return -1;
+    dso_session_t *sess = dso_alloc_session();
+    if (!sess) {
+        dns_log(LOG_WARNING, "[DSO] session cap (%d) reached — rejecting connection\n",
+                DSO_MAX_SESSIONS);
+        SSL_shutdown(ssl);
+        SSL_free(ssl);
+        close(cfd);
+        return;
     }
-    return fd;
+    pthread_mutex_lock(&sess->wmutex);
+    sess->fd = cfd;
+    sess->ssl = ssl;
+    pthread_mutex_unlock(&sess->wmutex);
+    pthread_t st;
+    if (pthread_create(&st, NULL, dso_session_thread, sess) == 0)
+        pthread_detach(st);
+    else
+        dso_teardown_session(sess);
 }
 
 static void *dso_listen_thread(void *arg) {
-    int fd = (int) (intptr_t) arg;
+    const dp_socks_t *s = arg;
     dns_log(LOG_NOTICE, "[DSO] Push listener on :%d (TLS)\n", g_dso_port);
+    struct pollfd pfd[SVC_ADDR_MAX];
+    unicast_poll_set(s, pfd);
     for (;;) {
-        struct sockaddr_in caddr;
-        socklen_t clen = sizeof(caddr);
-        int cfd = accept(fd, (struct sockaddr *) &caddr, &clen);
-        if (cfd < 0)
+        if (poll(pfd, (nfds_t) s->n, -1) < 0)
             continue;
-        pthread_mutex_lock(&g_dso_tls_mutex);
-        SSL_CTX *ctx = g_dso_ctx;
-        SSL *ssl = ctx ? SSL_new(ctx) : NULL;
-        if (ssl)
-            SSL_set_fd(ssl, cfd);
-        pthread_mutex_unlock(&g_dso_tls_mutex);
-        if (!ssl) { /* no cert yet — fail closed, never plaintext */
-            close(cfd);
-            continue;
-        }
-        if (SSL_accept(ssl) <= 0) {
-            SSL_free(ssl);
-            close(cfd);
-            continue;
-        }
-        dso_session_t *sess = dso_alloc_session();
-        if (!sess) {
-            dns_log(LOG_WARNING, "[DSO] session cap (%d) reached — rejecting connection\n",
-                    DSO_MAX_SESSIONS);
-            SSL_shutdown(ssl);
-            SSL_free(ssl);
-            close(cfd);
-            continue;
-        }
-        pthread_mutex_lock(&sess->wmutex);
-        sess->fd = cfd;
-        sess->ssl = ssl;
-        pthread_mutex_unlock(&sess->wmutex);
-        pthread_t st;
-        if (pthread_create(&st, NULL, dso_session_thread, sess) == 0)
-            pthread_detach(st);
-        else
-            dso_teardown_session(sess);
+        for (int i = 0; i < s->n; i++)
+            if (pfd[i].revents)
+                dso_accept(pfd[i].fd);
     }
     return NULL;
 }
@@ -2305,8 +2378,20 @@ int main(int argc, char **argv) {
     }
     dns_log(LOG_NOTICE, "[mDNS] Responder up: %s (IPv4 %s, IPv6 %s)\n", g_mdns_hostname,
             g_mdns4_sock >= 0 ? "up" : "down", g_mdns6_sock >= 0 ? "up" : "down");
-    int dp_fd = g_dp_enabled ? dp_bind() : -1;
-    int dso_fd = g_dso_enabled ? dso_bind() : -1;
+    /* config:mdnsd_listen is for the unicast services; the multicast sockets
+     * above stay as they are. */
+    static dp_socks_t dp_socks;
+    static dp_socks_t dso_socks;
+    svc_addr_t listen_at[SVC_ADDR_MAX];
+    int listed = g_dp_enabled ? unicast_listen_list(listen_at) : 0;
+    if (listed < 0)
+        return 1;
+    if (g_dp_enabled &&
+        unicast_bind(listen_at, listed, SOCK_DGRAM, g_dp_port, "DP", &dp_socks) != 0)
+        return 1;
+    if (g_dso_enabled &&
+        unicast_bind(listen_at, listed, SOCK_STREAM, g_dso_port, "DSO", &dso_socks) != 0)
+        return 1;
     /* Every thread starts after this, so all of them run confined. */
     apply_mdnsd_sandbox();
     mdns_probe();
@@ -2333,9 +2418,9 @@ int main(int argc, char **argv) {
         else
             dns_log(LOG_ERR, "[Reload] Failed to start keyspace watcher\n");
     }
-    if (dp_fd >= 0) {
+    if (dp_socks.n > 0) {
         pthread_t dpt;
-        if (pthread_create(&dpt, NULL, dp_listen_thread, (void *) (intptr_t) dp_fd) == 0)
+        if (pthread_create(&dpt, NULL, dp_listen_thread, &dp_socks) == 0)
             pthread_detach(dpt);
         else
             dns_log(LOG_ERR, "[DP] Failed to start Discovery Proxy listener\n");
@@ -2350,8 +2435,7 @@ int main(int argc, char **argv) {
         }
         dso_tls_reload();
         pthread_t dsolt, dsopt;
-        if (dso_fd >= 0 &&
-            pthread_create(&dsolt, NULL, dso_listen_thread, (void *) (intptr_t) dso_fd) == 0)
+        if (dso_socks.n > 0 && pthread_create(&dsolt, NULL, dso_listen_thread, &dso_socks) == 0)
             pthread_detach(dsolt);
         else
             dns_log(LOG_ERR, "[DSO] Failed to start Push listener\n");

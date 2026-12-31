@@ -265,6 +265,7 @@ static void test_tlsalpn01_listener(void) {
         return;
     }
 
+    setenv("CERTD_ALPN_LISTEN", "127.0.0.1", 1);
     int port = 15743;
     tlsalpn01_listener_t *l = NULL;
     pthread_t tid;
@@ -301,12 +302,95 @@ static void test_tlsalpn01_listener(void) {
     EVP_PKEY_free(key);
 }
 
+/* True if a TCP connection to the address is accepted. */
+static int accepts(const char *addr, int port) {
+    struct sockaddr_storage ss;
+    socklen_t len = sizeof(struct sockaddr_in);
+    memset(&ss, 0, sizeof(ss));
+    struct sockaddr_in *s4 = (struct sockaddr_in *) &ss;
+    struct sockaddr_in6 *s6 = (struct sockaddr_in6 *) &ss;
+    if (inet_pton(AF_INET, addr, &s4->sin_addr) == 1) {
+        s4->sin_family = AF_INET;
+        s4->sin_port = htons((uint16_t) port);
+    } else if (inet_pton(AF_INET6, addr, &s6->sin6_addr) == 1) {
+        s6->sin6_family = AF_INET6;
+        s6->sin6_port = htons((uint16_t) port);
+        len = sizeof(*s6);
+    } else {
+        return 0;
+    }
+    int fd = socket(ss.ss_family, SOCK_STREAM, 0);
+    if (fd < 0)
+        return 0;
+    int ok = connect(fd, (struct sockaddr *) &ss, len) == 0;
+    close(fd);
+    return ok;
+}
+
+/* config:certd_alpn_listen (CLAUDE-anycast.md Add 5): the challenge is served
+ * on the listed addresses and no others. */
+static void test_tlsalpn01_addresses(void) {
+    printf("== tls-alpn-01: listen addresses ==\n");
+    uint8_t hash[32] = {1};
+    X509 *cert = NULL;
+    EVP_PKEY *key = NULL;
+    CHECK(tlsalpn01_make_cert("192.0.2.77", 1, hash, &cert, &key) == 0, "challenge cert");
+    if (!cert)
+        return;
+    int s6 = socket(AF_INET6, SOCK_STREAM, 0);
+    int ipv6 = s6 >= 0;
+    if (ipv6)
+        close(s6);
+    else
+        printf("  SKIP  IPv6: none here\n");
+    int port = 15744;
+    tlsalpn01_listener_t *l = NULL;
+    pthread_t tid;
+
+    setenv("CERTD_ALPN_LISTEN", ipv6 ? "127.0.0.1, ::1" : "127.0.0.1", 1);
+    int started = tlsalpn01_start(port, cert, key, &l, &tid) == 0;
+    CHECK(started, "starts with a list");
+    if (started) {
+        char proto[32] = {0};
+        X509 *seen = tls_test_connect(port, ACME_TLS_ALPN_PROTO, proto, sizeof(proto));
+        CHECK(seen != NULL, "the handshake completes on the listed address");
+        X509_free(seen);
+        CHECK(!ipv6 || accepts("::1", port), "and on the listed IPv6 address");
+        CHECK(!accepts("127.0.0.2", port), "another address refuses");
+        tlsalpn01_stop(l, tid);
+        CHECK(!accepts("127.0.0.1", port), "closed afterwards");
+    }
+
+    setenv("CERTD_ALPN_LISTEN", "0.0.0.0", 1);
+    CHECK(tlsalpn01_start(port, cert, key, &l, &tid) != 0, "a wildcard in the list is refused");
+    unsetenv("CERTD_ALPN_LISTEN");
+
+    /* without the environment the list is read from Valkey */
+    vkc_conn_t probe = {.fd = -1};
+    char none[64];
+    if (vkc_get3(&probe, g_valkey_host, g_valkey_port, "", "config:certd_alpn_listen", none,
+                 sizeof(none)) == 0) {
+        started = tlsalpn01_start(port, cert, key, &l, &tid) == 0;
+        CHECK(started, "starts without a list");
+        if (started) {
+            CHECK(accepts("127.0.0.1", port) && accepts("127.0.0.2", port),
+                  "without a list: the wildcard");
+            tlsalpn01_stop(l, tid);
+        }
+    } else {
+        printf("  SKIP  without a list: needs Valkey with no config:certd_alpn_listen\n");
+    }
+    X509_free(cert);
+    EVP_PKEY_free(key);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     test_is_ip_literal();
     test_csr_san();
     test_acme_identifier_ext();
     test_tlsalpn01_listener();
+    test_tlsalpn01_addresses();
     printf("\n%s: %d failure(s)\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
 }

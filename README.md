@@ -694,6 +694,10 @@ dns-01 has no defined meaning for an IP identifier. `dnsd` and `apid` watch
 matching TLSA records. Run `certd` as a daemon (daily renewal check) or
 `certd --once` from cron.
 
+That listener binds the wildcard, which collides with public DoH on 443.
+`config:certd_alpn_listen` (env `CERTD_ALPN_LISTEN`) lists the addresses to use
+instead. With anycast, use dns-01: a validator may reach any node.
+
 `config:acme_star_enabled=1` opts a domain into RFC 8739 STAR instead: one
 authorization/order yields a stream of short-lived certs fetched from a
 fixed URL, with no per-refresh reauthorization — a different renewal model

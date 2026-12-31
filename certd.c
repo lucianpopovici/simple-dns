@@ -54,6 +54,7 @@
 #include "dns_wire.h"
 #include "secret_vk.h"
 #include "sandbox.h"
+#include "svc_listen.h"
 
 #define ACME_CA_PROD "https://acme-v02.api.letsencrypt.org/directory"
 #define ACME_RENEW_DAYS 30
@@ -982,7 +983,8 @@ static int tlsalpn01_make_cert(const char *value, int is_ip, const uint8_t hash3
 }
 
 typedef struct {
-    int fd;
+    int fd[SVC_ADDR_MAX];
+    int nfd;
     volatile int stop;
     SSL_CTX *ctx;
 } tlsalpn01_listener_t;
@@ -1017,11 +1019,24 @@ static int tlsalpn01_alpn_cb(SSL *ssl, const unsigned char **out, unsigned char 
  * registry's validation traffic; it is not meant to survive a flood. */
 static void *tlsalpn01_accept_loop(void *arg) {
     tlsalpn01_listener_t *l = (tlsalpn01_listener_t *) arg;
+    struct pollfd pfd[SVC_ADDR_MAX];
+    for (int i = 0; i < l->nfd; i++) {
+        pfd[i].fd = l->fd[i];
+        pfd[i].events = POLLIN;
+        pfd[i].revents = 0;
+    }
+    int next = 0; /* the socket looked at first, so that none starves the others */
     while (!l->stop) {
-        struct pollfd pfd = {.fd = l->fd, .events = POLLIN};
-        if (poll(&pfd, 1, 500) <= 0)
+        if (poll(pfd, (nfds_t) l->nfd, 500) <= 0)
             continue;
-        int cfd = accept(l->fd, NULL, NULL);
+        int cfd = -1;
+        for (int i = 0; i < l->nfd && cfd < 0; i++) {
+            int k = (next + i) % l->nfd;
+            if (pfd[k].revents & POLLIN) {
+                cfd = accept(l->fd[k], NULL, NULL);
+                next = k + 1;
+            }
+        }
         if (cfd < 0)
             continue;
         struct timeval tv = {.tv_sec = 10};
@@ -1041,13 +1056,9 @@ static void *tlsalpn01_accept_loop(void *arg) {
     return NULL;
 }
 
-/* Binds and listens synchronously — so the caller knows the port is actually
- * held before telling the CA to validate — then hands the socket to a
- * background accept-loop thread. Tries a dual-stack IPv6 bind first (so a v4
- * validator source still reaches it via v4-mapped addresses), falling back
- * to IPv4-only if that fails (e.g. IPv6 disabled on this host). */
-static int tlsalpn01_start(int port, X509 *cert, EVP_PKEY *key, tlsalpn01_listener_t **out,
-                           pthread_t *tid) {
+/* The wildcard: a dual-stack IPv6 bind first (so a v4 validator source still
+ * reaches it via v4-mapped addresses), IPv4 only if that fails. */
+static int tlsalpn01_bind_wildcard(int port) {
     int fd = socket(AF_INET6, SOCK_STREAM, 0);
     if (fd >= 0) {
         int v6only = 0;
@@ -1076,30 +1087,89 @@ static int tlsalpn01_start(int port, X509 *cert, EVP_PKEY *key, tlsalpn01_listen
         close(fd);
         return -1;
     }
+    return fd;
+}
+
+/* The sockets of config:certd_alpn_listen / CERTD_ALPN_LISTEN, and only those,
+ * so that port 443 of another address stays free for public DoH; without a list
+ * the wildcard. Returns their number, -1 if the challenge cannot be served. */
+static int tlsalpn01_listen(int port, int *fds) {
+    char list[2048] = "";
+    const char *env = getenv("CERTD_ALPN_LISTEN");
+    if (!env || !*env) {
+        pthread_mutex_lock(&g_vk_mutex);
+        int rc = vkc_get3(&vk, g_valkey_host, g_valkey_port, g_valkey_pass,
+                          "config:certd_alpn_listen", list, sizeof(list));
+        pthread_mutex_unlock(&g_vk_mutex);
+        if (rc < 0) {
+            dns_log(LOG_ERR, "[ACME] config:certd_alpn_listen cannot be read\n");
+            return -1;
+        }
+    }
+    svc_addr_t addrs[SVC_ADDR_MAX];
+    int n = svc_listen_load("CERTD_ALPN_LISTEN", "config:certd_alpn_listen", list, addrs,
+                            SVC_ADDR_MAX, dns_log);
+    if (n < 0)
+        return -1;
+    if (n == 0) {
+        fds[0] = tlsalpn01_bind_wildcard(port);
+        return fds[0] < 0 ? -1 : 1;
+    }
+    for (int i = 0; i < n; i++) {
+        const char *what = "";
+        fds[i] = svc_bind(&addrs[i], port, SOCK_STREAM, 16, 0, &what);
+        if (fds[i] < 0) {
+            int e = errno;
+            char text[INET6_ADDRSTRLEN];
+            dns_log(LOG_ERR, "[ACME] tls-alpn-01: cannot listen on %s port %d (%s): %s\n",
+                    svc_addr_text(&addrs[i], text), port, what, strerror(e));
+            while (i-- > 0)
+                close(fds[i]);
+            return -1;
+        }
+    }
+    return n;
+}
+
+static void tlsalpn01_close(const int *fds, int n) {
+    for (int i = 0; i < n; i++)
+        close(fds[i]);
+}
+
+/* Binds and listens synchronously — so the caller knows the port is actually
+ * held before telling the CA to validate — then hands the sockets to a
+ * background accept-loop thread. */
+static int tlsalpn01_start(int port, X509 *cert, EVP_PKEY *key, tlsalpn01_listener_t **out,
+                           pthread_t *tid) {
+    int fds[SVC_ADDR_MAX];
+    int nfd = tlsalpn01_listen(port, fds);
+    if (nfd < 0)
+        return -1;
     SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
     if (!ctx) {
-        close(fd);
+        tlsalpn01_close(fds, nfd);
         return -1;
     }
     SSL_CTX_use_certificate(ctx, cert);
     SSL_CTX_use_PrivateKey(ctx, key);
     if (!SSL_CTX_check_private_key(ctx)) {
         SSL_CTX_free(ctx);
-        close(fd);
+        tlsalpn01_close(fds, nfd);
         return -1;
     }
     SSL_CTX_set_alpn_select_cb(ctx, tlsalpn01_alpn_cb, NULL);
     tlsalpn01_listener_t *l = calloc(1, sizeof(*l));
     if (!l) {
         SSL_CTX_free(ctx);
-        close(fd);
+        tlsalpn01_close(fds, nfd);
         return -1;
     }
-    l->fd = fd;
+    memcpy(l->fd, fds, (size_t) nfd * sizeof(fds[0]));
+    l->nfd = nfd;
     l->ctx = ctx;
     if (pthread_create(tid, NULL, tlsalpn01_accept_loop, l) != 0) {
         SSL_CTX_free(ctx);
-        close(fd);
+        tlsalpn01_close(fds, nfd);
         free(l);
         return -1;
     }
@@ -1113,7 +1183,7 @@ static void tlsalpn01_stop(tlsalpn01_listener_t *l, pthread_t tid) {
     l->stop = 1;
     pthread_join(tid, NULL);
     SSL_CTX_free(l->ctx);
-    close(l->fd);
+    tlsalpn01_close(l->fd, l->nfd);
     free(l);
 }
 
@@ -2259,6 +2329,11 @@ static int schema_gate(void) {
  * until a syscall harvest validates enforce. GETADDRINFO: certd resolves the
  * CA/EST host names. It keeps CAP_NET_BIND_SERVICE (and nothing else) because
  * the tls-alpn-01 listener is bound on demand, after confinement, on
+ * config:certd_alpn_listen (env CERTD_ALPN_LISTEN wins; CLAUDE-anycast.md):
+ * the addresses to serve the challenge on, and no others. Not set: the
+ * wildcard, which cannot share port 443 with public DoH. An anycast address
+ * cannot be validated this way; use dns-01 with anycast.
+ *
  * config:acme_tls_alpn_port (default 443 — the port the validator dials). A
  * chroot must carry resolv.conf/nsswitch.conf and the system CA bundle at its
  * usual path: each request loads the default verify paths. */
