@@ -1841,11 +1841,14 @@ check-enum-zone: $(BIN_DEBUG) apid_debug tests/test_enum_zone.py tests/test_writ
 
 # Split-horizon views (CLAUDE-views.md), then the same with views that come and go under
 # ThreadSanitizer. Own Valkeys.
-check-views: $(BIN_DEBUG) dns_server_tsan tools/policy-test tests/test_views.py tests/dnssec_keys.py tests/dnssec_validate.py
+check-views: $(BIN_DEBUG) dns_server_tsan apid_debug tools/policy-test tests/test_views.py tests/dashboard_views.py tests/test_write_failure.py tests/h2_probe.py tests/dnssec_keys.py tests/dnssec_validate.py
 	@echo "  CHECK  split-horizon views (own Valkey, dnspython)"
-	@python3 -c 'import dns.query' 2>/dev/null || { echo "  SKIP  python3 dnspython not installed"; exit $(if $(filter 1,$(CHECK_STRICT)),1,0); }; \
+	@python3 -c 'import dns.query, h2' 2>/dev/null || { echo "  SKIP  python3 dnspython/h2 not installed"; exit $(if $(filter 1,$(CHECK_STRICT)),1,0); }; \
 	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_views.py ./$(BIN_DEBUG) ./tools/policy-test && \
+	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_views.py write ./$(BIN_DEBUG) ./tools/policy-test ./apid_debug && \
 	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_views.py tsan ./dns_server_tsan ./tools/policy-test
+	@$(DASH_PY) tests/dashboard_views.py; rc=$$?; \
+	 if [ $$rc = 77 ]; then echo "  SKIP  dashboard records page: set DASH_PY"; exit 0; fi; exit $$rc
 
 check-enum-provision: apid_debug | ossl-sanity
 	@echo "  CHECK  RFC 6116 ENUM provisioning: apid /enum/provision -> zone:*:NAPTR:* (requires Valkey + openssl + curl)"

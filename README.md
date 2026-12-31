@@ -1006,11 +1006,20 @@ internal addresses. The normal zone stays the public one.
       default   allow
 
 The view `inside` of `example.com` is stored as a zone named `inside._view.example.com`.
-Its records have their real names. `apid` and the dashboard cannot write it yet:
+Its records have their real names. Make it, and write into it, with `view=` on `apid`'s
+management port:
 
-    redis-cli set zone:inside._view.example.com:A:www.example.com "300|10.0.0.5"
-    redis-cli set zone_table:inside._view.example.com \
-        "ns1.example.com|hostmaster.example.com|1|3600|900|604800|300||"
+    alias api='curl --http2 --cert op.pem --key op.key --cacert ca.pem'
+    api https://ns1:8443/zone/add -d 'name=example.com&view=inside'
+    api https://ns1:8443/zone -d 'view=inside&name=www.example.com&type=A&value=10.0.0.5'
+    api -X DELETE 'https://ns1:8443/zone?view=inside&name=www.example.com'
+    api https://ns1:8443/zone/del -d 'name=example.com&view=inside'
+
+The dashboard's records page has a view selector once a view exists, and marks the public
+records that a view replaces. **An `apid` or dashboard from an older release ignores `view=`
+and stores the record as a public one: upgrade it first.** Once a record is gone from the
+view, its clients get the public one again. UPDATE, `/update`, SRP and `certd` write only
+public records. Deleting a view leaves its records in Valkey, as for a zone.
 
 - **A name in the view replaces the whole public name.** If the view has only an A record
   for `www`, these clients get no AAAA for it. At the zone's own name, types are replaced one

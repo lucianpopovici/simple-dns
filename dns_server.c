@@ -452,6 +452,7 @@ static uint32_t xfr_get_serial(const char *);
 static void xfr_note_serial(const char *, uint32_t, uint32_t);
 static uint32_t xfr_get_serial(const char *zone);
 static int vk_read_secret(const char *, char *, size_t, int *);
+static void dns_log(int level, const char *fmt, ...);
 static int vk_list_keys_strict(const char *, char ***);
 static int vk_list_keys(const char *, char ***);
 static int emit_rr(uint8_t *, int, int, const char *, uint16_t, uint32_t, const uint8_t *, uint16_t,
@@ -716,20 +717,11 @@ static zone_entry_t *zone_for_qname(const char *qname) {
     return best;
 }
 
-/* The part of a view's zone name after "<view>._view.", or NULL: not a view. */
-static const char *view_base(const char *zone) {
-    const char *l = strstr(zone, POL_VIEW_LABEL);
-    size_t n = l ? (size_t) (l - zone) : 0;
-    if (!n || n > POL_VIEW_LEN || strspn(zone, "abcdefghijklmnopqrstuvwxyz0123456789-") != n)
-        return NULL;
-    return l + strlen(POL_VIEW_LABEL);
-}
-
 /* The zone entry that holds view `view` of `z`, or NULL. */
 static zone_entry_t *view_zone(const zone_entry_t *z, const char *view) {
-    char name[POL_VIEW_LEN + sizeof(POL_VIEW_LABEL) + 256];
+    char name[DNS_VIEW_LEN + sizeof(DNS_VIEW_LABEL) + 256];
     zone_entry_t *v = NULL;
-    snprintf(name, sizeof(name), "%s" POL_VIEW_LABEL "%s", view, z->name);
+    snprintf(name, sizeof(name), "%s" DNS_VIEW_LABEL "%s", view, z->name);
     pthread_mutex_lock(&g_zones_mutex);
     for (int i = 0; i < g_zone_count && !v; i++)
         if (g_zones[i].active && g_zones[i].is_view && strcasecmp(g_zones[i].name, name) == 0)
@@ -827,6 +819,8 @@ static int zone_upsert(const char *name, const char *mname, const char *rname, u
         added = 1;
         if (g_zone_count >= MAX_ZONES) {
             pthread_mutex_unlock(&g_zones_mutex);
+            dns_log(LOG_ERR, "[Zone] %s is not served: no room for more than %d zones and views\n",
+                    name, MAX_ZONES);
             return -1;
         }
         idx = g_zone_count++;
@@ -862,7 +856,7 @@ static int zone_upsert(const char *name, const char *mname, const char *rname, u
     pthread_mutex_unlock(&g_soa_mutex);
     ZU_STR(axfr_allow, axfr_allow ? axfr_allow : "127.0.0.1");
     ZU_STR(notify_targets, notify_targets ? notify_targets : "");
-    ZU_NUM(is_view, view_base(name) != NULL);
+    ZU_NUM(is_view, dns_view_base(name) != NULL);
     ZU_NUM(active, 1); /* (re)affirm the slot; catalog_origin is preserved across upserts */
 #undef ZU_STR
 #undef ZU_NUM
@@ -1085,8 +1079,6 @@ static void qlog_write(const char *client_ip, const char *qname, uint16_t qtype,
     fflush(fp);
     pthread_mutex_unlock(&g_qlog_mutex);
 }
-
-static void dns_log(int priority, const char *fmt, ...); /* defined below */
 
 /* Open the new file before closing the old one: if the open fails (e.g. the
  * path is not writable by the unprivileged service user after the privilege
@@ -2297,7 +2289,7 @@ static void rcache_invalidate(const char *key) {
         return;
     int parsed = zidx_parse_key(key, zone, sizeof(zone), owner, sizeof(owner));
     /* the names in a view's zone are below the zone that it is a view of */
-    const char *base = parsed ? view_base(zone) : NULL;
+    const char *base = parsed ? dns_view_base(zone) : NULL;
     size_t zl = parsed ? strlen(base ? base : zone) : 0;
     for (const char *n = base ? owner : NULL; n && strlen(n) >= zl;
          n = strchr(n, '.'), n = n ? n + 1 : NULL) {
@@ -2678,7 +2670,7 @@ static void zones_load_from_valkey(void) {
         int got = vk_get3(zkeys[i], val, sizeof(val));
         /* A view that cannot be read is there all the same: without it, its clients
          * would get the public answers. */
-        if (got <= 0 && !view_base(zname))
+        if (got <= 0 && !dns_view_base(zname))
             got = vk_get(zkeys[i], val, sizeof(val));
         if (got == 0) {
             free(zkeys[i]);
@@ -3993,7 +3985,7 @@ static int zidx_parse_key(const char *key, char *zone, size_t zc, char *owner, s
     memcpy(owner, n, nl);
     owner[nl] = 0;
     strlower(owner);
-    const char *base = view_base(zone); /* the names in a view are those of its zone */
+    const char *base = dns_view_base(zone); /* the names in a view are those of its zone */
     return name_in_zone(owner, base ? base : zone);
 }
 
@@ -6092,7 +6084,7 @@ static void zones_post_load(void) {
         zone_apply_config(&g_zones[i]);
         zone_dnssec_ensure(&g_zones[i]);
         zonemd_seed_if_stale(&g_zones[i]);
-        const char *base = g_zones[i].is_view ? view_base(g_zones[i].name) : NULL;
+        const char *base = g_zones[i].is_view ? dns_view_base(g_zones[i].name) : NULL;
         const zone_entry_t *of = base ? zone_for_qname(base) : NULL;
         if (base && (!of || strcasecmp(of->name, base) != 0))
             dns_log(LOG_WARNING, "[Zone] %s is a view of a zone that is not served: ignored\n",
@@ -8543,7 +8535,7 @@ static void dnsd_policy_eval(const char *qname, uint16_t qtype, const client_add
             return;
     }
     pol_client_t c;
-    char view[POL_VIEW_LEN + 1] = "";
+    char view[DNS_VIEW_LEN + 1] = "";
     dnsd_policy_client(&c, cip, is_tcp, ei);
     /* ecs_echo: the sender is allowed. Only answers from a zone use it. */
     if (ei && ei->ecs_echo && !t_ecs_ignore && t_zone) {
@@ -14435,12 +14427,12 @@ static void handle_metrics(int fd) {
             used += (size_t) ln;
     }
     for (int i = 0; i < g_zone_count; i++) {
-        const char *base = g_zones[i].is_view ? view_base(g_zones[i].name) : NULL;
+        const char *base = g_zones[i].is_view ? dns_view_base(g_zones[i].name) : NULL;
         if (!base)
             continue;
         ln = snprintf(body + used, sizeof(body) - used,
                       "dns_view_answers_total{view=\"%.*s\",zone=\"%s\"} %llu\n",
-                      (int) (base - g_zones[i].name - (long) strlen(POL_VIEW_LABEL)),
+                      (int) (base - g_zones[i].name - (long) strlen(DNS_VIEW_LABEL)),
                       g_zones[i].name, base, atomic_load(&g_zones[i].view_answers));
         if (ln > 0 && (size_t) ln < sizeof(body) - used)
             used += (size_t) ln;

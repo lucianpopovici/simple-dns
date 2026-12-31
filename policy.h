@@ -36,9 +36,6 @@
 #define POL_HASH_LEN 32 /* SHA-256 */
 #define POL_MAX_INSTANCES 32
 #define POL_INSTANCE_LEN 32 /* a-z, 0-9 and '-' */
-#define POL_VIEW_LEN 32     /* the same */
-/* A view of a zone is stored as a zone of its own: <view>._view.<zone> */
-#define POL_VIEW_LABEL "._view."
 
 typedef struct policy policy_t;
 typedef struct pol_filter pol_filter_t;

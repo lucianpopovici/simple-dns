@@ -422,6 +422,20 @@ def list_zones() -> list[str]:
     return zones
 
 
+VIEW_LABEL = "._view."
+# Always the public ones at a zone's own name (dnsd, view_owns)
+VIEW_NOT_AT_APEX = ("SOA", "NS", "DS", "CNAME", "DNSKEY", "CDS", "CDNSKEY", "ZONEMD", "CSYNC")
+
+
+def view_split(zone: str) -> tuple[str, str]:
+    """A view of a zone is stored as the zone <view>._view.<zone>: (view, zone), or
+    ("", zone) for a zone proper."""
+    view, label, base = zone.partition(VIEW_LABEL)
+    if label and re.fullmatch("[a-z0-9-]{1,32}", view):
+        return view, base
+    return "", zone
+
+
 def resolve_zone(name: str) -> str:
     """Longest-suffix match of a record name against the configured zones,
     mirroring dnsd/apid zone selection.  Falls back to config:zone_name."""
@@ -429,10 +443,33 @@ def resolve_zone(name: str) -> str:
     best, best_len = "", -1
     for z in list_zones():
         zl = len(z)
+        if view_split(z)[0]:
+            continue  # only ever chosen by name
         if name == z or name.endswith("." + z):
             if zl > best_len:
                 best, best_len = z, zl
     return best or (vk_get("config:zone_name") or "")
+
+
+def mark_replaced(records: list[dict]) -> None:
+    """Give each public record the views whose clients do not get it: those with any record
+    at its name, or at the zone's own name one of its type."""
+    served = set(list_zones())
+    names, types = {}, {}
+    for r in records:
+        if r["view"] and r["view"] + VIEW_LABEL + r["zone"] in served:
+            names.setdefault((r["zone"], r["name"]), set()).add(r["view"])
+            types.setdefault((r["zone"], r["type"]), set()).add((r["name"], r["view"]))
+    for r in records:
+        r["replaced"] = []
+        if r["view"]:
+            continue
+        if r["name"] == r["zone"]:
+            if r["type"] not in VIEW_NOT_AT_APEX:
+                r["replaced"] = sorted(v for n, v in types.get((r["zone"], r["type"]), ())
+                                       if n == r["name"])
+        else:
+            r["replaced"] = sorted(names.get((r["zone"], r["name"]), ()))
 
 
 def get_zone_records() -> list[dict]:
@@ -451,16 +488,19 @@ def get_zone_records() -> list[dict]:
             zone  = parts[1] if len(parts) > 1 else "?"
             rtype = parts[2] if len(parts) > 2 else "?"
             name  = parts[3] if len(parts) > 3 else "?"
+            view, base = view_split(zone)
             records.append({
                 "key":   k,
                 "ns":    ns,
-                "zone":  zone,
+                "zone":  base,
+                "view":  view,
                 "type":  rtype,
                 "name":  name,
                 "value": v or "",
                 "ttl":   t,
             })
-        return sorted(records, key=lambda r: (r["zone"], r["name"], r["type"]))
+        mark_replaced(records)
+        return sorted(records, key=lambda r: (r["zone"], r["name"], r["view"], r["type"]))
     except ValkeyError:
         return []
 
@@ -1493,6 +1533,17 @@ RECORDS_TMPL = r"""
           <label>TTL (0 = persist)</label>
           <input name="ttl" type="number" value="300" min="0">
         </div>
+        {% if views %}
+        <div class="form-field">
+          <label>View</label>
+          <select name="view">
+            <option value="">— public —</option>
+            {% for z, v, base in views %}<option value="{{ z }}">{{ v }} ({{ base }})</option>{% endfor %}
+          </select>
+          <span class="hint">A name in a view replaces the whole public name for its clients.
+            There the record does not expire: the TTL is only sent to clients.</span>
+        </div>
+        {% endif %}
       </div>
       <div style="margin-top:14px">
         <button type="submit" class="btn btn-success">⊕ Add / Update Record</button>
@@ -1521,9 +1572,10 @@ RECORDS_TMPL = r"""
         {% for r in records %}
         <tr>
           <td><span class="badge badge-{{ r.ns }}">{{ r.ns }}</span></td>
-          <td class="dim">{{ r.zone }}</td>
+          <td class="dim">{{ r.zone }}{% if r.view %} <span class="badge">view {{ r.view }}</span>{% endif %}</td>
           <td>{{ r.type|safe_badge }}</td>
-          <td class="name">{{ r.name }}</td>
+          <td class="name">{{ r.name }}{% if r.replaced %}
+            <span class="ttl-badge">replaced in view {{ r.replaced|join(", ") }}</span>{% endif %}</td>
           <td class="val" title="{{ r.value }}">{{ r.value[:80] }}{% if r.value|length > 80 %}…{% endif %}</td>
           <td>
             {% if r.ttl == -1 %}<span class="ttl-badge">∞</span>
@@ -1551,8 +1603,9 @@ RECORDS_TMPL = r"""
 @app.route("/records")
 def records():
     recs = [r for r in get_zone_records() if r["ns"] == "zone"]
+    views = [(z, *view_split(z)) for z in list_zones() if view_split(z)[0]]
     return render(RECORDS_TMPL, active="records", page_title="Zone Records",
-                  records=recs, rtypes=RECORD_TYPES)
+                  records=recs, rtypes=RECORD_TYPES, views=views)
 
 
 @app.route("/ddns")
@@ -1576,6 +1629,9 @@ def record_upsert():
     if not zone:
         flash(f"No authoritative zone configured for {name}.", "error")
         return redirect(request.referrer or url_for("records"))
+    target = request.form.get("view", "")
+    if target:
+        return view_upsert(target, zone, ns, rtype, name, value, ttl)
     key = f"{ns}:{zone}:{rtype}:{name}"
     try:
         vk.set(key, value, ex=ttl)
@@ -1583,6 +1639,32 @@ def record_upsert():
     except ValkeyError as e:
         flash(f"Valkey error: {e}", "error")
     return redirect(request.referrer or url_for("records"))
+
+
+def view_upsert(target: str, zone: str, ns: str, rtype: str, name: str, value: str, ttl: int):
+    """Store a record in the view `target` (its zone name) of `zone`, without an expiry:
+    once it is gone, the clients of the view get the public answer."""
+    view, base = view_split(target)
+    back = redirect(request.referrer or url_for("records"))
+    if ns != "zone":
+        flash("A view has no dynamic records.", "error")
+    elif not view or target not in list_zones():
+        flash("That view does not exist. Nothing was stored.", "error")
+    elif base != zone or not (name == base or name.endswith("." + base)):
+        flash(f"{name} is not in {base}. Nothing was stored.", "error")
+    elif name == base and rtype in VIEW_NOT_AT_APEX:
+        flash(f"A view cannot have {rtype} at {base}.", "error")
+    else:
+        key = f"zone:{target}:{rtype}:{name}"
+        if rtype != "SRV" or value.count("|") < 4:  # an SRV value may have its TTL
+            value = f"{ttl or 300}|{value}"
+        try:
+            vk.set(key, value)
+            vk.incr(f"config:zone:{target}:serial")
+            flash(f"Set {key} = {value[:60]}", "success")
+        except ValkeyError as e:
+            flash(f"Valkey error: {e}", "error")
+    return back
 
 
 @app.route("/records/delete", methods=["POST"])
@@ -1593,6 +1675,9 @@ def record_delete():
         return redirect(url_for("records"))
     try:
         vk.delete(key)
+        target = key.split(":", 2)[1] if key.startswith("zone:") else ""
+        if view_split(target)[0]:
+            vk.incr(f"config:zone:{target}:serial")
         flash(f"Deleted {key}", "success")
     except ValkeyError as e:
         flash(f"Valkey error: {e}", "error")

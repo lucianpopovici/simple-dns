@@ -136,6 +136,9 @@ class ValkeyClient:
             return self._exec("SET", key, value, "EX", ex) == "OK"
         return self._exec("SET", key, value) == "OK"
 
+    def incr(self, key: str) -> int:
+        return self._exec("INCR", key)
+
     def delete(self, *keys: str) -> int:
         return self._exec("DEL", *keys)
 

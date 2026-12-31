@@ -1,13 +1,13 @@
 # Split-horizon views — different records for different clients
 
 Feature spec for `dnsd`. D1–D4 and P1–P4 were decided by the owner 2026-12-31.
-**Status: Adds 1 and 2 built 2026-12-31 (`make check-views`). Next: Add 3.**
+**Status: Adds 1–3 built 2026-12-31 (`make check-views`). Next: Add 4.**
 
 | Add | Feature | Component | Status |
 |----:|---------|-----------|--------|
 | 1 | View zones, and answers from them | dnsd | **Done** |
 | 2 | `view` in a policy | libpolicy, `policy-test` | **Done** |
-| 3 | Writing records into a view | apid, dashboard | Specced |
+| 3 | Writing records into a view | apid, dashboard | **Done** |
 | 4 | Views on the secondaries | dnsd | Specced |
 
 Order: 1, 2, 3, 4. Do not enable views on a zone with secondaries before Add 4.
@@ -172,6 +172,20 @@ daemon refuses to load the version.
 - RFC 2136 UPDATE changes the public zone only.
 - ACME challenges go to the public zone: the CA is outside.
 
+**As built:**
+
+- There are no bulk calls in `apid`; `view=` works on `/zone`, `/zone/add` and `/zone/del`.
+  Anywhere else, empty, malformed, or different in body and query, it is a 400. A `view=`
+  that was only ignored would publish an internal record.
+- The zone is found first, then its view. So a name in a child zone needs a view of the child.
+- The types that are always public at the apex are refused there.
+- A view is made with no transfer list and no NOTIFY targets. It is refused if `dnsd` has no
+  room for it (64 zones and views), as its clients would get the public answers.
+- A write steps the view's own serial, not the zone's.
+- `DELETE /zone` without a type now takes URI, NAPTR, SVCB, HTTPS, PTR and DS as well. One
+  that stayed would have kept the whole public name replaced.
+- Dashboard: a record in a view never expires in Valkey; its TTL is stored in the value.
+
 ---
 
 ## Add 4: views on the secondaries
@@ -197,7 +211,7 @@ daemon refuses to load the version.
 
 ## Test
 
-`make check-views` (own Valkeys) covers Adds 1 and 2. With Add 4: one primary, one `dnsd`
+`make check-views` (own Valkeys) covers Adds 1–3. With Add 4: one primary, one `dnsd`
 secondary, clients on two loopback addresses in different policies. Every acceptance line above, on both servers;
 the validator as each client; Valkey stopped, and a view not loaded yet, never give the
 public answer inside; a transfer without TSIG, from a wrong address, and with a view name

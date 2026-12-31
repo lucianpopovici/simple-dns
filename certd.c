@@ -1215,7 +1215,7 @@ static int find_owning_zone(const char *name, char *zone_out, int cap) {
     zone_out[0] = 0;
     for (int i = 0; i < n; i++) {
         const char *zn = keys[i] + strlen("zone_table:");
-        if (name_in_zone(name, zn)) {
+        if (!dns_view_base(zn) && name_in_zone(name, zn)) {
             size_t zl = strlen(zn);
             if (zl > best) {
                 best = zl;

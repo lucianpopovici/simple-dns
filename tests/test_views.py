@@ -2,6 +2,7 @@
 """Split-horizon views in dnsd (CLAUDE-views.md Adds 1 and 2; make check-views).
 
   test_views.py DNSD POLICY_TEST        answers inside and outside
+  test_views.py write DNSD POLICY_TEST APID   the records written by apid (Add 3)
   test_views.py tsan DNSD POLICY_TEST   views come and go under load
 
 Starts its own Valkey. A client at IN is in the view, one at OUT is not.
@@ -9,6 +10,7 @@ Starts its own Valkey. A client at IN is in the view, one at OUT is not.
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -342,6 +344,91 @@ def main(exe, tool):
         s.stop()
 
 
+def writing(exe, tool, api):
+    from h2_probe import H2, make_certs, tls_ctx
+    from test_write_failure import HTTP, HTTPS, port_open, start
+    tmp = tempfile.mkdtemp(prefix="views-")
+    os.chmod(tmp, 0o755)
+    make_certs(tmp, san="DNS:localhost,IP:127.0.0.1")
+    with open(tmp + "/srv.pem") as f, open(tmp + "/srv.key") as g, open(tmp + "/ca.pem") as h:
+        cert, ca = f.read() + g.read(), h.read()
+    child = "child." + A
+    s = Setup(exe, tool, view=False, http_port=HTTP, https_port=HTTPS, http1_port=0, mtls_ca_pem=ca,
+              ddns_secret="s3cret")
+    v = s.v
+    try:
+        v("SET", "cert:current", cert)
+        v("SET", "zone_table:" + child, "ns1.%s|hostmaster.%s|1|3600|900|604800|300||" % (A, A))
+        start(api, [], os.path.join(tmp, "apid.log"))
+        until(lambda: port_open(HTTPS), 20)
+
+        def req(method, path, body=""):
+            c = H2(HTTPS, tls_ctx(tmp, client=True))
+            r = c.request(method, path, **(dict(body=body.encode(), ctype="text/plain") if body else {}))
+            c.close()
+            return r["status"]
+
+        def records():
+            return {k: v("GET", k) for k in v("KEYS", "zone:*") + v("KEYS", "ddns:*") + v("KEYS", "zone_table:*")}
+
+        def refused(status, method, path, body, what):
+            before = records()
+            st = req(method, path, body)
+            check(st == status and records() == before, "%s: %d, and nothing is stored" % (what, status), st)
+
+        print("  -- written by apid")
+        rec = "name=%s&type=A&value=10.0.0.1" % n("www")
+        refused(404, "POST", "/zone", rec + "&view=inside", "a record for a view that does not exist")
+        refused(404, "POST", "/zone/add", "name=nowhere.test&view=inside", "a view of an unknown zone")
+        refused(400, "POST", "/zone/add", "name=" + V, "a view under its stored name")
+        check(req("POST", "/zone/add", "name=%s&view=inside" % A) == 201, "the view is made")
+        check(v("GET", "zone_table:" + V).split("|")[7:] == ["", ""], "without transfers or NOTIFY")
+        refused(409, "POST", "/zone/add", "name=%s&view=inside" % A, "again")
+        serial = int(v("GET", "config:zone_serial") or 0)
+        check(req("POST", "/zone", rec + "&view=inside") == 201, "a record")
+        check(req("POST", "/zone?view=inside", rec.replace("www", "q")) == 201, "with view= in the query")
+        check(until(lambda: got(IN, n("www")) == ["10.0.0.1"], 5) and got(OUT, n("www")) == ["192.0.2.1"],
+              "is what the clients in the view get, and only they")
+        check(got(OUT, n("q")) == [] and got(IN, n("q")) == ["10.0.0.1"], "so is the other")
+        check(int(v("GET", "config:zone_serial") or 0) == serial and v("GET", "config:zone:%s:serial" % V),
+              "it steps the serial of the view, not the zone's")
+        for view, what in (("", "an empty view"), ("Inside", "a bad name"), ("a.b", "a dot"),
+                           ("x" * 33, "a long name")):
+            refused(400, "POST", "/zone", rec.replace("10.0.0.1", "10.0.0.8") + "&view=" + view, what)
+        refused(400, "POST", "/zone?view=lab", rec + "&view=inside", "two different views")
+        refused(400, "POST", "/zone", "name=www.other.test&type=A&value=10.0.0.8&view=inside",
+                "a name outside the zone")
+        refused(404, "POST", "/zone", "name=www.%s&type=A&value=10.0.0.8&view=inside" % child,
+                "a name in a child zone, which has no such view")
+        for t in ("SOA", "NS", "DS", "CNAME", "DNSKEY", "CDS", "ZONEMD"):
+            refused(400, "POST", "/zone", "name=%s&type=%s&value=x&view=inside" % (A, t), t + " at the apex")
+        check(req("POST", "/zone", "name=%s&type=TXT&value=private&view=inside" % A) == 201 and
+              until(lambda: got(IN, A, "TXT") == ['"private"'], 5) and got(OUT, A, "TXT") == ['"public"'],
+              "TXT there works")
+        refused(400, "GET", "/update?hostname=u.%s&ip=10.0.0.9&view=inside" % A, "", "a dynamic record")
+        refused(400, "GET", "/delete?hostname=u.%s&view=inside" % A, "", "or its removal")
+        refused(400, "POST", "/enum/provision", "number=123&service=x&view=inside", "other calls")
+        check(req("POST", "/zone", "name=x.%s&type=A&value=192.0.2.77" % V) == 201 and
+              v("GET", "zone:%s:A:x.%s" % (A, V)), "without view=, a name that looks like one is public")
+        v("DEL", "zone:%s:A:x.%s" % (A, V))
+
+        v("SET", key(V, "NAPTR:www"), "300|x")
+        check(req("DELETE", "/zone?name=%s&view=inside" % n("www")) == 200 and not
+              [k for k in v("KEYS", "zone:%s:*" % V) if k.endswith(":" + n("www"))],
+              "a name taken out of the view, with every type")
+        check(until(lambda: got(IN, n("www")) == ["192.0.2.1"], 5) and
+              v("GET", key(A, "A:www")), "gives its clients the public one, which is still there")
+        refused(409, "POST", "/zone/del", "name=" + A, "deleting a zone that has a view")
+        check(req("POST", "/zone/del", "name=%s&view=inside" % A) == 200 and
+              until(lambda: got(IN, n("q")) == [], 5), "the view is deleted")
+        refused(404, "POST", "/zone/del", "name=%s&view=inside" % A, "again")
+        for i in range(63 - len(v("KEYS", "zone_table:*"))):
+            v("SET", "zone_table:z%d.test" % i, "a|b|1|3600|900|604800|300||")
+        refused(409, "POST", "/zone/add", "name=%s&view=inside" % A, "a view that dnsd has no room for")
+    finally:
+        check(s.stop(), "dnsd still runs")
+
+
 def tsan(exe, tool):
     s = Setup(exe, tool)
     stop, wrong = threading.Event(), []
@@ -379,6 +466,8 @@ if __name__ == "__main__":
     try:
         if sys.argv[1] == "tsan":
             tsan(sys.argv[2], sys.argv[3])
+        elif sys.argv[1] == "write":
+            writing(*sys.argv[2:5])
         else:
             main(sys.argv[1], sys.argv[2])
     finally:

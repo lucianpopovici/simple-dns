@@ -97,7 +97,7 @@ typedef struct {
     uint32_t sources_line;
     uint32_t only_mask;          /* only-on: bit per instance */
     uint32_t only_line;          /* 0: applies everywhere */
-    char view[POL_VIEW_LEN + 1]; /* "" = none */
+    char view[DNS_VIEW_LEN + 1]; /* "" = none */
     uint32_t view_line;
 } pol_t;
 
@@ -822,12 +822,10 @@ static int parse_line(parser_t *ps, char *line) {
     }
     if (!strcmp(w, "view")) {
         char *v = word(&rest);
-        size_t len = v ? strlen(v) : 0;
         if (pol->view_line)
             return fail(ps, "view given twice");
-        if (!len || word(&rest) || len > POL_VIEW_LEN ||
-            strspn(v, "abcdefghijklmnopqrstuvwxyz0123456789-") != len)
-            return fail(ps, "view takes one name: 1 to %d of a-z, 0-9 and '-'", POL_VIEW_LEN);
+        if (!v || word(&rest) || !dns_view_name_ok(v))
+            return fail(ps, "view takes one name: 1 to %d of a-z, 0-9 and '-'", DNS_VIEW_LEN);
         safe_strcpy(pol->view, v, sizeof(pol->view));
         pol->view_line = ps->line;
         return 0;
@@ -960,10 +958,10 @@ static unsigned list_mask(const pol_srclist_t *l) {
 static void check_views(parser_t *ps) {
     const policy_t *p = ps->p;
     for (int i = 0; i < p->npol && ps->opts && ps->opts->napexes; i++) {
-        char want[POL_VIEW_LEN + sizeof(POL_VIEW_LABEL)];
+        char want[DNS_VIEW_LEN + sizeof(DNS_VIEW_LABEL)];
         if (!p->pol[i].view_line)
             continue;
-        snprintf(want, sizeof(want), "%s" POL_VIEW_LABEL, p->pol[i].view);
+        snprintf(want, sizeof(want), "%s" DNS_VIEW_LABEL, p->pol[i].view);
         int k = 0;
         while (k < ps->opts->napexes && strncasecmp(ps->opts->apexes[k], want, strlen(want)) != 0)
             k++;
