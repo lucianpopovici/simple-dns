@@ -28,31 +28,37 @@ def openssl(d, *a):
     subprocess.run(["openssl"] + list(a), check=True, capture_output=True, cwd=d)
 
 
-def make_certs(d):
-    """As in README.md, and some that must be refused."""
-    ec = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes"]
-    for ca in ("ca", "other"):
-        openssl(d, "req", "-x509", *ec, "-days", "9", "-keyout", ca + ".key", "-out", ca + ".crt",
-                "-subj", "/CN=" + ca, "-addext", "keyUsage=critical,keyCertSign,cRLSign")
-    os.mkdir(d + "/db")
+def make_ca(d, ca):
+    openssl(d, "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days",
+            "900", "-keyout", ca + ".key", "-out", ca + ".crt", "-subj", "/CN=" + ca, "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign")
+
+
+def issue(d, name, ca, san, start="20250101", end="20990101"):
+    os.makedirs(d + "/db", exist_ok=True)
     with open(d + "/ca.cnf", "w") as f:
         f.write("[a]\nnew_certs_dir=db\ndatabase=db/index\nserial=db/serial\ndefault_md=sha256\n"
                 "policy=p\nx509_extensions=x\ncopy_extensions=copy\n[p]\ncommonName=supplied\n"
                 "[x]\nbasicConstraints=critical,CA:FALSE\nauthorityKeyIdentifier=keyid\n")
-    for name, ca, san, start, end in (
-            ("good", "ca", "IP:127.0.0.1,DNS:localhost", "20250101", "20990101"),
-            ("name", "ca", "IP:10.0.0.9,DNS:valkey.test", "20250101", "20990101"),
-            ("expired", "ca", "IP:127.0.0.1", "20250101", "20250201"),
-            ("signer", "other", "IP:127.0.0.1", "20250101", "20990101")):
-        open(d + "/db/index", "w").close()
-        with open(d + "/db/serial", "w") as f:
-            f.write("77\n")
-        openssl(d, "req", *ec, "-keyout", name + ".key", "-out", name + ".csr", "-subj", "/CN=" + name,
-                "-addext", "subjectAltName=" + san)
-        openssl(d, "ca", "-batch", "-notext", "-config", "ca.cnf", "-name", "a", "-cert", ca + ".crt",
-                "-keyfile", ca + ".key", "-in", name + ".csr", "-out", name + ".crt",
-                "-startdate", start + "000000Z", "-enddate", end + "000000Z")
-        os.chmod(d + "/%s.key" % name, 0o644)
+    open(d + "/db/index", "w").close()
+    with open(d + "/db/serial", "w") as f:
+        f.write("77\n")
+    openssl(d, "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout",
+            name + ".key", "-out", name + ".csr", "-subj", "/CN=" + name, "-addext", "subjectAltName=" + san)
+    openssl(d, "ca", "-batch", "-notext", "-config", "ca.cnf", "-name", "a", "-cert", ca + ".crt",
+            "-keyfile", ca + ".key", "-in", name + ".csr", "-out", name + ".crt",
+            "-startdate", start + "000000Z", "-enddate", end + "000000Z")
+    os.chmod(d + "/%s.key" % name, 0o644)
+
+
+def make_certs(d):
+    """Some that must be accepted, and some that must be refused."""
+    make_ca(d, "ca")
+    make_ca(d, "other")
+    issue(d, "good", "ca", "IP:127.0.0.1,DNS:localhost")
+    issue(d, "name", "ca", "IP:10.0.0.9,DNS:valkey.test")
+    issue(d, "expired", "ca", "IP:127.0.0.1", end="20250201")
+    issue(d, "signer", "other", "IP:127.0.0.1")
 
 
 class Valkey(K.Valkey):

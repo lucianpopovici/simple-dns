@@ -2,15 +2,15 @@
 
 Spec for encrypting the connections to Valkey and Sentinel, so that a VPN between the hosts
 is no longer required. Anchors are against `main` @ `d682307` plus the five patches of
-2026-12-31, up to "KSK in an HSM". **Status: T1–T6 accepted
-2026-12-31.**
+2026-12-31, up to "KSK in an HSM". **Status: T1–T6 accepted and
+Adds 1–4 built 2026-12-31.** Tried with Valkey 7.2 on one machine.
 
 | Item | Feature | Component | Status |
 |-----:|---------|-----------|--------|
 | Add 1 | TLS in the shared client | libdnswire, dnsd | **Done** 2026-12-31 (`make check-valkey-tls`, `check-sentinel-tls`) |
 | Add 2 | TLS in the Python client and the tools | dashboard, tools | **Done** 2026-12-31 (the same) |
-| Add 3 | Warning before a certificate expires | dnsd, tools | Specced |
-| Add 4 | Setup, switch-over, renewal | `README.md`, `RUNBOOK.md` | Specced |
+| Add 3 | Warning before a certificate expires | dnsd, tools, dashboard | **Done** 2026-12-31 (`make check-tls-switch`) |
+| Add 4 | Setup, switch-over, renewal | `README.md`, `RUNBOOK.md` | **Done** 2026-12-31 (`make check-tls-switch`) |
 
 ---
 
@@ -245,72 +245,26 @@ show the old one, and nobody sees a replica's certificate until the failover tha
 **Accept when** a certificate with 10 days left on a *replica* is reported, and the warning
 goes away after a renewal without restarting anything.
 
+**As implemented:** every minute instead of every hour: it costs 2 ms, and a renewal shows at
+once. The CA's own date counts too. The dashboard makes a connection of its own.
+
 ## Add 4: setup, switch-over, renewal
 
-### `README.md`: certificates
+The certificates are in `README.md`, "TLS". The steps are in `RUNBOOK.md`, section 11, and
+only there: a second copy here would go out of date.
 
-One CA, one certificate per host. Tried with Valkey 7.2, OpenSSL and Python 3.13:
-
-```
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
-  -keyout ca.key -out ca.crt -subj "/CN=simple-dns valkey CA" \
-  -addext keyUsage=critical,keyCertSign,cRLSign
-
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 397 \
-  -CA ca.crt -CAkey ca.key -keyout valkey.key -out valkey.crt -subj /CN=10.0.0.1 \
-  -addext subjectAltName=IP:10.0.0.1,IP:127.0.0.1 \
-  -addext basicConstraints=critical,CA:FALSE -addext keyUsage=critical,digitalSignature \
-  -addext extendedKeyUsage=serverAuth,clientAuth
-```
-
-`ca.key` stays off the Valkey hosts. `127.0.0.1` is for programs on the same host.
-The `-CA` option of `openssl req` needs OpenSSL 3.0.
-
-### `RUNBOOK.md`, new section: switch to TLS
-
-The order matters. While the Sentinels are stopped there is no failover: a few minutes.
-
-1. Upgrade every daemon and tool. Put the certificates on the Valkey hosts.
-2. On each Valkey, live and in `valkey.conf`: the certificate, key and CA files,
-   `tls-auth-clients no`, `tls-port 6380`. Plain connections go on.
-3. **Stop all Sentinels.**
-4. On each server `tls-replication yes`. Then `REPLICAOF <primary> 6380` on one replica, wait
-   for `master_link_status:up`, and only then on the other: with `min-replicas-to-write 1`
-   the primary refuses every change while both are away.
-5. Start the Sentinels with new files: `port 0`, `tls-port 26379`, `tls-replication yes`, the
-   certificate files, `tls-auth-clients no`, `sentinel monitor dns <primary> 6380 2`, and the
-   settings they had before. `SENTINEL CKQUORUM dns` says OK.
-6. Add a new password, over TLS: `ACL SETUSER default >NEW` on each server and Sentinel that
-   has one. The old one has crossed the network in clear, and works until step 8.
-   Then give every daemon and tool `DNS_VALKEY_TLS_CA` and the new password (and port 6380
-   without Sentinel), one after another. Until its restart, a daemon keeps its last primary.
-7. `CLIENT LIST` on the plain port shows nobody. Then `port 0`, live and in the file.
-8. Take the old password away: `ACL SETUSER default <OLD`. In the files, `requirepass`,
-   `masterauth` and `sentinel auth-pass` get the new one; the last two also live.
-
-Without Sentinel: steps 1, 2, 6, 7, 8.
-
-**Back:** undo in reverse order, Sentinels stopped again before the replication changes.
-
-### `RUNBOOK.md`: renewal
-
-- New certificate, same CA: replace the files, then on that Valkey `CONFIG SET tls-cert-file
-  … tls-key-file …` in one command. Valkey 9.1 can do it by itself
-  (`tls-auto-reload-interval`). Restart the Sentinel. No daemon is touched.
-- New CA: put old and new certificate into one CA file, give it to every server, Sentinel,
-  daemon and tool, and restart those that read it only at start. Then change the server
-  certificates. Then take the old CA out.
-- Everything has expired: the same, but `valkey-cli` needs `--insecure`. Run it on the Valkey
-  host itself, to `127.0.0.1`: it checks nothing and sends the password. The daemons connect
-  again by themselves.
-
-### Also
-
-`README.md:420` and `:1163`, `CLAUDE-ha-dr.md:111` and `:588`: the VPN becomes one of two ways.
-
-**Accept when** the drill (`check-dr`) runs the switch-over and the renewal from the text of
+**Accept when** a drill runs the switch-over and the renewal from the text of
 the runbook, with a `dnsd` answering queries and taking changes throughout, except during a
 Sentinel stop.
+
+**As implemented:** a drill of its own, `check-tls-switch`: three Valkeys with the same ports on
+127.0.0.1 to 127.0.0.3. In the switch-over, the way back, renewal, an expired certificate and a
+change of the CA, no query and no change failed, except while `dnsd` itself was restarted.
+
+- The password change is part of the switch: a second one in step 6, over TLS; `CONFIG SET
+  requirepass` in step 8 takes the old one away. The Sentinels get a new one with their new file.
+- `CONFIG REWRITE` writes the settings to the file, so nothing is edited by hand on the Valkeys.
+- `CLIENT LIST` shows the clients of both ports. `laddr` tells them apart.
 
 ---
 

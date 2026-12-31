@@ -9,6 +9,7 @@ to. There is no fallback, and no switch to skip a check. Every failure is an OSE
 import os
 import socket
 import ssl
+import time
 
 _ctx = {}
 
@@ -49,3 +50,21 @@ def connect(addr, timeout):
         why = str(e) or "the connection was closed"
     s.close()
     raise OSError("TLS to %s port %s failed: %s" % (addr[0], addr[1], why))
+
+
+def _left(cert):
+    name = " ".join(v for rdn in cert.get("subject", ()) for _, v in rdn)
+    return name or "(no name)", int((ssl.cert_time_to_seconds(cert["notAfter"]) - time.time()) // 86400)
+
+
+def ca_days():
+    """[(name, days left)] of the certificates in the CA file."""
+    ctx = context()
+    return [_left(c) for c in ctx.get_ca_certs()] if ctx else []
+
+
+def server_days(addr, timeout):
+    """(name, days left) of a server's certificate, on a new connection: an old one still
+    shows the certificate that it was made with. OSError if it is refused."""
+    with connect(addr, timeout) as s:
+        return _left(s.getpeercert())

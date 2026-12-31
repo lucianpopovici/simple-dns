@@ -120,3 +120,32 @@ def primary(password="", user=""):
     with _lock:
         _last = at
     return at
+
+
+def servers():
+    """Every Sentinel, and every Valkey that they know: [(what, address, port)], and what
+    went wrong while asking."""
+    name = os.environ.get("DNS_VALKEY_PRIMARY") or "dns"
+    spw = os.environ.get("DNS_VALKEY_SENTINEL_PASSWORD")
+    auth = [("AUTH", spw)] if spw else []
+    out, bad, answers = [], [], 0
+    for s in _sentinels():
+        out.append(("sentinel", *s))
+        try:
+            m, reps = _ask(s, CONNECT_TIMEOUT, *auth, ("SENTINEL", "GET-MASTER-ADDR-BY-NAME", name),
+                           ("SENTINEL", "REPLICAS", name))[-2:]
+            found = [("primary", m[0], int(m[1]))] if m else []
+            for r in reps:
+                r = dict(zip(r[::2], r[1::2]))
+                found.append(("replica", r["ip"], int(r["port"])))
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            bad.append("sentinel %s port %d: %s" % (*s, e))
+            continue
+        answers += 1
+        # the three may not agree for a moment: each server once
+        out += [f for f in found if f[1:] not in [o[1:] for o in out]]
+    if not answers:
+        bad.append("no Sentinel answers: the Valkeys are not checked")
+    elif not any(o[0] == "primary" for o in out):
+        bad.append("Sentinel does not know a primary called %r (DNS_VALKEY_PRIMARY)" % name)
+    return out, bad

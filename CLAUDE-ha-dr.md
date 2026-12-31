@@ -108,8 +108,8 @@ Decided with it:
   the two: waiting for both would stop these writes whenever one replica is down.
 - **No Sentinel answers: stay with the last known primary**, as long as it still says that
   it is one. Losing the Sentinels must not take a healthy Valkey out of use.
-- **A VPN between the hosts.** Valkey traffic is not encrypted, and it carries the password
-  and registry data.
+- **A VPN between the hosts, or TLS** (`CLAUDE-valkey-tls.md`). The traffic carries the
+  password and registry data.
 
 ### D3 — an emptied store: SERVFAIL, and no new keys
 
@@ -585,8 +585,7 @@ although it still had the old one in memory. It now keeps that one and logs an e
 
 ## Not part of this
 
-- Encrypted Valkey connections: `CLAUDE-valkey-tls.md`, partly built. A VPN until it
-  is finished.
+- Encrypted Valkey connections: `CLAUDE-valkey-tls.md`, done 2026-12-31.
 - Several primaries for one zone. One writer per zone stays.
 - Registry data escrow (RFC 8909, RFC 9022): a duty towards others, not a backup.
 - Starting `dnsd` without Valkey from a local copy (ADR-008, option D). With D1 another

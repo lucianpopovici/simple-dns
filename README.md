@@ -420,21 +420,36 @@ must be signed by a CA in that file and name the address that is connected to. T
 way back to plaintext: with a wrong file the program does not start, with a wrong
 certificate it does not connect, and the log says why.
 
-- In Valkey: `tls-port`, `tls-cert-file`, `tls-key-file`, `tls-ca-cert-file`,
-  `tls-auth-clients no`, and `port 0` when nobody uses the plain port any more.
-- Use a CA for Valkey only. Valkey servers and `valkey-cli` check who signed a certificate,
-  not the name in it.
+One CA for Valkey only, and one certificate for each host, with its address:
+
+```bash
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
+  -keyout ca.key -out ca.crt -subj "/CN=simple-dns valkey CA" \
+  -addext keyUsage=critical,keyCertSign,cRLSign
+
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 397 \
+  -CA ca.crt -CAkey ca.key -keyout valkey.key -out valkey.crt -subj /CN=10.0.0.1 \
+  -addext subjectAltName=IP:10.0.0.1,IP:127.0.0.1 \
+  -addext basicConstraints=critical,CA:FALSE -addext keyUsage=critical,digitalSignature \
+  -addext extendedKeyUsage=serverAuth,clientAuth
+```
+
+- `ca.key` stays off the Valkey hosts. Use this CA for nothing else, and no public one:
+  Valkey servers and `valkey-cli` check who signed a certificate, not the name in it.
+- **To turn it on, renew, or change the CA: `RUNBOOK.md`, section 11.** The order matters. An
+  expired certificate stops every new connection.
+- **Watch the dates.** `tools/vk-primary --certs` checks the CA, every Valkey and every
+  Sentinel, and fails below 14 days. Run it daily with `tools/systemd/valkey-certs.*`. `dnsd`
+  looks at the primary every minute: a warning in the log, `dns_valkey_cert_expires_seconds`
+  in `/metrics`. The dashboard shows the days too.
 - For `dns-secret copy` and `sync-policy.sh`, `DNS_VALKEY_PEER_TLS_CA` names another CA file
   for the peers, or `none` if they have no TLS (an SSH tunnel).
 - `simple_dns` does not support it.
-- **Not finished:** nothing warns yet before a certificate expires, and then no new
-  connection works. The steps to switch a running site over are in `CLAUDE-valkey-tls.md`,
-  Add 4, and are not in the runbook yet.
 
 **Failover (Sentinel).** Optional. If the primary Valkey fails, a replica takes over in
 seconds, and every daemon and tool follows without a restart. It keeps *changes* possible;
 to keep answering queries, run a secondary. It needs three hosts, each with a Valkey and a
-Sentinel, and a VPN between them.
+Sentinel, and TLS (above) or a VPN between them.
 
 1. On all three servers, besides the settings above, the same password twice, because each
    can become the primary, and a limit that stops a primary that is cut off from the others:

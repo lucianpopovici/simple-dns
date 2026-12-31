@@ -28,6 +28,7 @@ secrets are encrypted), the value of `DNS_STORE_ID`, and the login at the parent
 | "was deleted from Valkey", or validation fails everywhere | [6](#6-a-dnssec-key-is-lost) |
 | Secrets cannot be opened, "no key for it" | [7](#7-the-key-file-is-lost) |
 | You use Sentinel: read this before 1 to 3 | [8](#8-with-sentinel) |
+| "TLS to ... failed", "the certificate ... expires", or you want to turn TLS on | [11](#11-tls-to-valkey) |
 | "nobody renews them", or the HSM with the KSK is away or lost | [10](#10-the-hsm-with-the-ksk) |
 
 **First, in the shell you use:** the address of the Valkey that you repair.
@@ -416,6 +417,210 @@ for resolvers as soon as its TTL is over, and works.
 
 ---
 
+## 11. TLS to Valkey
+
+What the setting does, and how to make the certificates: README, "TLS". For all of this
+section, in the shell you use:
+
+<!-- drill: tls-setup -->
+```bash
+: "${HOSTS:?every Valkey host, the primary first: 10.0.0.1 10.0.0.2 10.0.0.3}"
+: "${REDISCLI_AUTH:?the password of Valkey}" "${CA:?the CA file, on this machine}"
+export REDISCLI_AUTH
+P=${P:-6379} T=${T:-6380}         # the plain port, the port with TLS
+D=${D:-/etc/valkey/tls}           # on the Valkey hosts: ca.crt, valkey.crt, valkey.key
+plain() { local h=$1; shift; valkey-cli -h "$h" -p "$P" "$@"; }
+tls() { local h=$1; shift; valkey-cli --tls --cacert "$CA" -h "$h" -p "$T" "$@"; }
+```
+
+**How long is there?** `tools/vk-primary --certs` lists every server. `dnsd` has the one of
+the primary in `/metrics`: `dns_valkey_cert_expires_seconds`.
+
+### a) Renew a certificate
+
+Put the new `valkey.crt` and `valkey.key` in place on each host, readable for Valkey. Then:
+
+<!-- drill: tls-renew -->
+```bash
+for h in $HOSTS; do
+  tls "$h" CONFIG SET tls-cert-file "$D/valkey.crt" tls-key-file "$D/valkey.key" \
+    tls-ca-cert-file "$D/ca.crt"
+done
+```
+
+Restart the Sentinels, one after the other. No daemon needs a restart. **It worked if**
+`tools/vk-primary --certs` has no `PROBLEM`.
+
+### b) It has expired already
+
+Nothing new can connect, `valkey-cli` neither. Connections that are open go on; do not
+restart anything. Put a new certificate of the same CA in place, and on each Valkey host
+itself:
+
+<!-- drill: tls-expired -->
+```bash
+valkey-cli --tls --insecure -h "${LOCAL:-127.0.0.1}" -p "$T" CONFIG SET \
+  tls-cert-file "$D/valkey.crt" tls-key-file "$D/valkey.key"
+```
+
+`--insecure` checks nothing and sends the password: never use it to another host. Then
+restart the Sentinels. The daemons connect again by themselves. If the CA itself has expired,
+make a new one, put it in place everywhere, and restart Valkey, Sentinels and daemons.
+
+### c) Another CA
+
+1. Append the new CA certificate to the CA file, everywhere: on the Valkey hosts, and for each
+   daemon and tool. Do a). Restart the daemons: they read the file at the start only.
+2. Put the new server certificates in place and do a) again.
+3. Take the old CA out of the files. Do a), and restart the daemons when it suits you.
+
+### d) Turn TLS on, with everything running
+
+It takes some minutes, and from step 3 to 5 **there is no failover**. One Valkey without
+Sentinel: leave out steps 3 to 5.
+
+1. Every daemon and tool must know the setting (upgrade first). Copy `ca.crt`, `valkey.crt`
+   and `valkey.key` to `$D` on each Valkey host, readable for Valkey. Note the output of
+   `tools/vk-primary`: the primary is the first of `HOSTS`.
+2. Open the port with TLS. The plain one stays.
+
+<!-- drill: tls-port -->
+```bash
+for h in $HOSTS; do
+  plain "$h" CONFIG SET tls-cert-file "$D/valkey.crt" tls-key-file "$D/valkey.key" \
+    tls-ca-cert-file "$D/ca.crt" tls-auth-clients no tls-port "$T"
+  plain "$h" CONFIG REWRITE
+  DNS_VALKEY_SENTINELS='' DNS_VALKEY_HOST=$h DNS_VALKEY_PORT=$T DNS_VALKEY_TLS_CA=$CA \
+    tools/vk-primary --certs
+done
+```
+
+   Go on only without a `PROBLEM`. (If Valkey cannot write its configuration file, `CONFIG
+   REWRITE` says so: then make each change in the file too, here and below.)
+3. **Stop the Sentinel on every host.** Running ones would undo step 4 after some seconds, and
+   the replicas would lose the primary.
+4. Move the replication, one replica at a time: the primary refuses changes while it has none.
+
+<!-- drill: tls-replication -->
+```bash
+set -- $HOSTS
+first=$1; shift
+for h in $HOSTS; do plain "$h" CONFIG SET tls-replication yes; done
+for h; do
+  plain "$h" REPLICAOF "$first" "$T"
+  until plain "$h" INFO replication | grep -q master_link_status:up; do sleep 1; done
+  sleep 2
+done
+for h in $HOSTS; do plain "$h" CONFIG REWRITE; done
+```
+
+5. Give each Sentinel a **new** file. The old one lists the servers with their plain ports.
+   This writes it; `SPW` is a **new** password for the Sentinels.
+
+<!-- drill: tls-sentinel -->
+```bash
+cat > sentinel.conf << EOF
+port 0
+tls-port 26379
+tls-replication yes
+tls-auth-clients no
+tls-cert-file $D/valkey.crt
+tls-key-file $D/valkey.key
+tls-ca-cert-file $D/ca.crt
+requirepass $SPW
+sentinel sentinel-pass $SPW
+sentinel monitor dns ${HOSTS%% *} $T 2
+sentinel auth-pass dns $REDISCLI_AUTH
+sentinel down-after-milliseconds dns 5000
+sentinel failover-timeout dns 60000
+EOF
+```
+
+   Add what your old file has besides: `bind`, `dir`, `sentinel announce-ip`. It belongs to
+   the user of Valkey, mode 0600: Sentinel writes to it. Start all three. After 15 seconds,
+   on each host, `SENTINEL CKQUORUM dns` must say `OK 3 usable Sentinels`:
+
+<!-- drill: tls-quorum -->
+```bash
+for h in $HOSTS; do
+  REDISCLI_AUTH=$SPW valkey-cli --tls --cacert "$CA" -h "$h" -p "${S:-26379}" SENTINEL CKQUORUM dns
+done
+```
+
+   The daemons cannot reach the Sentinels now. They stay with the primary that they know.
+6. Give Valkey a second password, over TLS. The old one has crossed the network in clear.
+   Without spaces in it:
+
+<!-- drill: tls-password -->
+```bash
+for h in $HOSTS; do printf 'ACL SETUSER default ">%s"\n' "${NEW:?the new password}" | tls "$h"; done
+```
+
+   Then change the settings of **every** daemon, tool, timer and dashboard, and restart the
+   daemons one after the other: `DNS_VALKEY_TLS_CA`, the new password, the new
+   `DNS_VALKEY_SENTINEL_PASSWORD`, and without Sentinel also the port 6380. If a Valkey
+   restarts before step 8, run the block again.
+7. Nobody may be left on the plain port. This must print nothing:
+
+<!-- drill: tls-who -->
+```bash
+for h in $HOSTS; do
+  tls "$h" CLIENT LIST | grep "laddr=[^ ]*:$P " # laddr: the port that it came in on
+done
+```
+
+   Then close it:
+
+<!-- drill: tls-only -->
+```bash
+for h in $HOSTS; do tls "$h" CONFIG SET port 0; done
+```
+
+8. Take the old password away. With Sentinel, first tell the Sentinels the new one:
+
+<!-- drill: tls-sentinel-password -->
+```bash
+for h in $HOSTS; do
+  printf 'SENTINEL SET dns auth-pass "%s"\n' "$NEW" |
+    REDISCLI_AUTH=$SPW valkey-cli --tls --cacert "$CA" -h "$h" -p "${S:-26379}"
+done
+```
+
+<!-- drill: tls-old-password -->
+```bash
+export REDISCLI_AUTH=$NEW
+for h in $HOSTS; do
+  printf 'CONFIG SET masterauth "%s"\nCONFIG SET requirepass "%s"\nCONFIG REWRITE\n' "$NEW" "$NEW" |
+    tls "$h"
+done
+```
+
+**It worked if** `tools/vk-primary --certs`, with the settings of a daemon, has no `PROBLEM`,
+and a change is accepted. Enable `valkey-certs.timer`.
+
+### e) Back to plain connections
+
+Possible as long as the plain port is open (before step 7; later, open it again first:
+`tls HOST CONFIG SET port 6379`). Stop all Sentinels. Then:
+
+<!-- drill: tls-back -->
+```bash
+set -- $HOSTS
+first=$1; shift
+for h in $HOSTS; do plain "$h" CONFIG SET tls-replication no; done
+for h; do
+  plain "$h" REPLICAOF "$first" "$P"
+  until plain "$h" INFO replication | grep -q master_link_status:up; do sleep 1; done
+  sleep 2
+done
+for h in $HOSTS; do plain "$h" CONFIG REWRITE; done
+```
+
+Start the Sentinels with their old files, and the daemons without `DNS_VALKEY_TLS_CA`. The
+primary must still be the one in the old files; if not, change `sentinel monitor` in them.
+
+---
+
 ## Practice
 
 - **Every quarter,** with the newest real backup, on another machine:
@@ -425,5 +630,6 @@ for resolvers as soon as its TTL is over, and works.
 - `make check-sentinel` runs the planned failover of section 8, and kills servers.
 - `make check-dr` runs sections 1 to 6 a with two servers and a client that validates.
   Nothing it gets may be wrong, and it must always get an answer.
+- `make check-tls-switch` runs section 11 with three servers that are in use.
 - `make check-anycast` runs two anycast nodes behind a router, and fails them in
   turn (section 9).

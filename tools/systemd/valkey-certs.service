@@ -1,0 +1,23 @@
+# Checks the TLS certificates of every Valkey and Sentinel. It fails, and lists the problem in
+# the journal, when one has less than 14 days left. Let OnFailure= tell you.
+# Needs tools/vk-primary, dashboard/valkey_sentinel.py and dashboard/valkey_tls.py in
+# /usr/local/lib/simple-dns.
+# Settings: /etc/simple-dns/valkey-certs.env, for example
+#   DNS_VALKEY_SENTINELS=10.0.0.1:26379,10.0.0.2:26379,10.0.0.3:26379
+#   DNS_VALKEY_SENTINEL_PASSWORD=...
+#   DNS_VALKEY_TLS_CA=/etc/simple-dns/valkey-ca.crt
+[Unit]
+Description=Check the TLS certificates of Valkey for simple-dns
+After=network-online.target
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+EnvironmentFile=/etc/simple-dns/valkey-certs.env
+ExecStart=/usr/local/lib/simple-dns/vk-primary --certs
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_INET AF_INET6

@@ -827,6 +827,9 @@ void vkc_wait_backoff(void);
 int vkc_tls_init(void);
 /* The context of the connections above, NULL without TLS */
 SSL_CTX *vkc_tls_ctx(void);
+/* When the first certificate of the chain of this connection expires, the CA included; 0
+ * without TLS. `who` gets its name. */
+long long vkc_cert_end(const vkc_conn_t *c, char *who, size_t wholen);
 /* One for another CA file. NULL = it cannot be used, and `err` says why. */
 SSL_CTX *vkc_tls_ctx_new(const char *cafile, char *err, size_t errlen);
 

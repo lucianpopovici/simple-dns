@@ -363,6 +363,18 @@ def durability(info: dict) -> list[str]:
     return out
 
 
+def cert_left() -> dict | None:
+    """The certificate of the primary, or its CA, whichever expires first. None = no TLS."""
+    try:
+        if not valkey_tls.context():
+            return None
+        at = valkey_sentinel.primary(vk.password) if valkey_sentinel.enabled() else (vk.host, vk.port)
+        name, days = min(valkey_tls.ca_days() + [valkey_tls.server_days(at, 2)], key=lambda c: c[1])
+    except OSError as e:
+        return {"bad": True, "text": str(e)}
+    return {"bad": days < 14, "text": f"{days} days left ({name})"}
+
+
 def backup_age() -> str:
     """backup:last is "<epoch>|<bytes>", written by tools/dns-backup."""
     try:
@@ -386,6 +398,7 @@ def valkey_status() -> dict:
             "connected_clients": info.get("connected_clients", "?"),
             "uptime_in_seconds": info.get("uptime_in_seconds", "?"),
             "dbsize": dbsize,
+            "cert":      cert_left(),
             "backup": backup_age(),
             "risks": durability(info) if info else ["unknown, INFO is refused"],
         }
@@ -1386,6 +1399,10 @@ DASHBOARD_TMPL = r"""
           <tr><td class="dim">Keeps data over a restart</td><td class="name" id="durable">
             {%- if vk_status.risks %}<span style="color:var(--red)">not certain</span>: {{ vk_status.risks | join("; ") }}
             {%- else %}yes{% endif %}</td></tr>
+          {% if vk_status.cert %}
+          <tr><td class="dim">Certificate</td><td class="name" id="vkcert"
+            {%- if vk_status.cert.bad %} style="color:var(--red)"{% endif %}>{{ vk_status.cert.text }}</td></tr>
+          {% endif %}
           <tr><td class="dim">Last good backup</td><td class="name" id="backup">{{ vk_status.backup }}</td></tr>
           <tr><td class="dim">Zone Records</td><td class="name">{{ zone_count }}</td></tr>
           <tr><td class="dim">DDNS Records</td><td class="name">{{ ddns_count }}</td></tr>

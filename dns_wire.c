@@ -2954,6 +2954,22 @@ SSL_CTX *vkc_tls_ctx(void) {
     return g_tls.ctx;
 }
 
+long long vkc_cert_end(const vkc_conn_t *c, char *who, size_t wholen) {
+    STACK_OF(X509) *chain = c->ssl ? SSL_get0_verified_chain(c->ssl) : NULL;
+    long long end = 0;
+    for (int i = 0; chain && i < sk_X509_num(chain); i++) {
+        const X509 *x = sk_X509_value(chain, i);
+        struct tm tm;
+        long long t =
+            ASN1_TIME_to_tm(X509_get0_notAfter(x), &tm) == 1 ? (long long) timegm(&tm) : 0;
+        if (t && (!end || t < end)) {
+            end = t;
+            X509_NAME_oneline(X509_get_subject_name(x), who, (int) wholen);
+        }
+    }
+    return end;
+}
+
 /* Log why a handshake failed, or NULL = it worked: once, until something changes. */
 static void tls_say(const char *host, int port, const char *why) {
     int n = (int) (sizeof(g_tls.said) / sizeof(g_tls.said[0])), i = 0, news;

@@ -646,10 +646,8 @@ Spec: `CLAUDE-valkey-tls.md`. Behind the security-sensitive change gate. T1–T6
 |-----:|------|------|-------|
 | 1 | **Done** — TLS in the shared client | Add 1 | — |
 | 2 | **Done** — The Python client and the tools | Add 2 | 1 |
-| 3 | Warning before a certificate expires | Add 3 | 1, 2 |
-| 4 | Setup, switch-over, renewal, drill | Add 4 | 1–3 |
-
-Release steps 1 and 2 together. Do not switch a site over before step 3.
+| 3 | **Done** — Warning before a certificate expires | Add 3 | 1, 2 |
+| 4 | **Done** — Setup, switch-over, renewal, drill | Add 4 | 1–3 |
 
 ---
 
