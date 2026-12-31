@@ -140,8 +140,16 @@ class Zone:
               [x.bogus[:2] for x in self.w])
 
     def parent_follows(self):
-        got, why = new_ds(self.d, self.p[0].ds, self.tmp)
-        check(bool(got), "the parent takes the CDS", why)
+        """Valkey names a phase before dnsd serves its CDS: ask until they say something new."""
+        def norm(ds):
+            return {" ".join(x.split()[:3] + ["".join(x.split()[3:]).lower()]) for x in ds}
+        got, why = None, ""
+
+        def news():
+            nonlocal got, why
+            got, why = new_ds(self.d, self.p[0].ds, self.tmp)
+            return bool(got) and norm(got) != norm(self.p[0].ds)
+        check(until(news, 10), "the parent takes the CDS", why or got)
         for x in self.p:
             x.ds = list(got or x.ds)
 
@@ -469,8 +477,8 @@ def main():
         for x in p:
             x.ds += ds
         check(until(lambda: phase(v) == "none", 30), "changes over", d.text()[-400:])
-        soft = d.tags(A)
-        check(soft == sorted(int(x.split()[0]) for x in ds) and K.validates(d, A), "to a KSK in dnsd", (soft, ds))
+        want = sorted(int(x.split()[0]) for x in ds)
+        check(until(lambda: d.tags(A) == want and K.validates(d, A), 10), "to a KSK in dnsd", (d.tags(A), ds))
         time.sleep(TTL)
         for x in p:
             x.ds = list(ds)
@@ -493,7 +501,7 @@ def main():
             x.ds = was + ds
         three.loop()
         check(until(lambda: phase(v) == "none", 40), "changes over", (d.text()[-400:], three.log[:2]))
-        check(d.tags(A) == sorted(three.tags()) and K.validates(d, A), "to the third")
+        check(until(lambda: d.tags(A) == sorted(three.tags()) and K.validates(d, A), 10), "to the third")
         time.sleep(TTL)
         for x in p:
             x.ds = list(ds)
