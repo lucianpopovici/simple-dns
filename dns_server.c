@@ -4428,8 +4428,7 @@ static void *keyspace_watch_thread(void *arg) {
             }
         }
         if (!subok) {
-            close(sub.fd);
-            sub.fd = -1;
+            vkc_drop(&sub);
             sleep(backoff);
             if (backoff < 30)
                 backoff *= 2;
@@ -4498,8 +4497,7 @@ static void *keyspace_watch_thread(void *arg) {
         }
         keyspace_fd_set(-1);
         dns_log(LOG_WARNING, "[Reload] keyspace connection lost — reconnecting\n");
-        close(sub.fd);
-        sub.fd = -1;
+        vkc_drop(&sub);
         sleep(backoff);
         if (backoff < 30)
             backoff *= 2;
@@ -15940,8 +15938,7 @@ int main(int argc, char **argv) {
 
     for (int i = 0; i < g_nlisteners; i++)
         close(g_listeners[i].fd);
-    if (vk.fd >= 0)
-        close(vk.fd);
+    vkc_drop(&vk);
     if (g_dot_ctx)
         SSL_CTX_free(g_dot_ctx);
     for (int zi = 0; zi < g_zone_count; zi++) {

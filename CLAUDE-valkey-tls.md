@@ -2,13 +2,13 @@
 
 Spec for encrypting the connections to Valkey and Sentinel, so that a VPN between the hosts
 is no longer required. Anchors are against `main` @ `d682307` plus the five patches of
-2026-12-31, up to "KSK in an HSM". **Status: specced 2026-12-31. T1–T6 wait for the owner.
-Nothing is built.**
+2026-12-31, up to "KSK in an HSM". **Status: T1–T6 accepted
+2026-12-31.**
 
 | Item | Feature | Component | Status |
 |-----:|---------|-----------|--------|
-| Add 1 | TLS in the shared client | libdnswire, dnsd | Specced |
-| Add 2 | TLS in the Python client and the tools | dashboard, tools | Specced |
+| Add 1 | TLS in the shared client | libdnswire, dnsd | **Done** 2026-12-31 (`make check-valkey-tls`, `check-sentinel-tls`) |
+| Add 2 | TLS in the Python client and the tools | dashboard, tools | **Done** 2026-12-31 (the same) |
 | Add 3 | Warning before a certificate expires | dnsd, tools | Specced |
 | Add 4 | Setup, switch-over, renewal | `README.md`, `RUNBOOK.md` | Specced |
 
@@ -32,21 +32,23 @@ A single host that talks to `127.0.0.1` gains nothing. TLS is off unless it is s
 
 ---
 
-## Decisions for the owner
+## Decisions
+
+All accepted 2026-12-31.
 
 ### T1 — clients prove themselves with the password, not with a certificate
 
-*Recommended:* `tls-auth-clients no` in Valkey. A daemon then needs one public file, the CA
+`tls-auth-clients no` in Valkey. A daemon then needs one public file, the CA
 certificate. With client certificates every host has a private key to protect and to renew,
 and a daemon in a chroot could not read the new one without a restart. The password is sent
 only after the server's certificate has been checked.
 
-*Other way:* client certificates as well (`tls-auth-clients yes`, Valkey's default). A stolen
+Rejected for now: client certificates as well (`tls-auth-clients yes`, Valkey's default). A stolen
 password alone is then useless. Can be added later without changing the rest.
 
 ### T2 — a CA of its own, for Valkey only
 
-*Recommended:* a small private CA, or one of an existing private PKI, that signs only the
+a small private CA, or one of an existing private PKI, that signs only the
 Valkey and Sentinel certificates. It must not be a public CA or one shared with other
 services: **Valkey servers and `valkey-cli` check who signed a certificate, not the name in
 it** (measured, below). Everyone with a certificate from that CA can pose as a Valkey to a
@@ -56,7 +58,7 @@ replica.
 
 ### T3 — one setting, and never back to plaintext
 
-*Recommended:* `DNS_VALKEY_TLS_CA=/path/ca.crt` turns TLS on for all connections of that
+`DNS_VALKEY_TLS_CA=/path/ca.crt` turns TLS on for all connections of that
 program, to Valkey and to Sentinel. Not set or empty: as today. If it is set and the file is
 missing or holds no certificate, the program does not start. If TLS fails, the connection
 fails; there is no attempt without it.
@@ -65,18 +67,18 @@ It is an environment variable, not a `config:` key: it is needed before Valkey c
 
 ### T4 — TLS 1.3 only
 
-*Recommended:* both ends are ours, and OpenSSL 3.0, the oldest supported, has it. No settings
+both ends are ours, and OpenSSL 3.0, the oldest supported, has it. No settings
 for versions or ciphers.
 
 ### T5 — names are checked, against the address that is used
 
-*Recommended:* the certificate must hold what the program connects to: the host in
+the certificate must hold what the program connects to: the host in
 `DNS_VALKEY_HOST`, or the IP address that Sentinel names. So each certificate lists its
 host's IP address. There is no switch to turn the check off.
 
 ### T6 — other sites (`dns-secret copy`, `sync-policy.sh`)
 
-*Recommended:* the peer is reached the same way as the own Valkey, with the same CA file.
+the peer is reached the same way as the own Valkey, with the same CA file.
 `DNS_VALKEY_PEER_TLS_CA` names another file, or `none` for a peer without TLS, for example
 through an SSH tunnel. The CA file may hold several CA certificates.
 
@@ -189,6 +191,17 @@ keys that are not sealed over plaintext; with TLS to the peer it may send them.
 - reconnecting 1000 times leaks nothing (ASan);
 - without the variable, `check-sentinel` and `check-valkey-reconnect` pass as before.
 
+**As implemented:**
+
+- `vkc_tls_init()` is called in `sec_startup()` (`secret_vk.c`), which every daemon passes
+  before its first connection.
+- A connection with `direct` set uses `peer_ctx`, NULL for no TLS; all others use the common
+  context.
+- A Valkey port without TLS does not answer a handshake: it waits for the end of a line. The
+  log then says "no answer in time; does that port use TLS?".
+- Found on the way: CSA-DATA-002, a setting could go back to its default after an outage. Not
+  caused by TLS; a patch of its own.
+
 ## Add 2: the Python client and the tools
 
 Four places open a socket: `dashboard/valkey_client.py:25`, `dashboard/valkey_sentinel.py:75`,
@@ -211,6 +224,9 @@ Four places open a socket: `dashboard/valkey_client.py:25`, `dashboard/valkey_se
 
 **Accept when** each of them works against `port 0`, and each refuses the wrong CA and the
 wrong name.
+
+**As implemented:** `migrate-multizone.sh` uses `valkey-cli` alone, so nothing checks the name
+there. `asnfeedd` and the dashboard, too, do not start with a wrong file.
 
 ## Add 3: warning before a certificate expires
 

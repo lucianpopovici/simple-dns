@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -286,6 +287,9 @@ static struct {
 static void vk_open(void) {
     char err[256];
     const char *port = getenv("DNS_VALKEY_PORT");
+    signal(SIGPIPE, SIG_IGN); /* SSL_write() raises it */
+    if (vkc_tls_init() < 0)
+        exit(1);
     if (sec_load_env(err, sizeof(err)) < 0)
         die("%s", err);
     if (!sec_can_seal("dnssec:x:ksk_pub"))

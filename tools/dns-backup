@@ -63,13 +63,23 @@ class Refused(Failed):
     """An error reply."""
 
 
+def modules():
+    here = os.path.dirname(os.path.realpath(__file__))
+    sys.path[:0] = [here, os.path.join(here, "..", "dashboard")]
+
+
 class Valkey:
     """Values are bytes: a DUMP is not text."""
 
-    def __init__(self, host, port, password=""):
+    def __init__(self, host, port, password="", tls=True):
         self.where, self.host, self.port = "%s:%s" % (host, port), host, port
         try:
-            self.sock = socket.create_connection((host, int(port)), 10)
+            if tls and os.environ.get("DNS_VALKEY_TLS_CA"):
+                modules()
+                import valkey_tls
+                self.sock = valkey_tls.connect((host, port), 10)
+            else:
+                self.sock = socket.create_connection((host, int(port)), 10)
         except (OSError, ValueError) as e:
             raise Failed("cannot connect to Valkey at %s: %s" % (self.where, e)) from None
         self.sock.settimeout(120)
@@ -139,8 +149,7 @@ def live():
     port = os.environ.get("DNS_VALKEY_PORT") or 6379
     password = os.environ.get("DNS_VALKEY_PASSWORD") or ""
     if os.environ.get("DNS_VALKEY_SENTINELS"):
-        here = os.path.dirname(os.path.realpath(__file__))
-        sys.path[:0] = [here, os.path.join(here, "..", "dashboard")]
+        modules()
         import valkey_sentinel
         try:
             host, port = valkey_sentinel.primary(password)
@@ -174,7 +183,7 @@ class PrivateServer:
             self.host, self.port, self.password = "127.0.0.1", port, password
             while self.p.poll() is None:
                 try:
-                    self.v = Valkey(self.host, port, password)
+                    self.v = Valkey(self.host, port, password, tls=False)
                     self.v("PING")
                     return
                 except Refused as e:
@@ -288,7 +297,7 @@ def secret_tool(srv):
     tool = os.environ.get("DNS_SECRET_TOOL") or os.path.join(
         os.path.dirname(os.path.realpath(__file__)), "dns-secret")
     env = dict(os.environ, DNS_VALKEY_HOST=srv.host, DNS_VALKEY_PORT=str(srv.port),
-               DNS_VALKEY_PASSWORD=srv.password, DNS_VALKEY_SENTINELS="")
+               DNS_VALKEY_PASSWORD=srv.password, DNS_VALKEY_SENTINELS="", DNS_VALKEY_TLS_CA="")
     try:
         r = subprocess.run([tool, "check"], env=env, capture_output=True, text=True, check=False)
     except OSError as e:
@@ -432,6 +441,8 @@ def dump(path, v):
     if env.get("DNS_VALKEY_PASSWORD"):
         env["VALKEYCLI_AUTH"] = env["REDISCLI_AUTH"] = env["DNS_VALKEY_PASSWORD"]
     cmd = [program("cli"), "-h", v.host, "-p", str(v.port), "--rdb", path]
+    if env.get("DNS_VALKEY_TLS_CA"):  # it does not check the name; `v` has done that
+        cmd[1:1] = ["--tls", "--cacert", env["DNS_VALKEY_TLS_CA"]]
     r = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
     ok = r.returncode == 0 and os.path.exists(path) and os.path.getsize(path) > 16
     if ok:

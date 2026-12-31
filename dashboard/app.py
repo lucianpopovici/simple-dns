@@ -35,6 +35,7 @@ from flask import (Flask, render_template_string, request, redirect,
                    url_for, flash, jsonify, session, abort)
 from werkzeug.security import generate_password_hash, check_password_hash
 import valkey_sentinel
+import valkey_tls
 from valkey_client import ValkeyClient, ValkeyError
 
 # ── App setup ─────────────────────────────────────────────────────────────
@@ -2858,6 +2859,11 @@ def main():
     if args.gen_password_hash:
         print(generate_password_hash(args.gen_password_hash))
         return
+
+    try:
+        valkey_tls.context()
+    except OSError as e:
+        raise SystemExit(f"[dns-dashboard] FATAL: {e}") from None
 
     DNS_HOST          = args.dns_host
     DNS_METRICS_PORT  = args.dns_metrics_port

@@ -5,11 +5,13 @@ vkc_connect_once in dns_wire.c does for the daemons.
 DNS_VALKEY_SENTINELS          host:port,host:port,host:port; not set = Sentinel is not used
 DNS_VALKEY_PRIMARY            its name there (default: dns)
 DNS_VALKEY_SENTINEL_PASSWORD  if the Sentinels have one
+DNS_VALKEY_TLS_CA             TLS to the Sentinels and to Valkey (valkey_tls.py)
 """
 import ipaddress
 import os
-import socket
 import threading
+
+import valkey_tls
 
 SENTINEL_TIMEOUT = 0.3
 CONNECT_TIMEOUT = 1
@@ -72,7 +74,7 @@ def _ask(addr, timeout, *cmds):
         return rest
 
     out = []
-    with socket.create_connection(addr, timeout=timeout) as s, s.makefile("rb") as f:
+    with valkey_tls.connect(addr, timeout) as s, s.makefile("rb") as f:
         for cmd in cmds:
             s.sendall(b"*%d\r\n" % len(cmd) + b"".join(
                 b"$%d\r\n%s\r\n" % (len(a), a) for a in (c.encode() for c in cmd)))

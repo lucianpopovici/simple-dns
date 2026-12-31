@@ -4,6 +4,7 @@
 #include <arpa/inet.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -419,6 +420,7 @@ int main(int argc, char **argv) {
     }
 
     static vkc_conn_t conn = {.fd = -1};
+    signal(SIGPIPE, SIG_IGN); /* SSL_write() raises it */
     const char *host = getenv("DNS_VALKEY_HOST");
     const char *port = getenv("DNS_VALKEY_PORT");
     const char *pass = getenv("DNS_VALKEY_PASSWORD");

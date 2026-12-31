@@ -30,6 +30,8 @@
 #include <openssl/crypto.h>
 #include <openssl/x509.h> /* tls_server_ctx_from_pem */
 #include <openssl/pem.h>
+#include <openssl/err.h>
+#include <openssl/x509v3.h>
 #include <openssl/rand.h>
 #include <openssl/bio.h>
 #include <openssl/ec.h> /* verify_ecdsa_p256 */
@@ -2360,9 +2362,13 @@ int vkc_fill(vkc_conn_t *c) {
     int room = VKC_BUF - c->rlen - 1;
     if (room <= 0)
         return -1;
-    int n = (int) recv(c->fd, c->rbuf + c->rlen, room, 0);
-    if (n <= 0)
+    int n = c->ssl ? SSL_read(c->ssl, c->rbuf + c->rlen, room)
+                   : (int) recv(c->fd, c->rbuf + c->rlen, room, 0);
+    if (n <= 0) {
+        if (c->ssl)
+            ERR_clear_error(); /* or the next SSL call of this thread would report it */
         return -1;
+    }
     c->rlen += n;
     c->rbuf[c->rlen] = 0;
     return n;
@@ -2470,9 +2476,13 @@ int vkc_parse(vkc_conn_t *c, vkc_reply_t *r) {
 int vkc_send(vkc_conn_t *c, const char *cmd, int len) {
     int sent = 0;
     while (sent < len) {
-        int n = (int) send(c->fd, cmd + sent, len - sent, MSG_NOSIGNAL);
-        if (n <= 0)
+        int n = c->ssl ? SSL_write(c->ssl, cmd + sent, len - sent)
+                       : (int) send(c->fd, cmd + sent, len - sent, MSG_NOSIGNAL);
+        if (n <= 0) {
+            if (c->ssl)
+                ERR_clear_error();
             return -1;
+        }
         sent += n;
     }
     return 0;
@@ -2894,6 +2904,133 @@ int vkc_sentinel_on(void) {
     return g_sen.on;
 }
 
+/* ── TLS (CLAUDE-valkey-tls.md) ───────────────────────────────────────────── */
+static struct {
+    pthread_once_t once;
+    pthread_mutex_t mu; /* said, next */
+    int on;             /* on with ctx == NULL: set, but not usable */
+    SSL_CTX *ctx;
+    struct {
+        char host[256], why[256];
+        int port;
+    } said[16]; /* why the last handshake with a server failed: logged once */
+    int next;
+} g_tls = {.once = PTHREAD_ONCE_INIT, .mu = PTHREAD_MUTEX_INITIALIZER};
+
+SSL_CTX *vkc_tls_ctx_new(const char *cafile, char *err, size_t errlen) {
+    SSL_CTX *x = SSL_CTX_new(TLS_client_method());
+    ERR_clear_error();
+    if (x && SSL_CTX_set_min_proto_version(x, TLS1_3_VERSION) == 1 &&
+        SSL_CTX_load_verify_locations(x, cafile, NULL) == 1) {
+        SSL_CTX_set_verify(x, SSL_VERIFY_PEER, NULL);
+        return x;
+    }
+    unsigned long e = ERR_peek_error();
+    const char *why =
+        ERR_SYSTEM_ERROR(e) ? strerror(ERR_GET_REASON(e)) : ERR_reason_error_string(e);
+    snprintf(err, errlen, "%.200s: %s", cafile, why ? why : "no CA certificate in it");
+    ERR_clear_error();
+    SSL_CTX_free(x);
+    return NULL;
+}
+
+static void tls_load(void) {
+    const char *ca = getenv("DNS_VALKEY_TLS_CA");
+    char err[300];
+    if (!ca || !*ca)
+        return;
+    g_tls.on = 1;
+    if (!(g_tls.ctx = vkc_tls_ctx_new(ca, err, sizeof(err))))
+        SAY(3 /* LOG_ERR */, "[Valkey] DNS_VALKEY_TLS_CA: %s: no connection is made\n", err);
+}
+
+int vkc_tls_init(void) {
+    pthread_once(&g_tls.once, tls_load);
+    return g_tls.on && !g_tls.ctx ? -1 : 0;
+}
+
+SSL_CTX *vkc_tls_ctx(void) {
+    pthread_once(&g_tls.once, tls_load);
+    return g_tls.ctx;
+}
+
+/* Log why a handshake failed, or NULL = it worked: once, until something changes. */
+static void tls_say(const char *host, int port, const char *why) {
+    int n = (int) (sizeof(g_tls.said) / sizeof(g_tls.said[0])), i = 0, news;
+    pthread_mutex_lock(&g_tls.mu);
+    while (i < n && (g_tls.said[i].port != port || strcmp(g_tls.said[i].host, host) != 0))
+        i++;
+    if (i == n && why) {
+        i = g_tls.next;
+        g_tls.next = (i + 1) % n;
+        snprintf(g_tls.said[i].host, sizeof(g_tls.said[i].host), "%s", host);
+        g_tls.said[i].port = port;
+        g_tls.said[i].why[0] = 0;
+    }
+    news = i < n && strcmp(g_tls.said[i].why, why ? why : "") != 0;
+    if (news)
+        snprintf(g_tls.said[i].why, sizeof(g_tls.said[i].why), "%s", why ? why : "");
+    pthread_mutex_unlock(&g_tls.mu);
+    if (news && why)
+        SAY(3 /* LOG_ERR */, "[Valkey] TLS to %s port %d failed: %s\n", host, port, why);
+    else if (news)
+        SAY(5 /* LOG_NOTICE */, "[Valkey] TLS to %s port %d works again\n", host, port);
+}
+
+static void sock_timeout(int fd, int ms) {
+    struct timeval tv = {.tv_sec = ms / 1000, .tv_usec = (ms % 1000) * 1000};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
+/* The handshake on a connection just made, if there is to be TLS. Nothing has been sent
+ * before it, the password least of all. -1 = closed again. */
+static int vkc_tls(vkc_conn_t *c, const char *host, int port, int ms) {
+    SSL_CTX *ctx = c->direct ? c->peer_ctx : vkc_tls_ctx();
+    if (!ctx) {
+        if (c->direct || vkc_tls_init() == 0)
+            return 0;
+        vkc_drop(c);
+        return -1;
+    }
+    char why[256] = "out of memory";
+    struct in6_addr a;
+    int ip = inet_pton(AF_INET, host, &a) == 1 || inet_pton(AF_INET6, host, &a) == 1;
+    ERR_clear_error();
+    c->ssl = SSL_new(ctx);
+    if (c->ssl && SSL_set_fd(c->ssl, c->fd) == 1 &&
+        (ip ? X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(c->ssl), host) == 1
+            : X509_VERIFY_PARAM_set1_host(SSL_get0_param(c->ssl), host, 0) == 1 &&
+                  SSL_set_tlsext_host_name(c->ssl, host) == 1)) {
+        sock_timeout(c->fd, ms);
+        int r = SSL_connect(c->ssl);
+        if (r == 1) {
+            sock_timeout(c->fd, 4000);
+            tls_say(host, port, NULL);
+            return 0;
+        }
+        int e = SSL_get_error(c->ssl, r);
+        long v = SSL_get_verify_result(c->ssl);
+        unsigned long q = ERR_peek_error();
+        const char *txt = ERR_reason_error_string(q);
+        if (v == X509_V_ERR_IP_ADDRESS_MISMATCH || v == X509_V_ERR_HOSTNAME_MISMATCH)
+            snprintf(why, sizeof(why), "its certificate is not for %.200s", host);
+        else if (v != X509_V_OK)
+            snprintf(why, sizeof(why), "its certificate: %s", X509_verify_cert_error_string(v));
+        else if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE)
+            snprintf(why, sizeof(why), "no answer in time; does that port use TLS?");
+        else if (ERR_GET_REASON(q) == SSL_R_WRONG_VERSION_NUMBER ||
+                 ERR_GET_REASON(q) == SSL_R_PACKET_LENGTH_TOO_LONG)
+            snprintf(why, sizeof(why), "that port does not use TLS");
+        else
+            snprintf(why, sizeof(why), "%s", txt ? txt : "the connection was closed");
+    }
+    ERR_clear_error();
+    tls_say(host, port, why);
+    vkc_drop(c);
+    return -1;
+}
+
 static int vkc_connect_addr(vkc_conn_t *c, const struct sockaddr_storage *ss, socklen_t len,
                             int ms);
 static socklen_t vkc_addr(const char *host, int port, int family, struct sockaddr_storage *ss);
@@ -2905,7 +3042,7 @@ static int vkc_open(vkc_conn_t *c, const char *host, int port, int ms) {
     for (int i = 0; i < 2; i++) {
         struct sockaddr_storage ss;
         socklen_t len = vkc_addr(host, port, fam[i], &ss);
-        if (len && vkc_connect_addr(c, &ss, len, ms) == 0)
+        if (len && vkc_connect_addr(c, &ss, len, ms) == 0 && vkc_tls(c, host, port, ms) == 0)
             return 0;
     }
     return -1;
@@ -3018,7 +3155,9 @@ int vkc_primary_changed(const vkc_conn_t *c) {
 
 int vkc_wait_event(const vkc_conn_t *c) {
     struct pollfd p = {.fd = c->fd, .events = POLLIN};
-    while (vkc_sentinel_on() && c->rpos >= c->rlen && poll(&p, 1, 1000) == 0)
+    /* what OpenSSL has read already does not show in poll() */
+    while (vkc_sentinel_on() && c->rpos >= c->rlen && !(c->ssl && SSL_pending(c->ssl) > 0) &&
+           poll(&p, 1, 1000) == 0)
         if (vkc_primary_changed(c))
             return -1;
     return 0;
@@ -3136,8 +3275,7 @@ static int vkc_connect_once(vkc_conn_t *c, const char *host, int port, const cha
     c->opened_ms = vkc_now_ms();
     if (pass && pass[0]) {
         if (vkc_cmd(c, &r, 2, "AUTH", pass) < 0 || r.type == 1) {
-            close(c->fd);
-            c->fd = -1;
+            vkc_drop(c);
             return -1;
         }
     }
@@ -3169,6 +3307,8 @@ int vkc_ensure_to(vkc_conn_t *c, const char *host, int port, const char *pass) {
 }
 
 void vkc_drop(vkc_conn_t *c) {
+    SSL_free(c->ssl); /* NULL is fine */
+    c->ssl = NULL;
     if (c->fd >= 0)
         close(c->fd);
     c->fd = -1;
@@ -3260,7 +3400,7 @@ void *keyspace_watch_loop(void *arg) {
             }
         }
         if (!subok) {
-            close(sub.fd);
+            vkc_drop(&sub);
             sleep((unsigned) backoff);
             if (backoff < 30)
                 backoff *= 2;
@@ -3318,7 +3458,7 @@ void *keyspace_watch_loop(void *arg) {
         if (cfg->log)
             cfg->log(4 /* LOG_WARNING */, "[%s] keyspace connection lost — reconnecting\n",
                      cfg->tag ? cfg->tag : "keyspace");
-        close(sub.fd);
+        vkc_drop(&sub);
         sleep((unsigned) backoff);
         if (backoff < 30)
             backoff *= 2;

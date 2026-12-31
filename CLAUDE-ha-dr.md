@@ -585,8 +585,8 @@ although it still had the old one in memory. It now keeps that one and logs an e
 
 ## Not part of this
 
-- Encrypted Valkey connections: `CLAUDE-valkey-tls.md`, specced, not built. A VPN until
-  then.
+- Encrypted Valkey connections: `CLAUDE-valkey-tls.md`, partly built. A VPN until it
+  is finished.
 - Several primaries for one zone. One writer per zone stays.
 - Registry data escrow (RFC 8909, RFC 9022): a duty towards others, not a backup.
 - Starting `dnsd` without Valkey from a local copy (ADR-008, option D). With D1 another

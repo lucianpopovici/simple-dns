@@ -683,6 +683,8 @@ extern char vkc_client_name[1024];
 
 typedef struct {
     int fd;
+    SSL *ssl;          /* NULL without TLS. Close with vkc_drop(), never with close(). */
+    SSL_CTX *peer_ctx; /* with `direct`: TLS to that server, or NULL for none */
     char rbuf[VKC_BUF];
     int rlen, rpos;
     long long retry_after_ms; /* after a failed connect: no new attempt before this
@@ -817,6 +819,17 @@ int vkc_connect_to(vkc_conn_t *c, const char *host, int port, const char *pass);
  * Else a setting that cannot be read would go back to its default. */
 void vkc_wait_backoff(void);
 
+/* TLS (CLAUDE-valkey-tls.md). With DNS_VALKEY_TLS_CA set to a file of CA certificates, every
+ * connection to Valkey and to Sentinel uses TLS 1.3, and the server's certificate must be
+ * signed by one of them and name the host that is connected to. Never a fallback.
+ * 0 = ready, or not wanted; -1 = set, but the file cannot be used: do not start. The reason
+ * is logged. Call it before entering a chroot. */
+int vkc_tls_init(void);
+/* The context of the connections above, NULL without TLS */
+SSL_CTX *vkc_tls_ctx(void);
+/* One for another CA file. NULL = it cannot be used, and `err` says why. */
+SSL_CTX *vkc_tls_ctx_new(const char *cafile, char *err, size_t errlen);
+
 /* Sentinel (ADR-007 Add 5). With DNS_VALKEY_SENTINELS set, every connection goes to the
  * primary that the Sentinels name, and host and port above are ignored. If no Sentinel
  * answers, the last primary stays in use while its ROLE is still "master". */
@@ -839,7 +852,7 @@ __attribute__((warn_unused_result)) int vkc_confirm(vkc_conn_t *c);
 int vkc_ensure_to(vkc_conn_t *c, const char *host, int port, const char *pass);
 
 /* Close the connection (if any) and mark it unconnected. Use this instead of
- * `c->fd = -1`, which leaked the descriptor. */
+ * `c->fd = -1` or close(), which leak the descriptor or the TLS state. */
 void vkc_drop(vkc_conn_t *c);
 
 /* One command with lazy connect: ensure, send, read the reply. On an I/O

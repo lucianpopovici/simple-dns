@@ -407,12 +407,29 @@ maxmemory-policy noeviction
   `ACL SETUSER default -flushall -flushdb`, and the same for each other user; then
   `CONFIG REWRITE` (or `ACL SAVE` if there is an `aclfile`).
 - Snapshots and log rewrites fork: set `vm.overcommit_memory=1` and leave memory free.
-- The connections are not encrypted. Between hosts, use a VPN. Sealing (below) protects
-  the keys that pass, not the records.
+- Unless TLS is set up (next), the connections are not encrypted: between hosts, use a VPN.
+  Sealing (below) protects the keys that pass, not the records.
 
 `dnsd` checks this every 10 seconds. It logs a warning if the log is off, the last write
 of the log or snapshot failed, or records can be evicted. `/metrics` has
 `dns_store_durable` (absent if an ACL refuses `INFO`), and the dashboard shows the reason.
+
+**TLS.** Optional. `DNS_VALKEY_TLS_CA=/path/ca.crt` makes a daemon or tool, the dashboard
+too, use TLS 1.3 for every connection to Valkey and Sentinel. The certificate of the server
+must be signed by a CA in that file and name the address that is connected to. There is no
+way back to plaintext: with a wrong file the program does not start, with a wrong
+certificate it does not connect, and the log says why.
+
+- In Valkey: `tls-port`, `tls-cert-file`, `tls-key-file`, `tls-ca-cert-file`,
+  `tls-auth-clients no`, and `port 0` when nobody uses the plain port any more.
+- Use a CA for Valkey only. Valkey servers and `valkey-cli` check who signed a certificate,
+  not the name in it.
+- For `dns-secret copy` and `sync-policy.sh`, `DNS_VALKEY_PEER_TLS_CA` names another CA file
+  for the peers, or `none` if they have no TLS (an SSH tunnel).
+- `simple_dns` does not support it.
+- **Not finished:** nothing warns yet before a certificate expires, and then no new
+  connection works. The steps to switch a running site over are in `CLAUDE-valkey-tls.md`,
+  Add 4, and are not in the runbook yet.
 
 **Failover (Sentinel).** Optional. If the primary Valkey fails, a replica takes over in
 seconds, and every daemon and tool follows without a restart. It keeps *changes* possible;
@@ -1160,7 +1177,7 @@ instance only (two that copy to each other can undo each other's changes):
 Errors and problems go to stderr, so cron mails only those. On a single
 instance, `tools/policy-test status` makes the same check of the daemons.
 
-Valkey connections are not encrypted: do not expose Valkey, use a VPN or an SSH
+Without TLS (`DNS_VALKEY_TLS_CA`) use a VPN or an SSH
 tunnel (`ssh -N -L 6381:127.0.0.1:6379 ns2`, then sync to `127.0.0.1:6381`).
 
 Only the policy version is copied. Set these up on each instance:

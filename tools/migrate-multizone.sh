@@ -15,7 +15,8 @@
 # and defaults to a DRY RUN.  Re-run with --apply to perform the renames.
 #
 # Env: VALKEY_CLI (default: valkey-cli), DNS_VALKEY_HOST (127.0.0.1),
-#      DNS_VALKEY_PORT (6379), DNS_VALKEY_PASSWORD (unset), DNS_VALKEY_SENTINELS (unset).
+#      DNS_VALKEY_PORT (6379), DNS_VALKEY_PASSWORD (unset), DNS_VALKEY_SENTINELS (unset),
+#      DNS_VALKEY_TLS_CA (unset; valkey-cli checks who signed the certificate, not its name).
 set -euo pipefail
 
 CLI=${VALKEY_CLI:-valkey-cli}
@@ -25,14 +26,16 @@ if [ -n "${DNS_VALKEY_SENTINELS:-}" ]; then
     at=$("$(dirname "$0")/vk-primary") || exit 1
     HOST=${at% *} PORT=${at#* }
 fi
+TLS=()
+[ -z "${DNS_VALKEY_TLS_CA:-}" ] || TLS=(--tls --cacert "$DNS_VALKEY_TLS_CA")
 APPLY=0
 [ "${1:-}" = "--apply" ] && APPLY=1
 
 cli() {
     if [ -n "${DNS_VALKEY_PASSWORD:-}" ]; then
-        "$CLI" -h "$HOST" -p "$PORT" -a "$DNS_VALKEY_PASSWORD" --no-auth-warning "$@"
+        "$CLI" ${TLS[@]+"${TLS[@]}"} -h "$HOST" -p "$PORT" -a "$DNS_VALKEY_PASSWORD" --no-auth-warning "$@"
     else
-        "$CLI" -h "$HOST" -p "$PORT" "$@"
+        "$CLI" ${TLS[@]+"${TLS[@]}"} -h "$HOST" -p "$PORT" "$@"
     fi
 }
 

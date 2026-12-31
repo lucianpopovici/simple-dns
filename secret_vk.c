@@ -186,5 +186,8 @@ int sec_startup(const char *daemon, sec_log_t log) {
     snprintf(vkc_client_name, sizeof(vkc_client_name), VKC_CLIENT_NAME ":%s:%s", daemon, keys);
     if (n > 0)
         log(LOG_INFO, "[secret] %d key(s) loaded for sealed values\n", n);
-    return 0;
+    /* Here because every daemon comes by before its first connection and its chroot */
+    if (!vkc_log)
+        vkc_log = log;
+    return vkc_tls_init();
 }

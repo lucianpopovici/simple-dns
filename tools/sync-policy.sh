@@ -9,6 +9,8 @@
 # DNS_VALKEY_PASSWORD serves the source and every peer. A peer that already has
 # the same text active is not written to, but is checked all the same. Exits
 # non-zero if any peer could not be updated or does not enforce the policy.
+# With DNS_VALKEY_TLS_CA the peers are reached over TLS too, unless
+# DNS_VALKEY_PEER_TLS_CA names another CA file for them, or "none" (an SSH tunnel).
 # Needs tools/policy-test (make policy-tools), or POLICY_TOOL naming it.
 set -eu
 
@@ -17,6 +19,8 @@ if [ $# -eq 0 ]; then
     exit 2
 fi
 tool=${POLICY_TOOL:-$(dirname "$0")/policy-test}
+peer_ca=${DNS_VALKEY_PEER_TLS_CA:-${DNS_VALKEY_TLS_CA:-}}
+[ "$peer_ca" != none ] || peer_ca=''
 wait=${POLICY_SYNC_WAIT:-5} # seconds for a peer's daemons to pick a version up
 
 # No active version, or one that cannot be read whole, stops here: nothing is
@@ -106,7 +110,7 @@ for peer; do
         continue
         ;;
     esac
-    on_peer() { DNS_VALKEY_SENTINELS='' DNS_VALKEY_HOST=$host DNS_VALKEY_PORT=$port "$tool" "$@"; }
+    on_peer() { DNS_VALKEY_TLS_CA=$peer_ca DNS_VALKEY_SENTINELS='' DNS_VALKEY_HOST=$host DNS_VALKEY_PORT=$port "$tool" "$@"; }
     if [ "$(on_peer show active 2>/dev/null)" = "$want" ]; then
         echo "$peer: up to date"
     elif out=$(printf '%s\n' "$want" | on_peer put -) &&
