@@ -1,0 +1,23 @@
+# /etc/simple-dns/anycast.toml — read by tools/anycastd (RUNBOOK.md, "Anycast").
+bird_socket = "/run/bird/bird.ctl"
+
+# [service.<name>] enables and disables the BIRD protocols svc_<name>4 and 6,
+# and on the last-resort node last_<name>4 and 6 (bird.conf.example).
+[service.dnsd]
+addresses     = ["192.0.2.53", "2001:db8::53"]
+kind          = "authoritative"   # or "recursive"
+zone          = "example.com"
+# port        = 53
+interval      = 2      # seconds between checks
+timeout       = 1
+fail_after    = 3      # consecutive failures before withdrawing
+healthy_after = 30     # seconds without a failure before announcing
+drain_wait    = 10     # own network; internet: start with 180 and measure
+last_resort   = false  # true on exactly one node
+
+# A recursive service (own network only) is checked with names that must
+# resolve; at least two, in different domains. One that resolves is enough.
+#[service.resolverd]
+#addresses = ["192.0.2.54"]
+#kind      = "recursive"
+#names     = ["example.com", "example.net"]
