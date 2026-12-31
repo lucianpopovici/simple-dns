@@ -14,7 +14,7 @@ Add 6 (deferred); D1, D3, D4 and D6 decided by the owner 2026-12-28. D2 and D5 a
 | Add 3 | Every writer seals; schema 2.x switches it on | dnsd, certd, apid, libdnswire | **Done** 2026-12-29 (`make check-secret-write`); off until `dns-secret enable` |
 | Add 4 | `tools/dns-secret` | tools, libdnswire | **Done** 2026-12-29 (`make check-dns-secret`) |
 | Add 5 | Dashboard | dashboard | **Done** 2026-12-29 (`make check-dashboard-secrets`) |
-| Add 6 | KSK in an HSM | dnsd | Deferred (D6) |
+| Add 6 | KSK in an HSM | dnsd, tools | Specced 2026-12-31 in `CLAUDE-ksk-hsm.md` |
 
 Order: Fix 1, Fix 2, then Adds 1–5. **Fixes 1 and 2 were live bugs in the shipped
 daemon; release them on their own, first.** Sealing without them can destroy the KSK
@@ -587,7 +587,9 @@ unreadable; `config:dnssec_key_error=servfail` limits that to the zone (Fix 1).
 
 ---
 
-## Add 6: KSK in an HSM (deferred)
+## Add 6: KSK in an HSM
+
+**Replaced by `CLAUDE-ksk-hsm.md` (2026-12-31).** The outline below is kept for its reasons.
 
 Outline only. Trigger: a requirement for hardware custody, or a zone whose parent
 makes DS changes slow.

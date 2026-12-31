@@ -23,7 +23,7 @@ The backlog files are not all the same kind of work. Sort before sequencing:
 | **Feature specs** | `CLAUDE-rfc-additions-batch3.md`, `CLAUDE-ENUM.md`, `CLAUDE-libdnswire.md`, `CLAUDE-eppd.md` | Phase 2 |
 | **Encrypted transports + client policy (2026-12-27)** | `CLAUDE-doq-fixes.md`, `CLAUDE-DoH3.md`, `CLAUDE-apid-http2.md`, `CLAUDE-policy.md` | Phase 3 |
 | **Feature specs — done, archived untracked** | `specs/CLAUDE-rfc-additions.md`, `specs/CLAUDE-rfc-additions-batch4.md`, `specs/CLAUDE-discovery.md`, `specs/CLAUDE-hidden-master.md`, `specs/CLAUDE-loadbalance.md`, `specs/CLAUDE-mdnsd.md`, `specs/CLAUDE-resolverd.md`, `specs/CLAUDE-DoQ.md`, `specs/CLAUDE-certd.md` | Done — see below |
-| **Key custody (2026-12-28)** | `CLAUDE-key-custody.md` | Phase 4 — **done** 2026-12-29, except the HSM (deferred) |
+| **Key custody (2026-12-28)** | `CLAUDE-key-custody.md` | Phase 4 — **done** 2026-12-29, except the HSM (Phase 6) |
 | **Skill edits (not codebase)** | `c-security-audit-improvements.md`, `c-security-audit.patch.md` | Out-of-band — Settings → Capabilities |
 | **Research playbook (not code)** | `CLAUDE-sec.md` | Background, parallel |
 | **Triage / exclusion record** | `CLAUDE-rfc-skipped.md` | Read-and-track only (no code) |
@@ -45,9 +45,8 @@ these three, plus `specs/CLAUDE-rfc-additions.md` (batch 1–2) and
 `CLAUDE-libdnswire.md`, `CLAUDE-ENUM.md`, and `CLAUDE-rfc-additions-batch3.md`
 were considered for the same move but kept at root on purpose — each has a
 real remaining item (libdnswire: the libFuzzer harness never moved into the
-lib's own test tree; ENUM: two-instance topology, ops (systemd unit/dashboard
-backend/parent DS), a two-instance CI job, and the number-portability/EPP-
-federation roadmap items are all still open — the one item that *was* closed,
+lib's own test tree; ENUM: NAPTR wildcards and the number-portability/EPP-
+federation roadmap items are still open — the one item that *was* closed,
 the `+E.164`→reversed-name provisioning writer, landed 2026-07-06 as `POST
 /enum/provision` in `apid.c`, `make check-enum-provision`; batch3: Add 11
 compact denial is an intentionally-deferred forward item — Add 8 glue-in-
@@ -585,7 +584,7 @@ change gate.
 | 5 | **Done** — Writers, schema 2.x switch | Add 3 | 2, 4 |
 | 6 | **Done** — `tools/dns-secret` | Add 4 | 3, 5 |
 | 7 | **Done** — Dashboard | Add 5 | 6 |
-| 8 | KSK in an HSM — **deferred** | Add 6 | 5 |
+| 8 | KSK in an HSM — moved to Phase 6 | Add 6 | 5 |
 
 **Release steps 1 and 2 on their own, before the rest.** Builds without them overwrite
 an unreadable KSK, and crash when keys are reloaded under load, including during an
@@ -614,6 +613,25 @@ Spec: `CLAUDE-ha-dr.md` (ADR-007). Behind the security-sensitive change gate.
 
 **Release steps 1–3 on their own, before the rest.** Step 9 needs three hosts
 to be of use. D1–D6 were accepted 2026-12-30.
+
+---
+
+## Phase 6 — Views, and the KSK in an HSM (specced 2026-12-31)
+
+Specs: `CLAUDE-views.md`, `CLAUDE-ksk-hsm.md`. Behind the security-sensitive change gate.
+
+| Step | Work | Spec | Needs |
+|-----:|------|------|-------|
+| 1 | CDS and CDNSKEY signed by the KSK (CSA-DNSSEC-003) | ksk-hsm Fix 1 | — |
+| 2 | A KSK rollover waits for the parent's DS (CSA-KEY-004) | ksk-hsm Fix 2 | 1 |
+| 3 | View zones, and answers from them | views Add 1 | — |
+| 4 | `view` in a policy | views Add 2 | 3 |
+| 5 | Writing records into a view | views Add 3 | 3 |
+| 6 | Views on the secondaries | views Add 4 | 3 |
+| 7 | Stored signatures, `ksk-signer`, rollover | ksk-hsm Adds 1–3 | 1, 2 |
+| 8 | Secondaries, dashboard, runbook | ksk-hsm Add 4 | 7 |
+
+**Release steps 1 and 2 on their own, first.**
 
 ---
 

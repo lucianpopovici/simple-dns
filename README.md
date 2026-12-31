@@ -206,6 +206,9 @@ glance:
   validated on serve (advisory warning, not a refusal). Provisioning helper:
   `POST /enum/provision` on `apid`'s mgmt listener turns an E.164 number + one
   NAPTR rule into the reversed-digit `zone:<zone>:NAPTR:<revname>` key.
+  The root can lie inside an existing zone, or be a signed zone of its own with its own
+  keys: add it with `POST /zone/add`, set `config:enum_apex` to it, and give its DS to the
+  parent. Wildcards for ranges of numbers do not work: one record per number.
 - **Delegation / referrals** (RFC 9471): a qname at or below a configured NS
   delegation point gets a non-authoritative referral — AA=0, unsigned NS in
   Authority, in-bailiwick glue in Additional, TC=1 if the glue doesn't fit a

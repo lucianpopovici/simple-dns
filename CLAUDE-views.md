@@ -1,0 +1,185 @@
+# Split-horizon views — different records for different clients
+
+Feature spec for `dnsd`. Anchors are against `main` @ `5ab1194` (2026-12-30).
+**Status: D1–D4 decided by the owner 2026-12-31; P1–P4 are proposals. Nothing is built.**
+
+| Add | Feature | Component | Status |
+|----:|---------|-----------|--------|
+| 1 | View zones, and answers from them | dnsd | Specced |
+| 2 | `view` in a policy | libpolicy, `policy-test` | Specced |
+| 3 | Writing records into a view | apid, dashboard | Specced |
+| 4 | Views on the secondaries | dnsd | Specced |
+
+Order: 1, 2, 3, 4. Do not enable views on a zone with secondaries before Add 4.
+
+---
+
+## Read this first: what it does and does not do
+
+1. **`dnsd` sees the resolver, not the person** (`CLAUDE-policy.md`). Everyone behind one
+   resolver gets the view of that resolver, and it caches the answers. An internal and a
+   public audience must not share one, `resolverd` included.
+2. **It is not a secret store.** A client in the view sees the internal names; so does
+   anyone who can read Valkey.
+3. **The default is public.** No policy, no match, or a policy that cannot be loaded: the
+   public answer. An internal client may then miss names; nothing leaks.
+
+---
+
+## Decisions (2026-12-31)
+
+- **D1 — a view holds only the differences.** The normal zone is the public one.
+- **D2 — the client policies choose the view** (network, person, device).
+- **D3 — secondaries have the views too.**
+- **D4 — `resolverd` counts as one client.**
+
+## Proposals
+
+### P1 — one `view` line per policy, not an option on a rule
+
+```
+policy staff
+  identify net=10.0.0.0/8
+  view inside
+  default allow
+```
+
+A rule can depend on the name asked, so a client could get `www` from one view and the
+CNAME target from another. One line per policy gives a client one view, or none.
+
+### P2 — a view replaces a whole name
+
+If the view has any record at a name, that name's public records are not used for these
+clients. So `www` with only an A record in the view has no public AAAA there: mixing the
+two would send half the clients to the wrong side.
+
+Exceptions, always from the public zone: SOA, NS, DNSKEY, CDS, CDNSKEY and DS at the apex.
+At the apex, the other types are replaced one by one.
+
+To hide a public name inside, use a policy rule (`nxdomain`), not the view.
+
+### P3 — same keys, same serial
+
+View answers are signed with the zone's own keys, so there is one DS. `dnsd` signs when it
+answers, and its denials name only the name asked: neither says what the other side has.
+
+### P4 — secondaries fetch a view as a zone, only with TSIG
+
+See Add 4. Only `dnsd` secondaries can use it. Others keep getting the public zone, and
+must not be given to internal clients.
+
+---
+
+## Add 1: view zones, and answers from them
+
+### Storage
+
+A view `inside` of `example.com` is a zone entry of its own named
+`inside._view.example.com`, with its own `zone_table:` entry, serial, journal and transfer
+list. Its records keep their real owner names:
+
+```
+zone_table:inside._view.example.com
+zone:inside._view.example.com:A:www.example.com     300|10.0.0.5
+```
+
+Serials, `zidx:`, IXFR, backup and `xfr_apply` work by zone name and need no change. View
+names: 1–32 of `a-z 0-9 -`. A view whose base zone is not served is ignored, and logged.
+
+### What to build
+
+1. `zone_entry_t`: `base` (index of the zone it belongs to, or -1). Set where zones are
+   loaded. Raise `MAX_ZONES` from 16 to 64, as each view takes a slot, and the matching
+   limits in `certd.c`, `eppd.c` and `apid.c`.
+2. `zone_for_qname` (`dns_server.c:647`) never returns a view. Transfers and NOTIFY look a
+   view up by its exact name. A query for `*._view.example.com` is an ordinary query for a
+   name that does not exist.
+3. No keys, CDS, ZONEMD, catalog membership or rollover for a view.
+4. After the policy verdict in `build_query_inner`: find the view of `t_zone`. None for
+   this zone → public. Then ask which types it has at qname (`name_types_present` with the
+   view's name). Any → answer from the view: `zone:` records only, no `ddns:` or `srp:`.
+   None → the public zone.
+5. Negative answers: the name exists if it exists in either, or a name below it does.
+6. Wildcards, in this order: exact name in the view, exact name in public, wildcard in the
+   view, wildcard in public.
+7. Delegations: look for the cut in the view first. A name that the view replaces and that
+   has no NS there is not a cut for these clients.
+8. EDNS Client Subnet: if the subnet would change the view, do not use the subnet. The
+   scope in the answer would otherwise let a resolver give one side's data to the other.
+9. `/metrics`: `dns_view_answers_total{view=}`.
+
+### Guardrail (do NOT)
+
+- **Do NOT fall back to the public answer when the view cannot be read.** Valkey error,
+  view not transferred yet: SERVFAIL. A resolver would cache the wrong address.
+- **Do NOT copy the public zone into the view.** It is then out of date at once.
+- **Do NOT put the view's name into an answer, an EDE text or NSID.**
+- **Do NOT merge record sets of the two sides.**
+
+### Acceptance
+
+- Inside and outside get different A records for one name; both validate with one DS.
+- A name only in the view: an answer inside, NXDOMAIN outside, with a valid signed denial.
+- A name only in public: the same answer for both.
+- An empty name above a view-only name: NODATA inside, NXDOMAIN outside.
+- With no view configured, the query path makes no extra Valkey request.
+
+---
+
+## Add 2: `view` in a policy
+
+- `view NAME` inside a policy, at most once. `pol_verdict_t` gets `view` (NULL = none).
+  `policy.c` checks the form of the name only.
+- `policy-test` prints the view for a client. When a version is activated, it warns if no
+  served zone has that view, and if `identify` relies on a source address without
+  `verified=yes`.
+- `resolverd` accepts the line and ignores it.
+- **An older daemon rejects a policy with an unknown word.** Upgrade every daemon, on every
+  server, before the first `view` line; `sync-policy.sh` must say which peer refuses it.
+
+---
+
+## Add 3: writing records into a view
+
+- `apid`: `view=` on `POST`/`DELETE /zone` and the bulk calls. The owner name must lie in
+  the base zone. `POST /zone/add` with `view=` creates the view; `/zone/delete` of a zone
+  is refused while it has views.
+- `resolve_zone` in `apid`, `certd` and `eppd` never picks a view by suffix.
+- Dashboard: a view selector on the zone page, and a mark on public names that a view
+  replaces.
+- RFC 2136 UPDATE changes the public zone only.
+- ACME challenges go to the public zone: the CA is outside.
+
+---
+
+## Add 4: views on the secondaries
+
+- A secondary lists the view in its own `zone_table:`, and transfers
+  `inside._view.example.com` like a zone. SOA, AXFR, IXFR and NOTIFY use that name; the
+  records in it have their real names.
+- The primary answers SOA and transfers for a view only with **valid TSIG and** an address
+  in the view's own `axfr_allow`. An empty list means nobody; the global list does not
+  apply. Everyone else gets what a name that does not exist gets.
+- The secondary accepts owner names outside the transfer's apex only for a view, and only
+  inside the base zone.
+- Policies reach the secondaries with `sync-policy.sh`, as today.
+- Until the view is loaded, its clients get SERVFAIL from that secondary.
+- `RUNBOOK.md`: add the view when a secondary is added.
+
+`dnsd` has one TSIG key. A third-party secondary that shares it must not be in the view's
+`axfr_allow`.
+
+---
+
+## Test
+
+`make check-views` (own Valkeys): one primary, one `dnsd` secondary, clients on two
+loopback addresses in different policies. Every acceptance line above, on both servers;
+the validator as each client; Valkey stopped, and a view not loaded yet, never give the
+public answer inside; a transfer without TSIG, from a wrong address, and with a view name
+that does not exist look the same. ThreadSanitizer run while views come and go.
+
+## Out of scope
+
+- Views in `resolverd` (one cache per view), DDNS and SRP into a view, different keys per
+  view, transfer of views to BIND or Knot.
