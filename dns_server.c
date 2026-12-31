@@ -4391,8 +4391,8 @@ static void *store_watch_thread(void *arg) {
 static void *keyspace_watch_thread(void *arg) {
     (void) arg;
     static vkc_conn_t sub;
-    int backoff = 1;
-    for (;;) {
+    int backoff = 1, again = 0; /* Valkey was away */
+    for (;; again = 1) {
         memset(&sub, 0, sizeof(sub));
         sub.fd = -1;
         if (vkc_connect_to(&sub, g_valkey_host, g_valkey_port, g_valkey_pass) < 0) {
@@ -4445,6 +4445,8 @@ static void *keyspace_watch_thread(void *arg) {
          * the catch-up is now also notified, so a stale read is re-applied. */
         /* Nothing is caught up from a store that is not ours: every zone, key and
          * setting is absent there. */
+        if (again)
+            vkc_wait_backoff();
         int have;
         while ((have = store_check()) == 0)
             sleep(1);

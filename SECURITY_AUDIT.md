@@ -969,6 +969,15 @@ SERVFAIL, writes nothing and makes no keys; `eppd` answers 2400, `apid` 503, and
 does not renew. A daemon that is *started* can only tell if `DNS_STORE_ID` is set.
 `make check-store-lost`.
 
+#### CSA-DATA-002 — After an outage of Valkey a setting can go back to its default  [Medium] [Fixed 2026-12-31]
+
+When Valkey is back, `dnsd` reads all settings again. A connection waits a second after a
+failed attempt, and the reload ran into that wait: what could not be read went back to its
+default and stayed so until the next change of a setting. Reproduced: every UPDATE refused
+because of a TSIG secret that "cannot be read", in 3 of 6 outages under load. By
+inspection the same holds for the others, `zone_role` included. The reload, here and in
+the other daemons, now starts after that second. `make check-reload-after-outage`.
+
 #### CSA-KEY-003 — A key deleted from Valkey is replaced under a running `dnsd`  [Medium] [Fixed 2026-12-30]
 
 If `dnssec:<zone>:ksk` was deleted, by mistake or by a script, a running primary made a new

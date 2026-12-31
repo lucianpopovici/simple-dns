@@ -3062,6 +3062,11 @@ int vkc_connect_to(vkc_conn_t *c, const char *host, int port, const char *pass) 
     return rc;
 }
 
+void vkc_wait_backoff(void) {
+    struct timespec t = {.tv_sec = VKC_RECONNECT_BACKOFF_MS / 1000, .tv_nsec = 100000000L};
+    nanosleep(&t, NULL);
+}
+
 /* The address of `host` in one family, or 0. An address written out needs no
  * resolver, which a daemon in a chroot does not have. */
 static socklen_t vkc_addr(const char *host, int port, int family, struct sockaddr_storage *ss) {
@@ -3215,8 +3220,8 @@ int vkc_get3(vkc_conn_t *c, const char *host, int port, const char *pass, const 
 void *keyspace_watch_loop(void *arg) {
     const keyspace_watch_config_t *cfg = (const keyspace_watch_config_t *) arg;
     vkc_conn_t sub;
-    int backoff = 1;
-    for (;;) {
+    int backoff = 1, again = 0; /* Valkey was away */
+    for (;; again = 1) {
         memset(&sub, 0, sizeof(sub));
         sub.fd = -1;
         if (vkc_connect_to(&sub, cfg->host, cfg->port, cfg->pass) < 0) {
@@ -3240,6 +3245,8 @@ void *keyspace_watch_loop(void *arg) {
                          "boot/reconnect catch-up only\n",
                          cfg->tag ? cfg->tag : "keyspace");
         }
+        if (again)
+            vkc_wait_backoff();
         if (cfg->on_reconnect)
             cfg->on_reconnect(cfg->ctx);
 

@@ -812,6 +812,10 @@ int vkc_scan_keys(vkc_conn_t *c, const char *pattern, char out[][256], int maxke
  * AUTH if pass is non-empty, then SELECT db 0. -1 on any failure (socket,
  * resolve, connect, or a rejected AUTH). */
 int vkc_connect_to(vkc_conn_t *c, const char *host, int port, const char *pass);
+/* After a failed attempt a connection makes no new one for a second. A subscriber that is
+ * back calls this before it reads everything again: by then the others may connect too.
+ * Else a setting that cannot be read would go back to its default. */
+void vkc_wait_backoff(void);
 
 /* Sentinel (ADR-007 Add 5). With DNS_VALKEY_SENTINELS set, every connection goes to the
  * primary that the Sentinels name, and host and port above are ignored. If no Sentinel
