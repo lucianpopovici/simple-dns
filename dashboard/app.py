@@ -545,6 +545,31 @@ def get_dnssec_info() -> dict:
     return info
 
 
+def get_ksk_info() -> list[dict]:
+    """The KSK of every zone that dnsd has keys for: where it is, a rollover, how long the
+    signatures by an HSM last, and the DS that dns-secret ds-check has seen."""
+    try:
+        zones = {k.split(":")[1] for n in ("ksk", "ksk_pub") for k in vk.scan_match(f"dnssec:*:{n}")}
+    except ValkeyError:
+        return []
+    metrics = fetch_metrics()["raw"]
+    out = []
+    for z in sorted(zones):
+        left = metrics.get(f'dns_ksk_sig_expires_seconds{{zone="{z}"}}')
+        seen = (vk_get(f"parent_ds:{z}") or "").split("|")
+        ds = "never looked (dns-secret ds-check)"
+        if len(seen) == 5:
+            tags = sorted({"/".join(d.split("/")[:2]) for d in seen[4].split(",") if d})
+            ds = ", ".join(tags) or "none"
+            if seen[0].isdigit() and time.time() - int(seen[0]) > 3600:
+                ds += " (looked more than an hour ago)"
+        out.append({"zone": z, "hsm": vk_get(f"dnssec:{z}:ksk_source") == "hsm",
+                    "phase": (vk_get(f"dnssec:{z}:ksk_rollover") or "").split("|")[0],
+                    "days": int(left) // 86400 if left and left.lstrip("-").isdigit() else None,
+                    "ds": ds})
+    return out
+
+
 def run_tool(path, args, stdin=None):
     """(exit code, stdout + stderr) of one of our tools against this Valkey."""
     env = dict(os.environ, DNS_VALKEY_HOST=vk.host, DNS_VALKEY_PORT=str(vk.port),
@@ -2222,6 +2247,28 @@ DNSSEC_TMPL = r"""
   </div>
 </div>
 
+<div class="panel">
+  <div class="panel-header"><span class="panel-title">Key signing keys</span></div>
+  <div class="panel-body" style="padding:0">
+    <table class="data-table">
+      <thead><tr><th>Zone</th><th>KSK</th><th>Rollover</th><th>Signatures</th><th>DS at the parent (tag/algorithm)</th></tr></thead>
+      <tbody>
+        {% for k in ksks %}
+        <tr>
+          <td class="name">{{ k.zone }}</td>
+          <td>{{ "HSM" if k.hsm else "Valkey" }}</td>
+          <td>{{ k.phase or "none" }}</td>
+          <td>{% if k.days is not none %}<span {% if k.days < 5 %}style="color:var(--red)"{% endif %}>
+            {{ k.days }} days left{% if k.days < 5 %}: not renewed, see RUNBOOK.md{% endif %}</span>
+            {% elif k.hsm %}not known{% else %}made by dnsd{% endif %}</td>
+          <td>{{ k.ds }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
 <!-- Key regeneration -->
 <div class="panel">
   <div class="panel-header"><span class="panel-title">⚠ Key Management</span></div>
@@ -2247,7 +2294,8 @@ DNSSEC_TMPL = r"""
 
 @app.route("/dnssec")
 def dnssec_page():
-    return render(DNSSEC_TMPL, active="dnssec", page_title="DNSSEC", dnssec=get_dnssec_info())
+    return render(DNSSEC_TMPL, active="dnssec", page_title="DNSSEC", dnssec=get_dnssec_info(),
+                  ksks=get_ksk_info())
 
 
 @app.route("/dnssec/save", methods=["POST"])

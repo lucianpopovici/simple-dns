@@ -3339,7 +3339,7 @@ int schema_version_check(const char *stored) {
         return SCHEMA_MALFORMED;
     if (major < 0 || minor < 0)
         return SCHEMA_MALFORMED;
-    if (major != SCHEMA_VERSION_MAJOR && major != SCHEMA_MAJOR_SEALED)
+    if (major < SCHEMA_VERSION_MAJOR || major > SCHEMA_MAJOR_HSM)
         return SCHEMA_MAJOR_DIFF;
     if (minor != SCHEMA_VERSION_MINOR)
         return SCHEMA_MINOR_DIFF;

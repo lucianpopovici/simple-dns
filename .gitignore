@@ -70,5 +70,6 @@ fuzz/fuzz_keys
 tests/test_policy_speed
 tools/policy-test
 tools/dns-secret
+tools/ksk-signer
 fuzz/fuzz_mrt
 tools/bgp-rib-extract

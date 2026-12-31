@@ -179,9 +179,9 @@ def dnsd(v, m, exe, log, kd):
     check(rollover(v, d, "zsk") and all_sealed(v), "`require dnssec` on 2.x: works from the start")
     d.stop()
     v.setup()
-    v("SET", "schema:version", "3.0")
+    v("SET", "schema:version", "4.0")
     d = Dnsd(exe, log, DNS_SECRETS_FILE=kf)
-    check(not d.alive() and not keys(v), "schema 3.x: does not start")
+    check(not d.alive() and not keys(v), "schema 4.x: does not start")
     d.stop()
     m.take()
 

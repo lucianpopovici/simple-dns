@@ -156,8 +156,8 @@ def main():
         v("SET", "acme:account_key", "enc:v1:k9:AAAA")
         refused("a value that does not open", "acme:account_key (acme): no key for it")
         v("SET", "acme:account_key", good)
-        v("SET", "schema:version", "3.0")
-        refused("a newer schema", "schema:version is '3.0'")
+        v("SET", "schema:version", "4.0")
+        refused("a newer schema", "schema:version is '4.0'")
         v("SET", "schema:version", "1.3")
         tags = d.tags(A)
 

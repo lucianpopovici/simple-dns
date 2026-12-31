@@ -714,6 +714,48 @@ It asks every server of the parent, over TCP; one that does not answer holds the
 up. `dnsd` logs once an hour what it waits for, and `/metrics` has
 `dns_ksk_rollover_waiting_for_ds`. A zone without any DS at the parent does not wait.
 
+### A KSK in an HSM
+
+The key that the parent's DS points at can live in a PKCS#11 device: nobody can copy it,
+from Valkey, a backup or a daemon. After a break-in a new ZSK is enough. It does **not**
+protect the records: the ZSK stays online and signs what Valkey has. Tested with SoftHSM
+only. The HSM must have P-256 **and Ed25519**.
+
+`tools/ksk-signer` talks to the HSM, from a timer; `dnsd` never does. `dnsd` asks for
+signatures over DNSKEY, CDS and CDNSKEY and serves what is stored. They last 14 days and are
+renewed when 7 are left, so the HSM may be away for a week.
+
+1. Encryption must be on ([below](#encrypting-private-keys-and-shared-secrets)), and every
+   daemon and tool of this release or later. Upgrade the secondaries too.
+2. `dns-secret keygen ksksign`. Add the line to `all.keys` and to the file of every `dnsd`,
+   secondaries included, and restart them. A file with this line alone is for the signer.
+3. `make tools/ksk-signer` (needs `libp11-kit-dev`). Copy it to `/usr/local/bin`, and
+   `tools/systemd/ksk-signer.*` to `/etc/systemd/system`. Make the user `ksk-signer`, and the
+   files that the service names. Enable `ksk-signer.timer`. `dns-ds-check.timer` must run as
+   well.
+4. As that user, with the same settings and `KSK_STATE_DIR=/var/lib/ksk-signer`:
+
+   ```bash
+   ksk-signer create example.com     # both keys, in the HSM
+   # back up the HSM now
+   ksk-signer start example.com      # a KSK rollover to them
+   ```
+
+From here it is an ordinary KSK rollover: it waits for the DS at the parent. At its end the
+old private KSK is deleted from Valkey. It stays in old backups, so expire those.
+`schema:version` is then 3.x, and an older `dnsd` does not start.
+
+- `ksk-signer status`: keys, signatures, days left. `/metrics` has
+  `dns_ksk_sig_expires_seconds`: alert below 5 days (432000).
+- **The next KSK:** `create`, back up, `start`. Nothing starts by itself: `ksk_validity` and
+  `ksk_rollover_request` are ignored for such a zone. Then `retire-key ZONE TAG` for each old
+  one.
+- A ZSK rollover first waits until the HSM has signed the set with the new keys.
+- The signer refuses any set with a KSK that it does not know, and requests that `dnsd` did not
+  seal or that are older than two days. Keep the `ksksign` key as safe as the PIN.
+- `dns-secret copy` gives the secondaries the public keys and the signatures.
+- HSM away, lost, or a new PIN: `RUNBOOK.md`, section 10.
+
 ### Certificates
 
 Before requesting any cert, `certd` checks the zone's CAA (RFC 8659) policy —
@@ -775,6 +817,7 @@ There is one key per class of secret, so that a daemon can be given only what it
 | `acme` | ACME account and order keys | certd |
 | `auth` | TSIG, DDNS and cookie secrets | dnsd, apid, dashboard |
 | `token` | policy token key | dnsd, resolverd, apid, doh3d |
+| `ksksign` | not a secret: what the HSM is asked to sign ([KSK in an HSM](#a-ksk-in-an-hsm)) | dnsd, ksk-signer |
 
 **Switching it on**
 

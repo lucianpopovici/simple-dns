@@ -1,17 +1,17 @@
 # KSK in an HSM (ADR-006, `CLAUDE-key-custody.md` Add 6)
 
 Spec for keeping a zone's KSK in a PKCS#11 device. Anchors are against `main` @ `5ab1194`
-(2026-12-30). **Status: H1–H5 and P1–P3 decided by the owner 2026-12-31. Fixes 1
-and 2, live bugs that need no HSM, are done; Adds 1–4 are not started.**
+(2026-12-30). **Status: decided by the owner and built 2026-12-31 (`make check-ksk-hsm`,
+`make check-ksk-ds`). Tried with SoftHSM only.**
 
 | Item | Feature | Component | Status |
 |-----:|---------|-----------|--------|
 | Fix 1 | CDS and CDNSKEY signed by the KSK (CSA-DNSSEC-003) | dnsd | **Done** 2026-12-31 (`make check-ksk-ds`) |
 | Fix 2 | A KSK rollover waits for the parent's DS (CSA-KEY-004) | dnsd, tools | **Done** 2026-12-31 (`make check-ksk-ds`) |
-| Add 1 | Stored signatures over DNSKEY, CDS, CDNSKEY | dnsd, libsecret | Specced |
-| Add 2 | `tools/ksk-signer` | tools (PKCS#11) | Specced |
-| Add 3 | Rollover to and between HSM keys | dnsd, tools | Specced |
-| Add 4 | Secondaries, dashboard, runbook | tools, dashboard, docs | Specced |
+| Add 1 | Stored signatures over DNSKEY, CDS, CDNSKEY | dnsd, libsecret | **Done** |
+| Add 2 | `tools/ksk-signer` | tools (PKCS#11) | **Done** |
+| Add 3 | Rollover to and between HSM keys | dnsd, tools | **Done** |
+| Add 4 | Secondaries, dashboard, runbook | tools, dashboard, docs | **Done** |
 
 ---
 
@@ -170,6 +170,32 @@ its own user. It is not a daemon.
 - `RUNBOOK.md`: HSM not reachable (how long there is), HSM lost, PIN changed.
 
 ---
+
+## As built (Adds 1–4)
+
+- **`ksk-signer` calls PKCS#11 itself**, not through OpenSSL's provider: that one cannot delete a
+  key, and nothing then depends on its version or on OpenSSL's.
+- `ksksig.c` holds what both sides must agree on: the hash of a set, the request, the check of a
+  stored signature.
+- **The public keys are sealed too** (`ksk_pub`, `ksk_next_pub`, class `ksksign`). Otherwise
+  whoever can write to Valkey could have `dnsd` publish and sign a KSK of his own.
+- `dnsd` loads a zone's keys only together with the signatures over what they make up. If one is
+  missing it keeps the state that it has; at startup it asks for the signature and does not
+  serve the zone without it.
+- It asks for the sets of the present state and of the next step of each rollover, and deletes
+  the rest. Requests are written anew every 12 hours.
+- The signer keeps three things on its own disk: which HSM keys were used, that a rollover from a
+  software KSK has begun, and the old KSK of that rollover. That KSK is learned from the first
+  sealed request that has the new HSM keys in it.
+- **HSM lost:** a rollover is not possible, as the old KSK would have to sign the new set. So the
+  DS goes to the parent first, and the zone changes over in one step (phase `replace`,
+  RFC 6781 "Double-DS"): `dns-secret ksk-replace`, or `ksk-signer start --replace`. It waits
+  for the DS even with `ksk_wait_ds = 0`.
+- `schema:version` 3 on a secondary is set by `dns-secret copy`, after it has looked whether the
+  `dnsd` there has the `ksksign` key.
+- `dns-secret disable` is refused while the schema is 3.
+- **Limit:** somebody who controls `dnsd` itself, or has the `ksksign` key and can write to
+  Valkey, can have a ZSK of his own signed, for 14 days.
 
 ## Test
 

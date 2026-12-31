@@ -28,6 +28,7 @@ secrets are encrypted), the value of `DNS_STORE_ID`, and the login at the parent
 | "was deleted from Valkey", or validation fails everywhere | [6](#6-a-dnssec-key-is-lost) |
 | Secrets cannot be opened, "no key for it" | [7](#7-the-key-file-is-lost) |
 | You use Sentinel: read this before 1 to 3 | [8](#8-with-sentinel) |
+| "nobody renews them", or the HSM with the KSK is away or lost | [10](#10-the-hsm-with-the-ksk) |
 
 **First, in the shell you use:** the address of the Valkey that you repair.
 
@@ -371,6 +372,47 @@ number (or an upstream that announces the prefix for you); a ROA for each prefix
 with maximum length equal to its length, and route objects in the IRR; an export
 filter that lets only these prefixes out, tested; unicast addresses outside the
 anycast prefix.
+
+---
+
+## 10. The HSM with the KSK
+
+**How long is there?** `ksk-signer status`, or `dns_ksk_sig_expires_seconds` in `/metrics`: 7
+to 14 days from the last time that it signed. Until then nothing fails. After that the zone
+fails for everybody who validates. New records and restarts of `dnsd` are no problem; ZSK and
+KSK rollovers wait.
+
+**a) It is only away** (service, network, PIN). `journalctl -u ksk-signer` says why.
+
+- *The PIN is wrong:* stop `ksk-signer.timer` at once, as a few wrong ones lock the token. Put
+  the right one in `/etc/simple-dns/ksk-signer.pin`, run `ksk-signer status`, start the timer.
+- *A request is refused:* its text names the reason. "Not sealed by dnsd": the two have
+  different `ksksign` keys, or somebody else writes to Valkey. "Not one of the zone's" KSKs:
+  the wrong token, or the state directory was lost during a rollover from a software KSK. For
+  the second: `DEL dnssec:<zone>:ksk_rollover` **only while it still says `prepare`**, then
+  `start` again.
+
+**b) It is broken, and there is a backup of it.** Restore that to another HSM, and point
+`ksk-signer.env` to it. The keys are the same; nothing changes at the parent.
+
+**c) It is lost, with its backup.** The old KSK cannot sign for a new one, so the parent has
+to know the new one first. Begin at once: it must be done before the days are over, and the
+TTL of the DS (often 1 day) is part of it.
+
+1. On the primary, stop `ksk-signer.timer`. Then one of these; both print DS records:
+   `ksk-signer create ZONE` and `ksk-signer start --replace ZONE`, with a new HSM, or
+   `dns-secret ksk-replace ZONE` (with `all.keys`), for a KSK in Valkey as before. With a new
+   HSM start the timer again.
+2. **Add** these DS at the parent. **Leave the old ones there**, or the zone fails now.
+3. `dns-ds-check.timer` must run. When every server of the parent has had the new DS for longer
+   than its TTL, `dnsd` changes over by itself. Run `dns-secret copy` if no timer does.
+4. An hour later, remove the old DS.
+
+**It worked if** `dig ZONE DNSKEY` has the new KSKs only, and `dig ZONE SOA +dnssec` at a public
+validating resolver has the `ad` flag.
+
+**If the days are over before that:** remove the DS at the parent. The zone is then unsigned
+for resolvers as soon as its TTL is over, and works.
 
 ---
 

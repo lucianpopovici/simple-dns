@@ -1,0 +1,28 @@
+# Signs what dnsd asks for with the KSKs in the HSM (CLAUDE-ksk-hsm.md, README).
+# Settings: /etc/simple-dns/ksk-signer.env, for example
+#   KSK_PKCS11_MODULE=/usr/lib/softhsm/libsofthsm2.so
+#   KSK_TOKEN=dnssec
+#   DNS_VALKEY_HOST=127.0.0.1
+#   DNS_VALKEY_PASSWORD=...
+# The PIN, and a key file with the ksksign line alone: root's, mode 0400.
+# The user ksk-signer must be able to use the HSM. For a module that needs a device or a
+# directory of its own, add DeviceAllow= or ReadWritePaths= in a drop-in.
+[Unit]
+Description=Sign the DNSKEY sets of simple-dns with the KSKs in the HSM
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ksk-signer
+EnvironmentFile=/etc/simple-dns/ksk-signer.env
+LoadCredential=pin:/etc/simple-dns/ksk-signer.pin
+LoadCredential=keys:/etc/simple-dns/ksk-signer.keys
+Environment=DNS_SECRETS_FILE=%d/keys
+StateDirectory=ksk-signer
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/ksk-signer run
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

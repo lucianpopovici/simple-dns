@@ -326,16 +326,19 @@ def inspect(srv, ask_parent=True):
     say("registry        " + (", ".join("%d %s" % (n, k) for k, n in sorted(epp.items())) or "empty"))
 
     r = secret_tool(srv)
-    pairs, ksk = {}, {}
+    pairs, ksk, hsm = {}, {}, set()
     for line in r.stdout.splitlines():
         f = line.split("\t")
         if f[0] == "schema:version" or len(f) < 3:
             continue
         if f[2] == "unusable":
             bad.append("%s: %s" % (f[0], f[4] if len(f) > 4 else "cannot be read"))
-        if f[1] != "dnssec" or f[2] in ("empty", "unusable") or f[0].count(":") < 2:
+        if f[1] not in ("dnssec", "ksksign") or ":sigreq:" in f[0] or f[2] in ("empty", "unusable") or f[0].count(":") < 2:
             continue
         zone, name = f[0][7:].rsplit(":", 1)
+        if name.endswith("_pub"):  # of a KSK in an HSM
+            name = name[:-4]
+            hsm.add(zone)
         pairs.setdefault(zone, set()).add(name)
         if name.startswith("ksk") and len(f) >= 7:
             ksk.setdefault(zone, []).append((int(f[5]), int(f[4]), f[6]))
@@ -356,6 +359,8 @@ def inspect(srv, ask_parent=True):
             text += " serial %d" % (int(v.text(serials[zone]) or 0) & 0xFFFFFFFF)
         if zone in ksk:
             text += "  KSK " + "/".join(str(t) for t, _, _ in ksk[zone])
+            if zone in hsm:
+                text += " (in an HSM: not in this backup)"
             if ask_parent:
                 state, server, problem = parent_ds(server, zone, ksk[zone])
                 text += "  " + state

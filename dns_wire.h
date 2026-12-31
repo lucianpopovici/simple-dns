@@ -904,6 +904,9 @@ void *keyspace_watch_loop(void *arg);
  * daemons that cannot open them; the minors are shared. Only an operator switches
  * to it (CLAUDE-key-custody.md, Add 3). */
 #define SCHEMA_MAJOR_SEALED 2
+/* And with 3 a zone has its KSK in an HSM (CLAUDE-ksk-hsm.md): a dnsd that does not know that
+ * would find no KSK and make one. */
+#define SCHEMA_MAJOR_HSM 3
 
 enum {
     SCHEMA_OK = 0,          /* stored == compiled */
