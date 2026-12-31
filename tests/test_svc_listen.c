@@ -54,10 +54,21 @@ static void binds(const char *text, const char *name) {
         check(0, name);
         return;
     }
-    int u = svc_bind(&a, 0, SOCK_DGRAM, 0, 0, &what);
+    int u = -1, port = -1;
+    /* A port that is free for UDP may be in use for TCP by another program. */
+    for (int i = 0; i < 100; i++) {
+        u = svc_bind(&a, 0, SOCK_DGRAM, 0, 0, &what);
+        port = u >= 0 ? bound_port(u) : -1;
+        int probe = port > 0 ? svc_bind(&a, port, SOCK_STREAM, 8, 0, &what) : -1;
+        if (probe >= 0)
+            close(probe);
+        if (u < 0 || probe >= 0)
+            break;
+        if (i < 99)
+            close(u);
+    }
     snprintf(label, sizeof(label), "%s: UDP binds", name);
     check(u >= 0, label);
-    int port = u >= 0 ? bound_port(u) : -1;
     int u2 = svc_bind(&a, port, SOCK_DGRAM, 0, 0, &what);
     snprintf(label, sizeof(label), "%s: a second UDP bind to it fails", name);
     check(u2 < 0 && errno == EADDRINUSE && strcmp(what, "bind") == 0, label);
