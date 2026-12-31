@@ -124,8 +124,8 @@ class Lab:
             time.sleep(0.05)
         crt, key = f"{self.tmp}/cert.pem", f"{self.tmp}/key.pem"
         self.sh("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
-                "-nodes", "-days", "2", "-subj", "/CN=ns1.example.local", "-keyout", key,
-                "-out", crt)
+                "-nodes", "-days", "2", "-subj", "/CN=ns1.example.local", "-addext",
+                "subjectAltName=DNS:ns1.example.local", "-keyout", key, "-out", crt)
         for name, path in (("config:tls_cert_pem", crt), ("config:tls_key_pem", key)):
             with open(path) as f:
                 self.kv("-x", "set", name, input=f.read())

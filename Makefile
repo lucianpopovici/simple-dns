@@ -2407,6 +2407,12 @@ check-listen-dnsd: $(BIN_DEBUG) apid_debug
 	@echo "  CHECK  dnsd on listen addresses"
 	@python3 tests/test_listen_dnsd.py
 
+# doqd and doh3d need OpenSSL 4: the test takes their debug builds if they are
+# there, and says SKIP for one that is not.
+check-listen-front: $(BIN_DEBUG) resolverd_debug
+	@echo "  CHECK  resolverd, doqd, doh3d on listen addresses"
+	@python3 tests/test_listen_front.py
+
 # CLAUDE-certd.md Roadmap item: RFC 8739 STAR (short-term, automatically
 # renewed certs). tests/star_stub.py implements just enough ACME (dns-01
 # order/authz/challenge/finalize, plus the STAR directory meta + the

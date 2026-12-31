@@ -44,6 +44,10 @@
  *   UPSTREAM_PORT     Upstream port                    (default: 5353)
  *   UPSTREAM_PROTO    udp | tcp | dot                  (default: udp)
  *   LISTEN_PORT       Local listen port                (default: 5354)
+ *   RESOLVERD_LISTEN  Addresses to listen on (CLAUDE-anycast.md). Not set: the
+ *                     wildcard. Set: LISTEN_PORT is on 127.0.0.1 only, and the
+ *                     listed addresses have RESOLVERD_SERVICE_PORT and DoT
+ *   RESOLVERD_SERVICE_PORT  DNS port on the listed addresses (default: 53)
  *   TSIG_KEY_NAME     TSIG key name                    (default: "")
  *   TSIG_SECRET_B64   TSIG secret base64               (default: "")
  *   COOKIE_SECRET     16-byte hex cookie secret        (default: random)
@@ -136,6 +140,8 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 #include "sandbox.h"
+#include "svc_listen.h"
+#include <poll.h>
 #include "object_graph.h"
 
 /* =========================================================================
@@ -4540,14 +4546,17 @@ static int client_admitted(const client_addr_t *ca, const uint8_t *token) {
     return acl_allows(g_cfg.client_allow, ca) || (token && pol_live_has_token(token));
 }
 
-static void proxy_handle(int srv_fd, const uint8_t *pkt, int plen, const struct sockaddr *src,
-                         socklen_t srclen) {
+static void proxy_handle(int srv_fd, int relay, const uint8_t *pkt, int plen,
+                         const struct sockaddr *src, socklen_t srclen) {
     uint8_t resp[DNS_BUF * 2];
     /* A loopback relay names its client in a PROXY v2 header; the ACL judges
-     * that client, the reply goes back to the relay. */
+     * that client, the reply goes back to the relay. A header is read only on a
+     * listener that is for relays. */
     client_addr_t ca;
     const uint8_t *wire = pkt;
-    if (proxy_v2_resolve_dgram(&pkt, &plen, src, &ca, 1) != 0)
+    if (!relay)
+        client_from_sockaddr(&ca, src);
+    else if (proxy_v2_resolve_dgram(&pkt, &plen, src, &ca, 1) != 0)
         return;
     uint8_t hash[PROXY_ID_HASH_LEN];
     const uint8_t *token = relayed_token(wire, (int) (pkt - wire), pkt, plen, hash) ? hash : NULL;
@@ -4581,6 +4590,7 @@ static void proxy_handle(int srv_fd, const uint8_t *pkt, int plen, const struct 
 #define UDP_QUEUE_LEN 256
 typedef struct {
     int srv_fd;
+    int relay;
     int plen;
     socklen_t srclen;
     struct sockaddr_storage src;
@@ -4605,13 +4615,14 @@ static void *udp_worker(void *arg) {
         g_udp_head = (g_udp_head + 1) % UDP_QUEUE_LEN;
         g_udp_count--;
         pthread_mutex_unlock(&g_udp_mutex);
-        proxy_handle(job.srv_fd, job.pkt, job.plen, (struct sockaddr *) &job.src, job.srclen);
+        proxy_handle(job.srv_fd, job.relay, job.pkt, job.plen, (struct sockaddr *) &job.src,
+                     job.srclen);
     }
     return NULL;
 }
 
-static void udp_enqueue(int srv_fd, const uint8_t *pkt, int plen, const struct sockaddr *src,
-                        socklen_t srclen) {
+static void udp_enqueue(int srv_fd, int relay, const uint8_t *pkt, int plen,
+                        const struct sockaddr *src, socklen_t srclen) {
     if (plen <= 0 || plen > (int) sizeof(g_udp_queue[0].pkt))
         return;
     if (srclen > (socklen_t) sizeof(struct sockaddr_storage))
@@ -4624,6 +4635,7 @@ static void udp_enqueue(int srv_fd, const uint8_t *pkt, int plen, const struct s
     }
     udp_job_t *slot = &g_udp_queue[(g_udp_head + g_udp_count) % UDP_QUEUE_LEN];
     slot->srv_fd = srv_fd;
+    slot->relay = relay;
     slot->plen = plen;
     slot->srclen = srclen;
     memcpy(&slot->src, src, srclen);
@@ -4649,7 +4661,7 @@ static void udp_workers_start(int n) {
 }
 
 /* proxy_handle_tcp — serve one DNS-over-TCP session (2-byte length-framing) */
-static void proxy_handle_tcp(int cfd) {
+static void proxy_handle_tcp(int cfd, int relay) {
     uint8_t lb[2];
     int got = 0;
     struct timeval tv = {.tv_sec = 5};
@@ -4662,7 +4674,7 @@ static void proxy_handle_tcp(int cfd) {
     client_from_sockaddr(&ca, (struct sockaddr *) &ss);
     uint8_t ph[PROXY_V2_MAX_HDR];
     int phl = 0;
-    if (proxy_v2_resolve_stream_hdr(cfd, &ca, 1, ph, &phl) != 0)
+    if (relay && proxy_v2_resolve_stream_hdr(cfd, &ca, 1, ph, &phl) != 0)
         goto done;
     while (got < 2) {
         int n = (int) recv(cfd, lb + got, 2 - got, 0);
@@ -4705,12 +4717,14 @@ done:
 
 typedef struct {
     int cfd;
+    int relay; /* a PROXY header from loopback names the client */
 } tcp_client_arg_t;
 static void *tcp_client_thread(void *arg) {
     tcp_client_arg_t *a = (tcp_client_arg_t *) arg;
     int cfd = a->cfd;
+    int relay = a->relay;
     free(a);
-    proxy_handle_tcp(cfd);
+    proxy_handle_tcp(cfd, relay);
     return NULL;
 }
 
@@ -4785,124 +4799,176 @@ static void *dot_client_thread(void *arg) {
 static void apply_sandbox(void); /* defined below; drops privs + seccomp post-bind */
 static void resolverd_log(int level, const char *fmt, ...);
 
+static const char *getenv_or(const char *key, const char *def) {
+    const char *v = getenv(key);
+    return v && v[0] ? v : def;
+}
+
+/* ── Listeners (CLAUDE-anycast.md Add 3) ────────────────────────────────────
+ * Without RESOLVERD_LISTEN: the wildcard sockets of before. With it: LISTEN_PORT
+ * on 127.0.0.1 only, for apid and doh3d (a PROXY header is read there and nowhere
+ * else), RESOLVERD_SERVICE_PORT (53) on each listed address, and DoT there. */
+typedef enum { L_UDP, L_TCP, L_DOT } listener_kind_t;
+
+typedef struct {
+    int fd;
+    listener_kind_t kind;
+    int relay;
+} listener_t;
+
+#define LISTENERS_MAX (3 * SVC_ADDR_MAX + 8)
+#define SERVICE_PORT_DEFAULT "53"
+
+static listener_t g_listeners[LISTENERS_MAX];
+static int g_nlisteners = 0;
+
+static void listener_add(int fd, listener_kind_t kind, int relay) {
+    if (g_nlisteners >= LISTENERS_MAX) { /* cannot happen: the list is bounded */
+        close(fd);
+        return;
+    }
+    g_listeners[g_nlisteners++] = (listener_t) {.fd = fd, .kind = kind, .relay = relay};
+}
+
+/* A socket on the wildcard address, with the options it always had; a failure
+ * is not fatal by itself. */
+static void listen_wildcard(int family, listener_kind_t kind, int port, const char *what) {
+    const int one = 1;
+    int type = kind == L_UDP ? SOCK_DGRAM : SOCK_STREAM;
+    int s = socket(family, type, 0);
+    if (s < 0)
+        return;
+    struct sockaddr_storage ss;
+    socklen_t len;
+    memset(&ss, 0, sizeof(ss));
+    ss.ss_family = (sa_family_t) family;
+    if (family == AF_INET6) {
+        ((struct sockaddr_in6 *) &ss)->sin6_port = htons((uint16_t) port);
+        len = sizeof(struct sockaddr_in6);
+        setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one));
+    } else {
+        ((struct sockaddr_in *) &ss)->sin_port = htons((uint16_t) port);
+        len = sizeof(struct sockaddr_in);
+    }
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    if (bind(s, (struct sockaddr *) &ss, len) < 0 || (type == SOCK_STREAM && listen(s, 32) < 0)) {
+        fprintf(stderr, "[proxy] %s %s port %d: %s (non-fatal)\n",
+                family == AF_INET6 ? "IPv6" : "IPv4", what, port, strerror(errno));
+        close(s);
+        return;
+    }
+    listener_add(s, kind, 1);
+    printf("[proxy] Listening: %s %s :%d\n", family == AF_INET6 ? "IPv6" : "IPv4", what, port);
+}
+
+/* A socket on one address. It is needed: exits if it cannot be had. */
+static void listen_address(const svc_addr_t *a, int port, listener_kind_t kind, int relay) {
+    const char *what = "";
+    int fd = svc_bind(a, port, kind == L_UDP ? SOCK_DGRAM : SOCK_STREAM, 32, 0, &what);
+    if (fd < 0) {
+        int e = errno;
+        char text[INET6_ADDRSTRLEN];
+        fprintf(stderr, "[proxy] FATAL: cannot listen on %s port %d/%s (%s): %s\n",
+                svc_addr_text(a, text), port, kind == L_UDP ? "udp" : "tcp", what, strerror(e));
+        exit(1);
+    }
+    listener_add(fd, kind, relay);
+}
+
+static void listeners_open(void) {
+    svc_addr_t list[SVC_ADDR_MAX];
+    int n = svc_listen_load("RESOLVERD_LISTEN", "RESOLVERD_LISTEN", NULL, list, SVC_ADDR_MAX,
+                            resolverd_log);
+    if (n < 0)
+        exit(1);
+    if (n == 0) {
+        listen_wildcard(AF_INET, L_UDP, g_cfg.listen_port, "UDP");
+        listen_wildcard(AF_INET6, L_UDP, g_cfg.listen_port, "UDP");
+        if (g_nlisteners == 0) {
+            fprintf(stderr, "[proxy] No sockets available\n");
+            exit(1);
+        }
+        if (g_cfg.listen_tcp) {
+            listen_wildcard(AF_INET, L_TCP, g_cfg.listen_port, "TCP");
+            listen_wildcard(AF_INET6, L_TCP, g_cfg.listen_port, "TCP");
+        }
+        /* DoT only when dot_server_init() built a context: a client must never
+         * be pointed at an encrypted endpoint that does not exist. */
+        if (g_dot_server_ctx) {
+            listen_wildcard(AF_INET, L_DOT, g_cfg.dot_server_port, "DoT");
+            listen_wildcard(AF_INET6, L_DOT, g_cfg.dot_server_port, "DoT");
+        }
+        return;
+    }
+    const char *pv = getenv_or("RESOLVERD_SERVICE_PORT", SERVICE_PORT_DEFAULT);
+    char *end = NULL;
+    long port = strtol(pv, &end, 10);
+    if (*end || port < 1 || port > 65535) {
+        fprintf(stderr, "[proxy] FATAL: RESOLVERD_SERVICE_PORT \"%s\" is not a port\n", pv);
+        exit(1);
+    }
+    for (int i = 0; i < n; i++)
+        if (svc_addr_is_loopback(&list[i])) {
+            char text[INET6_ADDRSTRLEN];
+            fprintf(stderr,
+                    "[proxy] FATAL: %s is a loopback address: 127.0.0.1 is listened on already "
+                    "(port %d)\n",
+                    svc_addr_text(&list[i], text), g_cfg.listen_port);
+            exit(1);
+        }
+    svc_addr_t lo = {.family = AF_INET};
+    lo.u.v4.s_addr = htonl(INADDR_LOOPBACK);
+    listen_address(&lo, g_cfg.listen_port, L_UDP, 1);
+    if (g_cfg.listen_tcp)
+        listen_address(&lo, g_cfg.listen_port, L_TCP, 1);
+    printf("[proxy] Listening: 127.0.0.1 port %d, for the relays\n", g_cfg.listen_port);
+    for (int i = 0; i < n; i++) {
+        char text[INET6_ADDRSTRLEN];
+        listen_address(&list[i], (int) port, L_UDP, 0);
+        if (g_cfg.listen_tcp)
+            listen_address(&list[i], (int) port, L_TCP, 0);
+        if (g_dot_server_ctx)
+            listen_address(&list[i], g_cfg.dot_server_port, L_DOT, 0);
+        printf("[proxy] Listening: %s port %ld\n", svc_addr_text(&list[i], text), port);
+    }
+}
+
+/* Accept one stream connection and hand it to a thread of its own. */
+static void stream_serve(const listener_t *l) {
+    int cfd = accept(l->fd, NULL, NULL);
+    if (cfd < 0)
+        return;
+    tcp_client_arg_t *ta = malloc(sizeof(*ta));
+    if (!ta) {
+        close(cfd); /* fail closed: drop the connection */
+        return;
+    }
+    ta->cfd = cfd;
+    ta->relay = l->relay;
+    pthread_t tid;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&tid, &attr, l->kind == L_DOT ? dot_client_thread : tcp_client_thread, ta) !=
+        0) {
+        close(cfd);
+        free(ta);
+    }
+    pthread_attr_destroy(&attr);
+}
+
 static void *proxy_run(void *arg) {
     (void) arg;
-    int opt = 1;
     const char *proto_label = g_cfg.proto == PROTO_DOT   ? "DoT"
                               : g_cfg.proto == PROTO_DOH ? "DoH"
                               : g_cfg.proto == PROTO_TCP ? "TCP"
                                                          : "UDP";
 
-    /* ── IPv4 UDP ─────────────────────────────────────────────────── */
-    int fd4 = -1;
-    fd4 = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd4 >= 0) {
-        setsockopt(fd4, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-        struct sockaddr_in sa4 = {.sin_family = AF_INET,
-                                  .sin_port = htons(g_cfg.listen_port),
-                                  .sin_addr.s_addr = INADDR_ANY};
-        if (bind(fd4, (struct sockaddr *) &sa4, sizeof(sa4)) < 0) {
-            perror("proxy IPv4 UDP bind");
-            close(fd4);
-            fd4 = -1;
-        }
-    }
-
-    /* ── IPv6 UDP ─────────────────────────────────────────────────── */
-    int fd6 = -1;
-    fd6 = socket(AF_INET6, SOCK_DGRAM, 0);
-    if (fd6 >= 0) {
-        setsockopt(fd6, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-        int v6only = 1;
-        setsockopt(fd6, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
-        struct sockaddr_in6 sa6 = {.sin6_family = AF_INET6, .sin6_port = htons(g_cfg.listen_port)};
-        if (bind(fd6, (struct sockaddr *) &sa6, sizeof(sa6)) < 0) {
-            perror("proxy IPv6 UDP bind (non-fatal)");
-            close(fd6);
-            fd6 = -1;
-        }
-    }
-
-    /* ── IPv4 TCP ─────────────────────────────────────────────────── */
-    int tcp4 = -1;
-    if (g_cfg.listen_tcp) {
-        tcp4 = socket(AF_INET, SOCK_STREAM, 0);
-        if (tcp4 >= 0) {
-            setsockopt(tcp4, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-            struct sockaddr_in sa4 = {.sin_family = AF_INET,
-                                      .sin_port = htons(g_cfg.listen_port),
-                                      .sin_addr.s_addr = INADDR_ANY};
-            if (bind(tcp4, (struct sockaddr *) &sa4, sizeof(sa4)) < 0 || listen(tcp4, 32) < 0) {
-                perror("proxy IPv4 TCP bind (non-fatal)");
-                close(tcp4);
-                tcp4 = -1;
-            }
-        }
-    }
-
-    /* ── IPv6 TCP ─────────────────────────────────────────────────── */
-    int tcp6 = -1;
-    if (g_cfg.listen_tcp) {
-        tcp6 = socket(AF_INET6, SOCK_STREAM, 0);
-        if (tcp6 >= 0) {
-            setsockopt(tcp6, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-            int v6only = 1;
-            setsockopt(tcp6, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
-            struct sockaddr_in6 sa6 = {.sin6_family = AF_INET6,
-                                       .sin6_port = htons(g_cfg.listen_port)};
-            if (bind(tcp6, (struct sockaddr *) &sa6, sizeof(sa6)) < 0 || listen(tcp6, 32) < 0) {
-                perror("proxy IPv6 TCP bind (non-fatal)");
-                close(tcp6);
-                tcp6 = -1;
-            }
-        }
-    }
-
-    /* ── DoT (RFC 7858) — resolverd's own stub-facing encrypted listener ──
-     * Only bound when dot_server_init() (main()) built a context; a client
-     * must never be pointed at an encrypted endpoint that doesn't exist. */
-    int dotfd4 = -1, dotfd6 = -1;
-    if (g_dot_server_ctx) {
-        dotfd4 = socket(AF_INET, SOCK_STREAM, 0);
-        if (dotfd4 >= 0) {
-            setsockopt(dotfd4, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-            struct sockaddr_in sa4 = {.sin_family = AF_INET,
-                                      .sin_port = htons(g_cfg.dot_server_port),
-                                      .sin_addr.s_addr = INADDR_ANY};
-            if (bind(dotfd4, (struct sockaddr *) &sa4, sizeof(sa4)) < 0 || listen(dotfd4, 32) < 0) {
-                perror("proxy IPv4 DoT bind (non-fatal)");
-                close(dotfd4);
-                dotfd4 = -1;
-            }
-        }
-        dotfd6 = socket(AF_INET6, SOCK_STREAM, 0);
-        if (dotfd6 >= 0) {
-            setsockopt(dotfd6, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-            int v6only = 1;
-            setsockopt(dotfd6, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
-            struct sockaddr_in6 sa6 = {.sin6_family = AF_INET6,
-                                       .sin6_port = htons(g_cfg.dot_server_port)};
-            if (bind(dotfd6, (struct sockaddr *) &sa6, sizeof(sa6)) < 0 || listen(dotfd6, 32) < 0) {
-                perror("proxy IPv6 DoT bind (non-fatal)");
-                close(dotfd6);
-                dotfd6 = -1;
-            }
-        }
-    }
-
-    if (fd4 < 0 && fd6 < 0) {
-        fprintf(stderr, "[proxy] No sockets available\n");
-        return NULL;
-    }
-
-    printf("[proxy] Listening on :%d  IPv4-UDP=%s IPv6-UDP=%s IPv4-TCP=%s IPv6-TCP=%s\n"
-           "        → %s:%d + %d upstream(s) (%s)\n",
-           g_cfg.listen_port, fd4 >= 0 ? "up" : "n/a", fd6 >= 0 ? "up" : "n/a",
-           tcp4 >= 0 ? "up" : "n/a", tcp6 >= 0 ? "up" : "n/a", g_cfg.upstream_host[0],
+    listeners_open();
+    printf("        → %s:%d + %d upstream(s) (%s)\n", g_cfg.upstream_host[0],
            g_cfg.upstream_port[0], g_cfg.upstream_count, proto_label);
     if (g_dot_server_ctx)
-        printf("[proxy] DoT (RFC 7858) on :%d  IPv4=%s IPv6=%s  DDR adn=%s\n",
-               g_cfg.dot_server_port, dotfd4 >= 0 ? "up" : "n/a", dotfd6 >= 0 ? "up" : "n/a",
+        printf("[proxy] DoT (RFC 7858) on port %d  DDR adn=%s\n", g_cfg.dot_server_port,
                g_cfg.dot_server_adn);
 
     /* All listeners are bound. Drop root, confine the filesystem, and install the
@@ -4937,183 +5003,46 @@ static void *proxy_run(void *arg) {
     prefetch_start();
     udp_workers_start(g_cfg.udp_workers);
 
+    struct pollfd fds[LISTENERS_MAX];
+    for (int i = 0; i < g_nlisteners; i++) {
+        fds[i].fd = g_listeners[i].fd;
+        fds[i].events = POLLIN;
+        fds[i].revents = 0;
+    }
     uint8_t buf[DNS_BUF];
     for (;;) {
-        fd_set fds;
-        FD_ZERO(&fds);
-        int maxfd = -1;
-        if (fd4 >= 0) {
-            FD_SET(fd4, &fds);
-            if (fd4 > maxfd)
-                maxfd = fd4;
-        }
-        if (fd6 >= 0) {
-            FD_SET(fd6, &fds);
-            if (fd6 > maxfd)
-                maxfd = fd6;
-        }
-        if (tcp4 >= 0) {
-            FD_SET(tcp4, &fds);
-            if (tcp4 > maxfd)
-                maxfd = tcp4;
-        }
-        if (tcp6 >= 0) {
-            FD_SET(tcp6, &fds);
-            if (tcp6 > maxfd)
-                maxfd = tcp6;
-        }
-        if (dotfd4 >= 0) {
-            FD_SET(dotfd4, &fds);
-            if (dotfd4 > maxfd)
-                maxfd = dotfd4;
-        }
-        if (dotfd6 >= 0) {
-            FD_SET(dotfd6, &fds);
-            if (dotfd6 > maxfd)
-                maxfd = dotfd6;
-        }
-        if (maxfd < 0)
-            break;
-        struct timeval tv = {.tv_sec = 30};
-        int r = select(maxfd + 1, &fds, NULL, NULL, &tv);
+        int r = poll(fds, (nfds_t) g_nlisteners, 30000);
         if (r < 0) {
             if (errno == EINTR)
                 continue;
-            perror("select");
+            perror("poll");
             break;
         }
         if (r == 0)
             continue;
-
-        /* IPv4 UDP */
-        if (fd4 >= 0 && FD_ISSET(fd4, &fds)) {
-            struct sockaddr_in src4;
-            socklen_t sl = sizeof(src4);
-            ssize_t n = recvfrom(fd4, buf, sizeof(buf), 0, (struct sockaddr *) &src4, &sl);
+        for (int i = 0; i < g_nlisteners; i++) {
+            const listener_t *l = &g_listeners[i];
+            if (!fds[i].revents)
+                continue;
+            if (l->kind != L_UDP) {
+                stream_serve(l);
+                continue;
+            }
+            struct sockaddr_storage src;
+            socklen_t sl = sizeof(src);
+            ssize_t n = recvfrom(l->fd, buf, sizeof(buf), 0, (struct sockaddr *) &src, &sl);
             if (n > 0)
-                udp_enqueue(fd4, buf, (int) n, (struct sockaddr *) &src4, sl);
-        }
-
-        /* IPv6 UDP */
-        if (fd6 >= 0 && FD_ISSET(fd6, &fds)) {
-            struct sockaddr_in6 src6;
-            socklen_t sl = sizeof(src6);
-            ssize_t n = recvfrom(fd6, buf, sizeof(buf), 0, (struct sockaddr *) &src6, &sl);
-            if (n > 0)
-                udp_enqueue(fd6, buf, (int) n, (struct sockaddr *) &src6, sl);
-        }
-
-        /* IPv4 TCP — spawn thread per connection */
-        if (tcp4 >= 0 && FD_ISSET(tcp4, &fds)) {
-            int cfd = accept(tcp4, NULL, NULL);
-            if (cfd >= 0) {
-                tcp_client_arg_t *ta = malloc(sizeof(*ta));
-                if (!ta) {
-                    close(cfd); /* fail closed: drop the connection */
-                } else {
-                    ta->cfd = cfd;
-                    pthread_t tid;
-                    pthread_attr_t attr;
-                    pthread_attr_init(&attr);
-                    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-                    if (pthread_create(&tid, &attr, tcp_client_thread, ta) != 0) {
-                        close(cfd);
-                        free(ta);
-                    }
-                    pthread_attr_destroy(&attr);
-                }
-            }
-        }
-
-        /* IPv6 TCP — spawn thread per connection */
-        if (tcp6 >= 0 && FD_ISSET(tcp6, &fds)) {
-            int cfd = accept(tcp6, NULL, NULL);
-            if (cfd >= 0) {
-                tcp_client_arg_t *ta = malloc(sizeof(*ta));
-                if (!ta) {
-                    close(cfd); /* fail closed: drop the connection */
-                } else {
-                    ta->cfd = cfd;
-                    pthread_t tid;
-                    pthread_attr_t attr;
-                    pthread_attr_init(&attr);
-                    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-                    if (pthread_create(&tid, &attr, tcp_client_thread, ta) != 0) {
-                        close(cfd);
-                        free(ta);
-                    }
-                    pthread_attr_destroy(&attr);
-                }
-            }
-        }
-
-        /* IPv4 DoT — spawn thread per connection */
-        if (dotfd4 >= 0 && FD_ISSET(dotfd4, &fds)) {
-            int cfd = accept(dotfd4, NULL, NULL);
-            if (cfd >= 0) {
-                tcp_client_arg_t *ta = malloc(sizeof(*ta));
-                if (!ta) {
-                    close(cfd); /* fail closed: drop the connection */
-                } else {
-                    ta->cfd = cfd;
-                    pthread_t tid;
-                    pthread_attr_t attr;
-                    pthread_attr_init(&attr);
-                    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-                    if (pthread_create(&tid, &attr, dot_client_thread, ta) != 0) {
-                        close(cfd);
-                        free(ta);
-                    }
-                    pthread_attr_destroy(&attr);
-                }
-            }
-        }
-
-        /* IPv6 DoT — spawn thread per connection */
-        if (dotfd6 >= 0 && FD_ISSET(dotfd6, &fds)) {
-            int cfd = accept(dotfd6, NULL, NULL);
-            if (cfd >= 0) {
-                tcp_client_arg_t *ta = malloc(sizeof(*ta));
-                if (!ta) {
-                    close(cfd); /* fail closed: drop the connection */
-                } else {
-                    ta->cfd = cfd;
-                    pthread_t tid;
-                    pthread_attr_t attr;
-                    pthread_attr_init(&attr);
-                    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-                    if (pthread_create(&tid, &attr, dot_client_thread, ta) != 0) {
-                        close(cfd);
-                        free(ta);
-                    }
-                    pthread_attr_destroy(&attr);
-                }
-            }
+                udp_enqueue(l->fd, l->relay, buf, (int) n, (struct sockaddr *) &src, sl);
         }
     }
-    if (fd4 >= 0)
-        close(fd4);
-    if (fd6 >= 0)
-        close(fd6);
-    if (tcp4 >= 0)
-        close(tcp4);
-    if (tcp6 >= 0)
-        close(tcp6);
-    if (dotfd4 >= 0)
-        close(dotfd4);
-    if (dotfd6 >= 0)
-        close(dotfd6);
+    for (int i = 0; i < g_nlisteners; i++)
+        close(g_listeners[i].fd);
     return NULL;
 }
 
 /* =========================================================================
  * Configuration loading
  * ======================================================================= */
-static const char *getenv_or(const char *key, const char *def) {
-    const char *v = getenv(key);
-    return v && v[0] ? v : def;
-}
-
 static void config_load_env(void) {
     safe_strcpy(g_cfg.upstream_host[0], getenv_or("UPSTREAM_HOST", "127.0.0.1"),
                 sizeof(g_cfg.upstream_host[0]));

@@ -829,7 +829,8 @@ static void serve(SSL **listeners, const int *fds, int nl) {
     for (;;) {
         long now = now_ms();
         long ms = 60000;
-        struct pollfd pfd[4];
+        /* every listener, the relay's completion queue and the stop signal */
+        struct pollfd pfd[SVC_ADDR_MAX + 2];
         int n = 0;
         for (int i = 0; i < nl; i++) {
             pfd[n].fd = fds[i];
@@ -952,6 +953,24 @@ static void apply_doh3d_sandbox(void) {
     sandbox_apply(&sb);
 }
 
+/* The addresses of config:doh3d_listen / DOH3D_LISTEN: their number, 0 for no
+ * list (the wildcard), -1 if the list is refused or cannot be read. */
+static int listen_list(svc_addr_t *out) {
+    char list[2048] = "";
+    const char *env = getenv("DOH3D_LISTEN");
+    if (!env || !*env) {
+        pthread_mutex_lock(&g_vk_mutex);
+        int rc = vkc_get3(&vk, g_valkey_host, g_valkey_port, g_valkey_pass, "config:doh3d_listen",
+                          list, sizeof(list));
+        pthread_mutex_unlock(&g_vk_mutex);
+        if (rc < 0) {
+            dns_log(LOG_ERR, "[doh3d] config:doh3d_listen cannot be read\n");
+            return -1;
+        }
+    }
+    return svc_listen_load("DOH3D_LISTEN", "config:doh3d_listen", list, out, SVC_ADDR_MAX, dns_log);
+}
+
 static SSL *listener_new(SSL_CTX *ctx, int fd) {
     SSL *l = SSL_new_listener(ctx, 0);
     if (!l || !BIO_socket_nbio(fd, 1) || !SSL_set_fd(l, fd) || !SSL_set_blocking_mode(l, 0) ||
@@ -985,20 +1004,41 @@ int main(void) {
         dns_log(LOG_ERR, "[doh3d] no usable certificate for %s — exiting\n", g_adn);
         return 1;
     }
-    int fds[2], nl = 0;
-    const char *what;
-    int fd4 = quic_bind(AF_INET, g_port, &what);
-    if (fd4 < 0) {
-        dns_log(LOG_ERR, "[doh3d] IPv4 %s failed (:%d/udp): %s\n", what, g_port, strerror(errno));
+    svc_addr_t addrs[SVC_ADDR_MAX];
+    int listed = listen_list(addrs);
+    if (listed < 0)
         return 1;
+    int fds[SVC_ADDR_MAX], nl = 0;
+    char names[SVC_ADDR_MAX][INET6_ADDRSTRLEN];
+    const char *what = "";
+    for (int i = 0; i < listed; i++) {
+        svc_addr_text(&addrs[i], names[nl]);
+        int fd = quic_bind(addrs[i].family, &addrs[i], g_port, &what);
+        if (fd < 0) {
+            dns_log(LOG_ERR, "[doh3d] cannot listen on %s :%d/udp (%s): %s\n", names[nl], g_port,
+                    what, strerror(errno));
+            return 1;
+        }
+        fds[nl++] = fd;
     }
-    fds[nl++] = fd4;
-    int fd6 = quic_bind(AF_INET6, g_port, &what);
-    if (fd6 < 0)
-        dns_log(LOG_WARNING, "[doh3d] IPv6 %s failed (:%d/udp): %s\n", what, g_port,
-                strerror(errno));
-    else
-        fds[nl++] = fd6;
+    if (listed == 0) {
+        int fd4 = quic_bind(AF_INET, NULL, g_port, &what);
+        if (fd4 < 0) {
+            dns_log(LOG_ERR, "[doh3d] IPv4 %s failed (:%d/udp): %s\n", what, g_port,
+                    strerror(errno));
+            return 1;
+        }
+        safe_strcpy(names[nl], "IPv4", sizeof(names[nl]));
+        fds[nl++] = fd4;
+        int fd6 = quic_bind(AF_INET6, NULL, g_port, &what);
+        if (fd6 < 0) {
+            dns_log(LOG_WARNING, "[doh3d] IPv6 %s failed (:%d/udp): %s\n", what, g_port,
+                    strerror(errno));
+        } else {
+            safe_strcpy(names[nl], "IPv6", sizeof(names[nl]));
+            fds[nl++] = fd6;
+        }
+    }
     /* eventfds before the sandbox: eventfd2 is not in its allow-list */
     g_cq = relay_cq_new();
     g_stop_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
@@ -1045,15 +1085,15 @@ int main(void) {
     if (pthread_create(&kt, NULL, keyspace_watch_loop, &kcfg) == 0)
         pthread_detach(kt);
 
-    SSL *listeners[2];
+    SSL *listeners[SVC_ADDR_MAX];
     for (int i = 0; i < nl; i++) {
         listeners[i] = listener_new(ctx, fds[i]);
         if (!listeners[i]) {
             dns_log(LOG_ERR, "[doh3d] listener setup failed\n");
             return 1;
         }
-        dns_log(LOG_NOTICE, "[doh3d] listening on %s :%d/udp (h3), for %s\n", i ? "IPv6" : "IPv4",
-                g_port, g_adn);
+        dns_log(LOG_NOTICE, "[doh3d] listening on %s :%d/udp (h3), for %s\n", names[i], g_port,
+                g_adn);
     }
     serve(listeners, fds, nl);
     for (int i = 0; i < nl; i++)

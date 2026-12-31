@@ -520,11 +520,29 @@ static void *doq_conn_thread(void *arg) {
  * thread only serves it. Returns the socket or -1. */
 static int doq_bind(int family) {
     const char *what;
-    int fd = quic_bind(family, g_doq_port, &what);
+    int fd = quic_bind(family, NULL, g_doq_port, &what);
     if (fd < 0)
         dns_log(family == AF_INET6 ? LOG_WARNING : LOG_ERR, "[DoQ] %s %s failed (:%d/udp): %s\n",
                 family == AF_INET6 ? "IPv6" : "IPv4", what, g_doq_port, strerror(errno));
     return fd;
+}
+
+/* The addresses of config:doqd_listen / DOQD_LISTEN: their number, 0 for no
+ * list (the wildcard), -1 if the list is refused or cannot be read. */
+static int doq_listen_list(svc_addr_t *out) {
+    char list[2048] = "";
+    const char *env = getenv("DOQD_LISTEN");
+    if (!env || !*env) {
+        pthread_mutex_lock(&g_vk_mutex);
+        int rc = vkc_get3(&vk, g_valkey_host, g_valkey_port, g_valkey_pass, "config:doqd_listen",
+                          list, sizeof(list));
+        pthread_mutex_unlock(&g_vk_mutex);
+        if (rc < 0) {
+            dns_log(LOG_ERR, "[DoQ] config:doqd_listen cannot be read\n");
+            return -1;
+        }
+    }
+    return svc_listen_load("DOQD_LISTEN", "config:doqd_listen", list, out, SVC_ADDR_MAX, dns_log);
 }
 
 static void *doq_listen_thread(void *arg) {
@@ -675,13 +693,39 @@ int main(int argc, char **argv) {
     }
     dns_log(LOG_NOTICE, "[doqd] Starting: DoQ :%d/udp, dnsd at 127.0.0.1:%d\n", g_doq_port,
             g_dns_port);
-    int doq_fd = doq_bind(AF_INET);
-    if (doq_fd < 0)
+    /* one socket, and one listener thread, for each address */
+    svc_addr_t list[SVC_ADDR_MAX];
+    int listed = doq_listen_list(list);
+    if (listed < 0)
         return 1;
-    int doq_fd6 = doq_bind(AF_INET6); /* optional, as in dnsd */
+    int fds[SVC_ADDR_MAX];
+    int nfds = 0;
+    for (int i = 0; i < listed; i++) {
+        const char *what = "";
+        char text[INET6_ADDRSTRLEN];
+        svc_addr_text(&list[i], text);
+        int fd = quic_bind(list[i].family, &list[i], g_doq_port, &what);
+        if (fd < 0) {
+            dns_log(LOG_ERR, "[DoQ] cannot listen on %s :%d/udp (%s): %s\n", text, g_doq_port, what,
+                    strerror(errno));
+            return 1;
+        }
+        dns_log(LOG_NOTICE, "[doqd] listening on %s :%d/udp\n", text, g_doq_port);
+        fds[nfds++] = fd;
+    }
+    if (listed == 0) {
+        int fd4 = doq_bind(AF_INET);
+        if (fd4 < 0)
+            return 1;
+        fds[nfds++] = fd4;
+        int fd6 = doq_bind(AF_INET6); /* optional, as in dnsd */
+        if (fd6 >= 0)
+            fds[nfds++] = fd6;
+    }
     /* Every thread starts after this, so all of them run confined. */
     apply_doqd_sandbox();
-    pthread_t kt, lt, lt6;
+    pthread_t kt;
+    pthread_t threads[SVC_ADDR_MAX];
     static keyspace_watch_config_t kcfg;
     memset(&kcfg, 0, sizeof(kcfg));
     kcfg.host = g_valkey_host;
@@ -702,15 +746,18 @@ int main(int argc, char **argv) {
     kcfg.tag = "doqd";
     if (pthread_create(&kt, NULL, keyspace_watch_loop, &kcfg) == 0)
         pthread_detach(kt);
-    if (pthread_create(&lt, NULL, doq_listen_thread, (void *) (intptr_t) doq_fd) != 0) {
-        dns_log(LOG_ERR, "[DoQ] failed to start listener thread\n");
-        return 1;
+    int started = 0;
+    for (int i = 0; i < nfds; i++) {
+        if (pthread_create(&threads[started], NULL, doq_listen_thread,
+                           (void *) (intptr_t) fds[i]) == 0) {
+            started++;
+        } else if (i == 0 || listed > 0) {
+            dns_log(LOG_ERR, "[DoQ] failed to start listener thread\n");
+            return 1;
+        }
     }
-    int have6 = doq_fd6 >= 0 &&
-                pthread_create(&lt6, NULL, doq_listen_thread, (void *) (intptr_t) doq_fd6) == 0;
-    pthread_join(lt, NULL);
-    if (have6)
-        pthread_join(lt6, NULL);
+    for (int i = 0; i < started; i++)
+        pthread_join(threads[i], NULL);
     return 0;
 }
 #endif /* UNIT_TEST */

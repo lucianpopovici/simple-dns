@@ -514,8 +514,8 @@ jobs:
         # root for the namespaces; the test starts a Valkey of its own in them.
         # Built first, so that nothing in the tree is made by root.
         run: |
-          make debug apid_debug OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
-          sudo env CHECK_STRICT=1 PYTHONDONTWRITEBYTECODE=1 make check-listen-dnsd OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+          make debug apid_debug resolverd_debug OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+          sudo env CHECK_STRICT=1 PYTHONDONTWRITEBYTECODE=1 make check-listen-dnsd check-listen-front OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
       - name: Response policy enforced by dnsd (denial proofs validated)
         if: ${{ !cancelled() }}
@@ -849,6 +849,18 @@ jobs:
         run: |
           make doh3d EXTRA_WARN=-Werror OSSL_INC=$PREFIX/include OSSL_LIB=$PREFIX/lib
           make check-doh3 CHECK_STRICT=1 OSSL_INC=$PREFIX/include OSSL_LIB=$PREFIX/lib
+
+      - name: Listen addresses of resolverd, doqd and doh3d (CLAUDE-anycast.md)
+        if: ${{ !cancelled() }}
+        env:
+          PKG_CONFIG_PATH: ${{ runner.temp }}/nghttp3/lib/pkgconfig
+        run: |
+          # the test starts a Valkey of its own in its network namespace;
+          # masked first, so that the package's service leaves the port alone
+          sudo systemctl mask redis-server.service
+          sudo apt-get install -y redis-server
+          make debug resolverd_debug doqd_debug doh3d_debug OSSL_INC=$PREFIX/include OSSL_LIB=$PREFIX/lib
+          sudo env "PATH=$PATH" CHECK_STRICT=1 PYTHONDONTWRITEBYTECODE=1 make check-listen-front OSSL_INC=$PREFIX/include OSSL_LIB=$PREFIX/lib
 
       - name: Fuzz smoke (doh3d request rules)
         if: ${{ !cancelled() }}
