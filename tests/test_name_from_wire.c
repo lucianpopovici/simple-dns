@@ -436,6 +436,34 @@ int main(void) {
               "keyset: no more keys than it holds");
     }
 
+    {
+        /* dns_dsset_parse: a DS answer of a parent */
+        uint8_t m[] = {0,    1,    0x84, 0,  0,    1,   0, 1, 0, 0,  0, 0, /* header */
+                       1,    'z',  0,    0,  43,   0,   1,                 /* question */
+                       0xC0, 12,   0,    43, 0,    1,   0, 0, 0, 60, 0, 6,
+                       0x12, 0x34, 13,   2,  0xAB, 0xCD};
+        dns_dsset_t ds;
+        check(dns_dsset_parse(m, sizeof(m), "Z", &ds) == 0 && ds.n == 1 && ds.ttl == 60 &&
+                  ds.ds[0].tag == 0x1234 && ds.ds[0].alg == 13 && ds.ds[0].type == 2 &&
+                  ds.ds[0].len == 2 && ds.ds[0].digest[1] == 0xCD,
+              "ds: the parent's DS");
+        int bad = 0;
+        for (int n = -1; n < (int) sizeof(m); n++)
+            bad += dns_dsset_parse(m, n, "z", &ds) != -1;
+        check(bad == 0, "ds: an answer cut off anywhere");
+        check(dns_dsset_parse(m, sizeof(m), "y", &ds) == -1, "ds: not for another zone");
+        m[2] = 0x80;
+        check(dns_dsset_parse(m, sizeof(m), "z", &ds) == -1, "ds: not from a referral");
+        m[2] = 0x86;
+        check(dns_dsset_parse(m, sizeof(m), "z", &ds) == -1, "ds: not when truncated");
+        m[2] = 0x84;
+        m[3] = 2;
+        check(dns_dsset_parse(m, sizeof(m), "z", &ds) == -1, "ds: not with SERVFAIL");
+        m[3] = 3;
+        m[7] = 0;
+        check(dns_dsset_parse(m, 19, "z", &ds) == 0 && ds.n == 0, "ds: no such name is no DS");
+    }
+
     printf("%s\n", g_fail ? "FAILURES" : "ALL TESTS PASSED");
     return g_fail;
 }

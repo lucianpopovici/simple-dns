@@ -1,0 +1,9 @@
+[Unit]
+Description=Check the DS records of the zones of simple-dns every 10 minutes
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=10min
+
+[Install]
+WantedBy=timers.target

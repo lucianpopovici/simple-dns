@@ -3416,6 +3416,47 @@ int dns_served_keys(const char *ip, int port, const char *zone, dns_keyset_t *ks
     return rc;
 }
 
+int dns_dsset_parse(const uint8_t *msg, int n, const char *zone, dns_dsset_t *out) {
+    char name[256];
+    memset(out, 0, sizeof(*out));
+    int rcode = n < 12 ? -1 : msg[3] & 15;
+    /* no such name, or no such type: no DS. A referral (no AA) says nothing */
+    if ((rcode != 0 && rcode != 3) || (msg[2] & 0x86) != 0x84 || get16(msg, 4) != 1)
+        return -1;
+    int off = name_from_wire(msg, n, 12, name, sizeof(name));
+    if (off < 0 || off + 4 > n || strcasecmp(name, zone) != 0 || get16(msg, off) != 43)
+        return -1;
+    off += 4;
+    for (int k = get16(msg, 6); k > 0; k--) {
+        if ((off = name_from_wire(msg, n, off, name, sizeof(name))) < 0 || off + 10 > n ||
+            off + 10 + get16(msg, off + 8) > n)
+            return -1;
+        const uint8_t *rd = msg + off + 10;
+        int len = get16(msg, off + 8);
+        if (get16(msg, off) == 43) {
+            if (strcasecmp(name, zone) != 0 || len < 5 || len - 4 > DS_DIGEST_MAX ||
+                out->n == DSSET_MAX)
+                return -1;
+            uint32_t ttl = (uint32_t) get16(msg, off + 4) << 16 | get16(msg, off + 6);
+            out->ttl = ttl > out->ttl ? ttl : out->ttl;
+            out->ds[out->n].tag = get16(rd, 0);
+            out->ds[out->n].alg = rd[2];
+            out->ds[out->n].type = rd[3];
+            out->ds[out->n].len = len - 4;
+            memcpy(out->ds[out->n++].digest, rd + 4, (size_t) (len - 4));
+        }
+        off += 10 + len;
+    }
+    return 0;
+}
+
+int dns_served_ds(const char *ip, int port, const char *zone, dns_dsset_t *out) {
+    uint8_t *msg = malloc(65535);
+    int rc = msg ? dns_dsset_parse(msg, tcp_ask(ip, port, zone, 43, msg, 65535), zone, out) : -1;
+    free(msg);
+    return rc;
+}
+
 int dns_keyset_same(const dns_keyset_t *want, const dns_keyset_t *got) {
     if (want->nkey != got->nkey)
         return 0;

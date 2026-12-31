@@ -83,8 +83,10 @@ class Valkey:
         self("FLUSHALL")
         self("ACL", "SETUSER", "default", "reset", "on", "nopass", "allkeys", "allchannels",
              "+@all")
-        cfg = dict(zone_name=A, dot_port=DOT, metrics_port=METRICS, rrl_enabled=0,
-                   axfr_allow="127.0.0.1", rollover_tick_secs=1, **config)
+        # no parent here: KSK rollovers go by time (test_ksk_ds.py has one)
+        cfg = dict(dict(ksk_wait_ds=0), zone_name=A, dot_port=DOT, metrics_port=METRICS, rrl_enabled=0,
+                   axfr_allow="127.0.0.1", rollover_tick_secs=1)
+        cfg.update(config)
         for k, v in cfg.items():
             self("SET", "config:" + k, v)
         # A is the primary zone (config:zone_name); a zone_table entry as well would

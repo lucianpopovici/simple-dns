@@ -635,6 +635,7 @@ HTTP front-ends. Define and enforce this.
 | `schema:version` | dnsd (seeds on absent; raises an older minor) | dnsd, mdnsd, resolverd, certd, apid, doqd, eppd | ADR-003 schema-version contract (`major.minor`) |
 | `store:id` | dnsd (once, `SETNX`) | dnsd, eppd, apid, certd | 128 random bits, hex. Tells an emptied or another Valkey from an empty zone (CSA-KEY-002). Never deleted; part of every backup and restored **last** |
 | `backup:wanted` | dnsd (new private key stored) | `tools/dns-backup` (deletes it) | `take --if-wanted` runs only if it exists |
+| `parent_ds:<zone>` | `dns-secret ds-check` | dnsd | `checked\|unchanged since\|TTL\|on every server\|on any server`: the DS at the parent. A KSK rollover waits for it (CSA-KEY-004). Not restored |
 | `backup:last` | `tools/dns-backup` | dnsd (`/metrics`), dashboard | `<epoch>\|<bytes>` of the last good backup. Not restored |
 | `store:restoring` | `tools/dns-backup` | dnsd | A restore has not finished: dnsd does not start |
 | `zidx:*` | dnsd (from zone:/ddns:/srp: keyspace events; reconciled on reconnect) | dnsd | Zone name index (schema 1.1): empty non-terminals answered NODATA (RFC 8020), wildcard never applied to an existing name (RFC 4592). Other writers do **not** maintain it — dnsd derives it from their writes |
@@ -767,7 +768,9 @@ The Valkey bus is a **versioned contract**, not an ad-hoc set of strings
   the DS to publish — {old,new} in the `double` phase, {new} in `retire` — so the
   parent's DS always matches a KSK that signed the published DNSKEY. State in
   `dnssec:<zone>:ksk_{created,rollover,next,ed25519_next,rollover_seen}`; knobs in
-  `config:[zone:<zone>:]{ksk_validity,ksk_publish_hold,ksk_commit_hold,ksk_rollover_request}`.
+  `config:[zone:<zone>:]{ksk_validity,ksk_publish_hold,ksk_commit_hold,ksk_wait_ds,ksk_rollover_request}`.
+  **Each phase waits for the parent's DS** (`ksk_parent_ready`, fed by `dns-secret
+  ds-check`); CDS and CDNSKEY are signed by the KSKs, never the ZSK. `make check-ksk-ds`.
   CDS/CDNSKEY carry DS-format rdata over the KSK (identical to the DS answer by
   construction), guarded by `make check-cds`; KSK no-gap KAT in
   `tests/test_rollover.c`.

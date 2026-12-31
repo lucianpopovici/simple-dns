@@ -1,5 +1,6 @@
 /* fuzz/fuzz_keys.c — libFuzzer over dns_keyset_add(), the parser of dns_served_keys():
- * it reads the DNSKEY and SOA answers of a secondary, which is not trusted.
+ * it reads the DNSKEY and SOA answers of a secondary, which is not trusted; and over
+ * dns_dsset_parse(), for the DS answers of a parent.
  *
  *     make fuzz-keys
  */
@@ -21,6 +22,12 @@ static void answers(const uint8_t *msg, int n) {
         assert(ks.len[i] >= 0 && ks.len[i] <= (int) sizeof(ks.key[0]));
     same = ks;
     dns_keyset_same(&ks, &same);
+    dns_dsset_t ds;
+    rc = dns_dsset_parse(msg, n, "a", &ds);
+    assert(rc == 0 || rc == -1);
+    assert(ds.n >= 0 && ds.n <= DSSET_MAX);
+    for (int i = 0; i < ds.n; i++)
+        assert(ds.ds[i].len > 0 && ds.ds[i].len <= DS_DIGEST_MAX);
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {

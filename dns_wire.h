@@ -925,4 +925,23 @@ int dns_keyset_add(const uint8_t *msg, int n, uint16_t qtype, dns_keyset_t *ks);
  * but others sign. */
 int dns_keyset_same(const dns_keyset_t *want, const dns_keyset_t *got);
 
+#define DSSET_MAX 16
+#define DS_DIGEST_MAX 64
+typedef struct {
+    int n;
+    uint32_t ttl; /* the longest */
+    struct {
+        uint16_t tag;
+        uint8_t alg, type; /* of the digest */
+        int len;
+        uint8_t digest[DS_DIGEST_MAX];
+    } ds[DSSET_MAX];
+} dns_dsset_t;
+
+/* Asks a server of the parent zone (numeric address) over TCP for the DS of `zone`. 0 with
+ * the set, empty if there is none, or -1 if it gives no authoritative answer. */
+int dns_served_ds(const char *ip, int port, const char *zone, dns_dsset_t *out);
+/* The parser of dns_served_ds(), for `n` bytes from a server that is not trusted. */
+int dns_dsset_parse(const uint8_t *msg, int n, const char *zone, dns_dsset_t *out);
+
 #endif /* DNS_WIRE_H */
