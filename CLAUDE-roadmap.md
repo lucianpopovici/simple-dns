@@ -622,8 +622,8 @@ Specs: `CLAUDE-views.md`, `CLAUDE-ksk-hsm.md`. Behind the security-sensitive cha
 
 | Step | Work | Spec | Needs |
 |-----:|------|------|-------|
-| 1 | CDS and CDNSKEY signed by the KSK (CSA-DNSSEC-003) | ksk-hsm Fix 1 | — |
-| 2 | A KSK rollover waits for the parent's DS (CSA-KEY-004) | ksk-hsm Fix 2 | 1 |
+| 1 | **Done** — CDS and CDNSKEY signed by the KSK (CSA-DNSSEC-003) | ksk-hsm Fix 1 | — |
+| 2 | **Done** — A KSK rollover waits for the parent's DS (CSA-KEY-004) | ksk-hsm Fix 2 | 1 |
 | 3 | View zones, and answers from them | views Add 1 | — |
 | 4 | `view` in a policy | views Add 2 | 3 |
 | 5 | Writing records into a view | views Add 3 | 3 |

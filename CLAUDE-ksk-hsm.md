@@ -1,13 +1,13 @@
 # KSK in an HSM (ADR-006, `CLAUDE-key-custody.md` Add 6)
 
 Spec for keeping a zone's KSK in a PKCS#11 device. Anchors are against `main` @ `5ab1194`
-(2026-12-30). **Status: H1–H5 decided by the owner 2026-12-31; P1–P3 are proposals.
-Nothing is built. Fixes 1 and 2 are live bugs that need no HSM: release them first.**
+(2026-12-30). **Status: H1–H5 and P1–P3 decided by the owner 2026-12-31. Fixes 1
+and 2, live bugs that need no HSM, are done; Adds 1–4 are not started.**
 
 | Item | Feature | Component | Status |
 |-----:|---------|-----------|--------|
-| Fix 1 | CDS and CDNSKEY signed by the KSK (CSA-DNSSEC-003) | dnsd | Specced |
-| Fix 2 | A KSK rollover waits for the parent's DS (CSA-KEY-004) | dnsd, tools | Specced |
+| Fix 1 | CDS and CDNSKEY signed by the KSK (CSA-DNSSEC-003) | dnsd | **Done** 2026-12-31 (`make check-ksk-ds`) |
+| Fix 2 | A KSK rollover waits for the parent's DS (CSA-KEY-004) | dnsd, tools | **Done** 2026-12-31 (`make check-ksk-ds`) |
 | Add 1 | Stored signatures over DNSKEY, CDS, CDNSKEY | dnsd, libsecret | Specced |
 | Add 2 | `tools/ksk-signer` | tools (PKCS#11) | Specced |
 | Add 3 | Rollover to and between HSM keys | dnsd, tools | Specced |
@@ -36,7 +36,7 @@ are needed before the stored signatures end (7 to 14 days).
   for such a zone (`ksk_validity` is ignored, and logged).
 - **H5** — PKCS#11, tested with SoftHSM. No real device has been tried.
 
-## Proposals
+## How (accepted 2026-12-31)
 
 ### P1 — the HSM must hold both keys, P-256 and Ed25519
 
@@ -88,13 +88,23 @@ request or `ksk_validity`, are affected.
 
 - `dns-secret ds-check`, from a timer (outside the sandbox of `dnsd`), asks every name
   server of the parent for the DS and stores the key tags, digests and the time in
-  `dnssec:<zone>:ds_seen`.
+  `dnssec:<zone>:ds_seen` (see below).
 - `double` → `retire` only when all of them have a DS for each new KSK, plus the DS's TTL.
   `retire` → finish only when none has the old one, plus its TTL. The holds stay as minimum.
 - A result older than an hour does not count. No DS at all, for either key: there is no
   chain to break, and the holds alone decide.
 - `config:zone:<z>:ksk_wait_ds = 0` goes back to time alone. While waiting: a log line, a
-  metric and a note on the dashboard.
+  metric.
+
+**As implemented:**
+
+- The result is in `parent_ds:<zone>`, not under `dnssec:`: a write there makes `dnsd` load
+  its keys again. It is not restored from a backup.
+- `double` → `retire` needs no TTL: the old KSK still signs in `retire`.
+- One new DS on every server is enough, not one per algorithm: some parents take only one.
+- One server of the parent without an answer means no result, so the rollover waits.
+- The parent is found with the resolver of the host, or named in `config:parent_servers`.
+- Nothing on the dashboard yet.
 
 **Do NOT** ask one server only, or a resolver: old and new DS are seen side by side.
 
@@ -163,8 +173,7 @@ its own user. It is not a daemon.
 
 ## Test
 
-- `make check-cds-signer` (Fix 1), `make check-ksk-ds` (Fix 2, with a parent zone in a
-  second `dnsd`).
+- `make check-ksk-ds` (Fixes 1 and 2, with two servers of a parent and `dnssec-cds`).
 - `make check-ksk-hsm` with SoftHSM: software to HSM, a ZSK rollover, HSM to HSM, each
   validated all the way under queries. HSM away: nothing changes, and the rollover waits.
   Clock moved past renewal and past the end. A forged, an altered and an old request are

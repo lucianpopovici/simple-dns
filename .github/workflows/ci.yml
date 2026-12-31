@@ -703,6 +703,12 @@ jobs:
         if: ${{ !cancelled() }}
         run: make check-dr CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
+      - name: KSK rollover against a parent (CLAUDE-ksk-hsm.md Fixes 1 and 2)
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get install -y bind9-utils
+          make check-ksk-ds CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
       - name: ENUM in a zone of its own
         if: ${{ !cancelled() }}
         run: make check-enum-zone CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB

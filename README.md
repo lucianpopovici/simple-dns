@@ -485,7 +485,9 @@ The full schema is in the `dns_server.c` header comment; the most-edited keys:
 | `config:roll_wait_peers` (or `config:zone:<zone>:roll_wait_peers`) | `1` (default): a rollover goes on only when every NOTIFY target has the same DNSSEC keys. `0` = do not look. |
 | `config:ksk_validity` (or `config:zone:<zone>:ksk_validity`) | KSK lifetime in seconds; `dnsd` auto-starts a Double-Signature KSK rollover (RFC 6781 §4.1.2) when the active KSK is older. `0`/unset = no automatic rollover. |
 | `config:zone:<zone>:ksk_rollover_request` | Manual trigger to start a KSK rollover for that zone now (edge-triggered). Not started while a ZSK rollover is mid-flight. |
-| `config:ksk_publish_hold` / `config:ksk_commit_hold` | KSK hold times (seconds, defaults 3600; per-zone overridable). `ksk_publish_hold` covers the parent publishing DS(new) + propagation (advance early once you've confirmed the parent has DS(new)); `ksk_commit_hold` covers the old DS expiring from caches. |
+| `config:ksk_publish_hold` / `config:ksk_commit_hold` | How long the two phases of a KSK rollover last at least (seconds, defaults 3600; per-zone overridable). They also wait for the parent's DS: see "KSK rollovers and the parent" |
+| `config:ksk_wait_ds` (or `config:zone:<zone>:ksk_wait_ds`) | `1` (default): each phase of a KSK rollover waits until the parent has changed the DS. `0`: time alone decides; if the parent is late, the zone is bogus |
+| `config:parent_servers` (or `config:zone:<zone>:parent_servers`) | `HOST[:PORT] ...`: where `dns-secret ds-check` asks for the DS. Unset: the name servers of the parent, found through the resolver of the host |
 | `config:metrics_port` | `dnsd` localhost metrics/health port (default 8054). |
 | `config:privdrop_user` / `config:privdrop_group` | Unprivileged account `dnsd` drops to after binding sockets (env `DNS_USER` / `DNS_GROUP` override; default user `nobody`). Only acts when started as root; fail-closed if the drop cannot complete. |
 | `config:seccomp_mode` | `dnsd` syscall sandbox (env `DNS_SECCOMP` overrides): `enforce` (default — non-whitelisted syscalls return `EPERM`), `audit` (they are logged but permitted — use to re-validate the whitelist after a toolchain/libc/kernel change or unusual config), or `off`. Requires a build with libseccomp (`-DHAVE_SECCOMP`). Implemented by the shared `libsandbox` (`sandbox.{c,h}`); `resolverd` uses the same filter via `config:resolverd_seccomp_mode`. |
@@ -641,6 +643,25 @@ A rollover waits until every NOTIFY target publishes the same keys and signs wit
 ones; each phase then lasts its full time. While it waits, `dnsd` logs which server is
 behind, and `/metrics` has `dns_rollover_waiting_servers`. If a NOTIFY target is not a
 server of the zone, or never signs, set `config:zone:<zone>:roll_wait_peers` to `0`.
+
+### KSK rollovers and the parent
+
+A KSK rollover needs the parent zone: it must publish the DS of the new key, and later
+remove the old one. `dnsd` announces both in CDS and CDNSKEY, signed by the KSKs. If your
+parent does not read them, change the DS there by hand (`dig CDS <zone>` shows what it has
+to be). **The rollover waits for it, as long as it takes.**
+
+`dnsd` learns what the parent has from `dns-secret ds-check`, on the primary, every ten
+minutes. Without it, no KSK rollover goes on:
+
+1. Copy `tools/dns-secret` to `/usr/local/bin` and `tools/systemd/dns-ds-check.*` to
+   `/etc/systemd/system`.
+2. Put `DNS_VALKEY_HOST` and `DNS_VALKEY_PASSWORD` in `/etc/simple-dns/ds-check.env`, mode
+   0600, and enable `dns-ds-check.timer`. It needs no key file.
+
+It asks every server of the parent, over TCP; one that does not answer holds the rollover
+up. `dnsd` logs once an hour what it waits for, and `/metrics` has
+`dns_ksk_rollover_waiting_for_ds`. A zone without any DS at the parent does not wait.
 
 ### Certificates
 

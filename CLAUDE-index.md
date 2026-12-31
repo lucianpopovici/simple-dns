@@ -54,7 +54,7 @@ reference-only RFCs. Keep this in sync when adding or promoting items.
 | `CLAUDE-key-custody.md` | libsecret (new), all daemons, tools, dashboard | ADR-006: two key-handling fixes (CSA-KEY-001, CSA-CONC-003), then private keys and shared secrets encrypted in Valkey — **fixes and Adds 1–5 done (2026-12-29); Add 6 (HSM) deferred** |
 | `CLAUDE-ha-dr.md` | dnsd, libdnswire, eppd, apid, certd, tools | ADR-007: three fixes (CSA-DATA-001, CSA-KEY-002, CSA-PROTO-007), **done 2026-12-29**, durability, backup and restore, serials, key copy, runbook (Adds 1–4, 6), **done 2026-12-30**. D1–D6 accepted 2026-12-30. Sentinel (Add 5) **done 2026-12-30** |
 | `CLAUDE-views.md` | dnsd, libpolicy, apid, dashboard | Split-horizon views, Adds 1–4 — **specced 2026-12-31**, not started |
-| `CLAUDE-ksk-hsm.md` | dnsd, tools, dashboard | KSK in an HSM (PKCS#11), and two live bugs in KSK rollovers (CSA-DNSSEC-003, CSA-KEY-004) — **specced 2026-12-31**, not started |
+| `CLAUDE-ksk-hsm.md` | dnsd, tools, dashboard | KSK in an HSM (PKCS#11), and two bugs in KSK rollovers (CSA-DNSSEC-003, CSA-KEY-004), **fixed 2026-12-31**. Adds 1–4, the HSM, specced, not started |
 | `SECURITY_AUDIT.md` | all | Finding ledger (stable `CSA-*` IDs); last full audit 2026-11-15 @ `b0a6b32`; all findings are fixed, the last ones 2026-12-29 |
 | `CLAUDE-index.md` | (this file) | The map |
 

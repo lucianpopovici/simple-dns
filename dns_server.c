@@ -325,10 +325,12 @@
  *                              Incoming KSK set, present only during a rollover
  *   dnssec:<zone>:ksk_rollover_seen              Last manual-trigger value acted on (edge-trigger)
  *   config:[zone:<zone>:]ksk_validity            KSK lifetime (s); 0/unset = no auto-roll
- *   config:[zone:<zone>:]ksk_publish_hold        Double-phase hold (s, default 3600; parent adds
- * DS) config:[zone:<zone>:]ksk_commit_hold         Retire-phase hold (s, default 3600; old DS
- * expires) config:zone:<zone>:ksk_rollover_request      Manual trigger (set a fresh value to roll
- * now)
+ *   config:[zone:<zone>:]ksk_publish_hold        Double-phase hold, at least (s, default 3600)
+ *   config:[zone:<zone>:]ksk_commit_hold         Retire-phase hold, at least (s, default 3600)
+ *   config:[zone:<zone>:]ksk_wait_ds             1 (default): each phase also waits until the
+ *                              parent has changed its DS; 0: time alone
+ *   parent_ds:<zone>           The parent's DS, as dns-secret ds-check saw it
+ *   config:zone:<zone>:ksk_rollover_request      Manual trigger (set a fresh value to roll now)
  *
  * Catalog zones schema (RFC 9432; dnsd CONSUMES, the control plane WRITES):
  *   A catalog is an ordinary zone (it has zone_table:<cat>) carrying:
@@ -523,6 +525,8 @@ typedef struct {
         time_t told;          /* when it was logged last */
     } peers[2];               /* ZSK, KSK */
     atomic_int peers_waiting; /* how many do not, for /metrics */
+    atomic_int ds_waiting;    /* the KROLL_ phase that waits for the parent, or 0 */
+    time_t ds_told;           /* when that was logged last */
     atomic_int serial_behind; /* the counter in Valkey went back: serial_repair() */
     /* 1<<32 | the serial that the secondaries were last notified of; 0 = none yet */
     _Atomic uint64_t notify_serial;
@@ -5415,12 +5419,11 @@ static void rollover_finish(zone_entry_t *z) {
  *
  * double:  DNSKEY = {ZSK.., old KSK, new KSK}, the DNSKEY RRset signed by BOTH
  *          KSKs; CDS/CDNSKEY advertises {old, new} so the parent publishes both
- *          DS. Held (ksk_publish_hold) long enough for the parent to add DS(new)
- *          and for it to propagate; an operator who has confirmed the parent has
- *          DS(new) can advance immediately via the manual request.
+ *          DS. Lasts ksk_publish_hold at least, and until every server of the
+ *          parent has a DS for the new KSK (ksk_parent_ready).
  * retire:  same double-signed DNSKEY, but CDS/CDNSKEY now advertises {new} only,
- *          telling the parent to drop DS(old). Held (ksk_commit_hold) until
- *          DS(old) has expired from caches.
+ *          telling the parent to drop DS(old). Lasts ksk_commit_hold at least, and
+ *          until the parent has done so and DS(old) has expired from caches.
  * finish:  promote new KSK -> current, drop the old one; rollover over.
  * Both KSKs sign the DNSKEY RRset throughout, so whichever DS the parent serves
  * (old, new, or both) always points at a KSK that signed it — no validation gap.
@@ -5689,6 +5692,106 @@ static int roll_may_go_on(zone_entry_t *z, int is_ksk, int phase, time_t since, 
     return now - since >= hold;
 }
 
+#define PARENT_DS_MAX_AGE 3600
+
+/* Is one of the DS in `list` ("tag/alg/digesttype/hex,...") for this KSK? A digest that
+ * cannot be computed here counts only if `unsure` is set. */
+static int ds_list_has(const char *list, const char *zone, EVP_PKEY *key, int alg, int unsure) {
+    uint8_t in[256 + 68], md[EVP_MAX_MD_SIZE];
+    int nl = key ? name_to_wire(zone, in, 256) : -1;
+    if (nl < 0)
+        return 0;
+    for (int i = 0; i < nl; i++) /* no label length is a capital letter */
+        in[i] = (uint8_t) tolower(in[i]);
+    int kl = dnskey_rdata_for(key, alg, 1, in + nl, 68);
+    if (kl < 0)
+        return 0;
+    unsigned tag = keytag(in + nl, kl);
+    while (*list) {
+        unsigned t = 0, a = 0, d = 0;
+        int at = 0;
+        size_t len = strcspn(list, ",");
+        if (sscanf(list, "%u/%u/%u/%n", &t, &a, &d, &at) == 3 && at && t == tag &&
+            a == (unsigned) alg) {
+            const EVP_MD *h = d == 1   ? EVP_sha1()
+                              : d == 2 ? EVP_sha256()
+                              : d == 4 ? EVP_sha384()
+                                       : NULL;
+            unsigned ml = 0;
+            char hex[2 * EVP_MAX_MD_SIZE + 1] = "";
+            if (h && EVP_Digest(in, (size_t) (nl + kl), md, &ml, h, NULL) == 1) {
+                for (unsigned i = 0; i < ml; i++)
+                    snprintf(hex + 2 * i, 3, "%02x", md[i]);
+                if (len - (size_t) at == 2 * (size_t) ml &&
+                    strncmp(list + at, hex, 2 * (size_t) ml) == 0)
+                    return 1;
+            } else if (unsure) {
+                return 1;
+            }
+        }
+        list += len + (list[len] == ',');
+    }
+    return 0;
+}
+
+/* Has the parent done its part, so that the KSK rollover of `z` may leave its phase
+ * (CSA-KEY-004)? Double: every server of the parent has a DS for a new KSK. Retire: and
+ * none has one for an old KSK, for as long as a resolver can still know it. If the parent
+ * has no DS at all, there is no chain to break. `dns-secret ds-check` writes what it sees
+ * to parent_ds:<zone>, "checked|unchanged since|TTL|on all servers|on any server".
+ * config:zone:<z>:ksk_wait_ds = 0 switches this off. */
+static int ksk_parent_ready(zone_entry_t *z, int phase, time_t since, long hold) {
+    char k[300], v[8192] = "", *f[5] = {0}, *p = v;
+    const char *why = NULL;
+    time_t now = time(NULL);
+    if (roll_cfg(z->name, "ksk_wait_ds", 1) == 0) {
+        atomic_store(&z->ds_waiting, 0);
+        return 1;
+    }
+    snprintf(k, sizeof(k), "parent_ds:%.255s", z->name);
+    int rc = vk_get3(k, v, sizeof(v)), n = 0;
+    while (n < 5 && p) {
+        f[n++] = p;
+        if ((p = strchr(p, '|')))
+            *p++ = 0;
+    }
+    long long checked = atoll(f[0]);
+    if (rc <= 0 || n != 5 || checked > now + 300 || now - checked > PARENT_DS_MAX_AGE) {
+        why = "nobody has looked at its DS in the last hour: run dns-secret ds-check from a "
+              "timer (README)";
+    } else if (f[4][0]) {
+        zone_keys_t *zk = zone_keys_get(z);
+        const struct {
+            EVP_PKEY *old, *new;
+            int alg;
+        } pair[2] = {{zk->ksk, zk->ksk_next, DNS_ALG_ECDSAP256SHA256},
+                     {zk->ksk_ed, zk->ksk_ed_next, DNS_ALG_ED25519}};
+        int has_new = 0, has_old = 0;
+        for (int i = 0; i < 2; i++) {
+            has_new |= ds_list_has(f[3], z->name, pair[i].new, pair[i].alg, 0);
+            has_old |= ds_list_has(f[4], z->name, pair[i].old, pair[i].alg, 1);
+        }
+        zone_keys_put(zk);
+        if (!has_new)
+            why = "not every server of the parent has a DS for the new key";
+        else if (phase == KROLL_RETIRE && has_old)
+            why = "the parent still has the DS of the old key";
+        else if (phase == KROLL_RETIRE && now - atoll(f[1]) <= atoll(f[2]))
+            why = "resolvers may still have the DS of the old key";
+    }
+    if (atomic_load(&z->ds_waiting) != phase)
+        z->ds_told = 0;
+    atomic_store(&z->ds_waiting, why ? phase : 0);
+    if (why && now - since >= hold && now - z->ds_told >= 3600) {
+        dns_log(LOG_WARNING,
+                "[Rollover] %s: the KSK rollover waits for the parent zone: %s. Without a DS "
+                "that matches, the zone would be bogus\n",
+                z->name, why);
+        z->ds_told = now;
+    }
+    return !why;
+}
+
 /* The next step only when no failover can undo the last one any more. */
 static int roll_confirmed(const zone_entry_t *z) {
     static atomic_int waiting = 0;
@@ -5763,6 +5866,8 @@ static void rollover_tick(void) {
         zone_keys_put(zk);
         if (zsk_idle && kphase == KROLL_NONE)
             atomic_store(&z->peers_waiting, 0);
+        if (kphase == KROLL_NONE)
+            atomic_store(&z->ds_waiting, 0);
         if (kphase == KROLL_NONE) {
             long req = roll_cfg(z->name, "ksk_rollover_request", 0);
             char sk[360], sv[64] = "";
@@ -5782,12 +5887,14 @@ static void rollover_tick(void) {
                 }
             }
         } else if (kphase == KROLL_DOUBLE) {
-            if (roll_may_go_on(z, 1, kphase, ksince, roll_cfg(z->name, "ksk_publish_hold", 3600)) &&
-                roll_confirmed(z))
+            long hold = roll_cfg(z->name, "ksk_publish_hold", 3600);
+            int same = roll_may_go_on(z, 1, kphase, ksince, hold);
+            if (ksk_parent_ready(z, kphase, ksince, hold) && same && roll_confirmed(z))
                 ksk_rollover_to_retire(z);
         } else if (kphase == KROLL_RETIRE) {
-            if (roll_may_go_on(z, 1, kphase, ksince, roll_cfg(z->name, "ksk_commit_hold", 3600)) &&
-                roll_confirmed(z))
+            long hold = roll_cfg(z->name, "ksk_commit_hold", 3600);
+            int same = roll_may_go_on(z, 1, kphase, ksince, hold);
+            if (ksk_parent_ready(z, kphase, ksince, hold) && same && roll_confirmed(z))
                 ksk_rollover_finish(z);
         }
     }
@@ -7072,22 +7179,33 @@ static int rrset_flush(uint8_t *resp, int off, int resp_len) {
     for (int i = 0; i < t_pend.n; i++)
         rds[i] = t_pend.rd + t_pend.at[i];
     STAT_INC(g_stat_signed);
-    for (int k = 0; k < 2; k++) { /* ECDSA P-256 (alg 13), then Ed25519 (alg 15) */
-        EVP_PKEY *zsk;
+    struct {
+        EVP_PKEY *key;
         uint16_t tag;
-        if (k == 0) {
-            zsk = use_next ? t_keys->zsk_next : t_keys->zsk;
-            tag = use_next ? t_keys->zsk_next_tag : t_keys->zsk_tag;
-        } else {
-            zsk = use_next ? t_keys->zsk_ed_next : t_keys->zsk_ed;
-            tag = use_next ? t_keys->zsk_ed_next_tag : t_keys->zsk_ed_tag;
-        }
-        if (!zsk)
+    } by[4] = {{use_next ? t_keys->zsk_next : t_keys->zsk,
+                use_next ? t_keys->zsk_next_tag : t_keys->zsk_tag},
+               {use_next ? t_keys->zsk_ed_next : t_keys->zsk_ed,
+                use_next ? t_keys->zsk_ed_next_tag : t_keys->zsk_ed_tag}};
+    if (t_pend.type == DNS_TYPE_CDS || t_pend.type == DNS_TYPE_CDNSKEY) {
+        /* RFC 7344 section 4.1: by a key that the parent's DS points at, so the KSKs, like
+         * DNSKEY. During a rollover both, as the parent may have either. */
+        int roll = t_keys->ksk_roll_phase != KROLL_NONE;
+        by[0].key = t_keys->ksk;
+        by[0].tag = t_keys->ksk_tag;
+        by[1].key = t_keys->ksk_ed;
+        by[1].tag = t_keys->ksk_ed_tag;
+        by[2].key = roll ? t_keys->ksk_next : NULL;
+        by[2].tag = t_keys->ksk_next_tag;
+        by[3].key = roll ? t_keys->ksk_ed_next : NULL;
+        by[3].tag = t_keys->ksk_ed_next_tag;
+    }
+    for (int k = 0; k < 4; k++) { /* ECDSA P-256 (alg 13), then Ed25519 (alg 15) */
+        if (!by[k].key)
             continue;
         uint8_t sig[512];
-        int sl = make_rrsig_set(t_pend.name, t_zone->name, t_pend.type, t_pend.ttl, rds, t_pend.len,
-                                t_pend.n, zsk, k == 0 ? DNS_ALG_ECDSAP256SHA256 : DNS_ALG_ED25519,
-                                tag, sig);
+        int sl = make_rrsig_set(
+            t_pend.name, t_zone->name, t_pend.type, t_pend.ttl, rds, t_pend.len, t_pend.n,
+            by[k].key, k % 2 == 0 ? DNS_ALG_ECDSAP256SHA256 : DNS_ALG_ED25519, by[k].tag, sig);
         if (sl <= 0)
             continue;
         int so = append_rr(resp, off, resp_len, t_pend.name, DNS_TYPE_RRSIG, DNS_CLASS_IN,
@@ -14095,6 +14213,14 @@ static void handle_metrics(int fd) {
             continue;
         ln = snprintf(body + used, sizeof(body) - used,
                       "dns_rollover_waiting_servers{zone=\"%s\"} %d\n", g_zones[i].name, waiting);
+        if (ln > 0 && (size_t) ln < sizeof(body) - used)
+            used += (size_t) ln;
+    }
+    for (int i = 0; i < g_zone_count; i++) {
+        if (!atomic_load(&g_zones[i].ds_waiting))
+            continue;
+        ln = snprintf(body + used, sizeof(body) - used,
+                      "dns_ksk_rollover_waiting_for_ds{zone=\"%s\"} 1\n", g_zones[i].name);
         if (ln > 0 && (size_t) ln < sizeof(body) - used)
             used += (size_t) ln;
     }

@@ -1,0 +1,18 @@
+# Looks up the DS of every signed zone at its parent: a KSK rollover waits for that.
+# Settings: /etc/simple-dns/ds-check.env, for example
+#   DNS_VALKEY_HOST=127.0.0.1
+#   DNS_VALKEY_PASSWORD=...
+[Unit]
+Description=Check the DS records of the zones of simple-dns
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/simple-dns/ds-check.env
+ExecStart=/usr/local/bin/dns-secret ds-check
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

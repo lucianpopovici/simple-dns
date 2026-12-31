@@ -6,6 +6,8 @@
  * Exit status: 0 done, 1 not done or a problem found, 2 usage. */
 #include <arpa/inet.h>
 #include <netdb.h>
+#include <netinet/in.h>
+#include <resolv.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -61,6 +63,8 @@ static void usage(void) {
         "                                         back to plaintext, before a downgrade\n"
         "       dns-secret copy [--plain] SECONDARY...\n"
         "                                         give it the DNSSEC keys of the zones it serves\n"
+        "       dns-secret ds-check               look up the DS of every signed zone at its\n"
+        "                                         parent; a KSK rollover waits for that\n"
         "SECONDARY: HOST[:PORT] of its Valkey, and ,HOST:PORT of its DNS if not HOST:53.\n"
         "DNS_VALKEY_PEER_PASSWORD is the password there, if it is another one.\n"
         "Classes: dnssec tls acme auth token.\n"
@@ -1090,14 +1094,7 @@ static int copy_to(const char *arg, const names_t *zones, int plain) {
     return bad != 0;
 }
 
-static int copy(int n, char **peer, int plain) {
-    char v[64];
-    int bad = 0, minor;
-    schema(&minor);
-    if (peer_get(&g.c, "store:id", v, sizeof(v)) != 1)
-        die("this Valkey has no store:id: it is empty, or has lost its data. Nothing copied");
-    if (peer_get(&g.c, "config:zone_role", v, sizeof(v)) == 1 && strcasecmp(v, "secondary") == 0)
-        die("this is a secondary: run it where the keys are made, on the primary");
+static names_t keyed_zones(void) {
     names_t all = all_secrets(), zones = {0};
     for (int i = 0; i < all.n; i++) { /* dnssec:<zone>:ksk; dnssec:ksk is from older releases */
         size_t len = strlen(all.name[i]);
@@ -1107,15 +1104,203 @@ static int copy(int n, char **peer, int plain) {
         all.name[i][len - 4] = 0;
         add_name(&zones, all.name[i] + 7);
     }
+    free_names(&all);
+    return zones;
+}
+
+static int copy(int n, char **peer, int plain) {
+    char v[64];
+    int bad = 0, minor;
+    schema(&minor);
+    if (peer_get(&g.c, "store:id", v, sizeof(v)) != 1)
+        die("this Valkey has no store:id: it is empty, or has lost its data. Nothing copied");
+    if (peer_get(&g.c, "config:zone_role", v, sizeof(v)) == 1 && strcasecmp(v, "secondary") == 0)
+        die("this is a secondary: run it where the keys are made, on the primary");
+    names_t zones = keyed_zones();
     if (!zones.n)
         die("no zone has keys here");
     for (int i = 0; i < n; i++) {
         bad += copy_to(peer[i], &zones, plain);
         fflush(stdout);
     }
-    free_names(&all);
     free_names(&zones);
     return bad != 0;
+}
+
+/* ── ds-check: what the parent has (CLAUDE-ksk-hsm.md, Fix 2) ─────────────── */
+
+/* The name servers of the zone that `zone` is delegated from, asked of the system's
+ * resolver. 0, or -1. */
+static int parent_servers(const char *zone, char *parent, size_t psz, names_t *ns) {
+    static uint8_t msg[65535];
+    char name[256];
+    for (const char *p = strchr(zone, '.');; p = strchr(p, '.')) {
+        const char *up = p ? ++p : "";
+        snprintf(parent, psz, "%s", *up ? up : ".");
+        int n = res_query(parent, 1, 2 /* NS */, msg, sizeof(msg));
+        if (n < 0 && h_errno != HOST_NOT_FOUND && h_errno != NO_DATA)
+            return -1;
+        n = n > (int) sizeof(msg) ? (int) sizeof(msg) : n;
+        int off = n < 12 ? -1 : name_from_wire(msg, n, 12, name, sizeof(name));
+        off = off < 0 ? -1 : off + 4;
+        for (int k = off < 0 ? 0 : get16(msg, 6); k > 0; k--) {
+            if ((off = name_from_wire(msg, n, off, name, sizeof(name))) < 0 || off + 10 > n ||
+                off + 10 + get16(msg, off + 8) > n)
+                return -1;
+            int here = *up ? strcasecmp(name, up) == 0 : !name[0] || !strcmp(name, ".");
+            if (get16(msg, off) == 2 && here &&
+                name_from_wire(msg, n, off + 10, name, sizeof(name)) >= 0)
+                add_name(ns, name);
+            off += 10 + get16(msg, off + 8);
+        }
+        if (ns->n || !p)
+            return ns->n ? 0 : -1;
+    }
+}
+
+/* One server, at any of its addresses */
+static int ask_ds(const char *server, const char *zone, dns_dsset_t *out) {
+    char host[256], ip[INET6_ADDRSTRLEN];
+    int port = 53, rc = -1;
+    struct addrinfo hints = {.ai_socktype = SOCK_STREAM}, *res = NULL;
+    host_port(server, host, sizeof(host), &port);
+    if (getaddrinfo(host, NULL, &hints, &res) != 0)
+        return -1;
+    for (struct addrinfo *a = res; a && rc < 0; a = a->ai_next)
+        if (getnameinfo(a->ai_addr, a->ai_addrlen, ip, sizeof(ip), NULL, 0, NI_NUMERICHOST) == 0)
+            rc = dns_served_ds(ip, port, zone, out);
+    freeaddrinfo(res);
+    return rc;
+}
+
+/* Is entry i of `of` in `s`? */
+static int has_ds(const dns_dsset_t *s, const dns_dsset_t *of, int i) {
+    for (int k = 0; k < s->n; k++)
+        if (s->ds[k].tag == of->ds[i].tag && s->ds[k].alg == of->ds[i].alg &&
+            s->ds[k].type == of->ds[i].type && s->ds[k].len == of->ds[i].len &&
+            memcmp(s->ds[k].digest, of->ds[i].digest, (size_t) of->ds[i].len) == 0)
+            return 1;
+    return 0;
+}
+
+static int by_text(const void *a, const void *b) {
+    return strcmp(a, b);
+}
+
+/* "tag/alg/type/hex,..." in a fixed order */
+#define DS_TEXT (2 * DS_DIGEST_MAX + 20)
+static void ds_text(const dns_dsset_t *s, char out[DSSET_MAX * DS_TEXT]) {
+    char one[DSSET_MAX][DS_TEXT];
+    for (int i = 0; i < s->n; i++) {
+        int l = snprintf(one[i], DS_TEXT, "%u/%u/%u/", s->ds[i].tag, s->ds[i].alg, s->ds[i].type);
+        for (int k = 0; k < s->ds[i].len; k++, l += 2)
+            snprintf(one[i] + l, DS_TEXT - (size_t) l, "%02x", s->ds[i].digest[k]);
+    }
+    qsort(one, (size_t) s->n, sizeof(one[0]), by_text);
+    size_t l = 0;
+    out[0] = 0;
+    for (int i = 0; i < s->n; i++)
+        l += (size_t) snprintf(out + l, DSSET_MAX * DS_TEXT - l, "%s%s", l ? "," : "", one[i]);
+}
+
+/* 1 if `zone` has a DS from each server; sets what all of them have, and what any has. */
+static int ask_all(const char *zone, const char *parent, const names_t *ns, dns_dsset_t *all,
+                   dns_dsset_t *any) {
+    dns_dsset_t one;
+    int ok = 1;
+    memset(all, 0, sizeof(*all));
+    memset(any, 0, sizeof(*any));
+    for (int i = 0; i < ns->n; i++) {
+        if (ask_ds(ns->name[i], zone, &one) < 0) {
+            fprintf(stderr, "dns-secret: %s: %s, a server of %s, gives no answer over TCP\n", zone,
+                    ns->name[i], parent);
+            ok = 0; /* what it has is not known: nothing can be said of all of them */
+            continue;
+        }
+        if (i == 0)
+            *all = one;
+        int n = 0;
+        for (int k = 0; k < all->n; k++)
+            if (has_ds(&one, all, k))
+                all->ds[n++] = all->ds[k];
+        all->n = n;
+        for (int k = 0; k < one.n; k++)
+            if (!has_ds(any, &one, k)) {
+                if (any->n == DSSET_MAX)
+                    die("too many different DS");
+                any->ds[any->n++] = one.ds[k];
+            }
+        any->ttl = one.ttl > any->ttl ? one.ttl : any->ttl;
+    }
+    return ok;
+}
+
+static int ds_check_zone(const char *zone) {
+    static vkc_reply_t r;
+    char key[360], parent[256] = "its parent", servers[1024] = "";
+    names_t ns = {0};
+    snprintf(key, sizeof(key), "config:zone:%.255s:parent_servers", zone);
+    if (get(key, &r) || get("config:parent_servers", &r))
+        safe_strcpy(servers, r.str, sizeof(servers));
+    char *sp = NULL;
+    for (char *t = strtok_r(servers, ", ", &sp); t; t = strtok_r(NULL, ", ", &sp))
+        add_name(&ns, t);
+    if (!ns.n && parent_servers(zone, parent, sizeof(parent), &ns) < 0) {
+        fprintf(stderr,
+                "dns-secret: %s: the resolver of this host does not find the servers of the "
+                "parent zone; config:zone:%s:parent_servers can name them\n",
+                zone, zone);
+        free_names(&ns);
+        return 1;
+    }
+    dns_dsset_t all, any;
+    int ok = ask_all(zone, parent, &ns, &all, &any);
+    free_names(&ns);
+    if (!ok)
+        return 1;
+    static char a[DSSET_MAX * DS_TEXT], b[DSSET_MAX * DS_TEXT], sets[2 * sizeof(a)],
+        val[2 * sizeof(a) + 100];
+    ds_text(&all, a);
+    ds_text(&any, b);
+    snprintf(sets, sizeof(sets), "%s|%s", a, b);
+    long long now = (long long) time(NULL), since = now, was = 0;
+    unsigned long ttl = any.ttl, was_ttl = 0;
+    int at = 0, same = 0;
+    snprintf(key, sizeof(key), "parent_ds:%.255s", zone);
+    if (get(key, &r) && sscanf(r.str, "%*d|%lld|%lu|%n", &was, &was_ttl, &at) == 2 && at) {
+        same = strcmp(r.str + at, sets) == 0;
+        since = same ? was : now;
+        /* resolvers keep what was there before for its own TTL */
+        if (was_ttl > ttl && (!same || now - since < (long long) was_ttl))
+            ttl = was_ttl;
+    }
+    snprintf(val, sizeof(val), "%lld|%lld|%lu|%s", now, since, ttl, sets);
+    if (vkc_cmd(&g.c, &r, 3, "SET", key, val) < 0 || r.type == 1)
+        die("Valkey did not take the result; run the command again");
+    if (!same || isatty(STDOUT_FILENO)) {
+        printf("%s: %s", zone, any.n ? "DS at the parent:" : "no DS at the parent");
+        for (int i = 0; i < any.n; i++)
+            printf(" %u/%u%s", any.ds[i].tag, any.ds[i].alg,
+                   has_ds(&all, &any, i) ? "" : " (not on every server)");
+        putchar('\n');
+    }
+    return 0;
+}
+
+static int ds_check(void) {
+    char v[64];
+    int bad = 0;
+    if (peer_get(&g.c, "config:zone_role", v, sizeof(v)) == 1 && strcasecmp(v, "secondary") == 0)
+        die("this is a secondary: run it on the primary, which makes the keys");
+    names_t zones = keyed_zones();
+    if (!zones.n)
+        die("no zone has keys here");
+    for (int i = 0; i < zones.n; i++) {
+        bad |= ds_check_zone(zones.name[i]);
+        fflush(stdout);
+    }
+    free_names(&zones);
+    return bad;
 }
 
 int main(int argc, char **argv) {
@@ -1144,13 +1329,13 @@ int main(int argc, char **argv) {
     int is_enable = !strcmp(cmd, "enable"), is_reseal = !strcmp(cmd, "reseal"),
         is_disable = !strcmp(cmd, "disable"), is_set = !strcmp(cmd, "set"),
         is_get = !strcmp(cmd, "get"), is_status = !strcmp(cmd, "status"),
-        is_check = !strcmp(cmd, "check");
+        is_check = !strcmp(cmd, "check"), is_ds = !strcmp(cmd, "ds-check");
     if ((force && !is_enable && !is_reseal && !is_disable) || (yes && !is_disable))
         usage();
     if (!strcmp(cmd, "keygen") && n >= 1)
         return keygen(arg[0], arg[1]);
-    if (!(((is_enable || is_disable || is_status || is_check) && n == 0) || (is_reseal && n <= 1) ||
-          is_copy || ((is_set || is_get) && n == 1)))
+    if (!(((is_enable || is_disable || is_status || is_check || is_ds) && n == 0) ||
+          (is_reseal && n <= 1) || is_copy || ((is_set || is_get) && n == 1)))
         usage();
     sec_class_t only = is_reseal && n ? sec_class_by_name(arg[0]) : SEC_NONE;
     if (is_reseal && n && only == SEC_NONE)
@@ -1182,5 +1367,6 @@ int main(int argc, char **argv) {
            : is_disable ? disable(force, yes)
            : is_set     ? set(arg[0])
            : is_get     ? show(arg[0])
+           : is_ds      ? ds_check()
                         : status(is_check);
 }

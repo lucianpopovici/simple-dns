@@ -1,7 +1,7 @@
 # Split-horizon views — different records for different clients
 
 Feature spec for `dnsd`. Anchors are against `main` @ `5ab1194` (2026-12-30).
-**Status: D1–D4 decided by the owner 2026-12-31; P1–P4 are proposals. Nothing is built.**
+**Status: D1–D4 and P1–P4 decided by the owner 2026-12-31. Nothing is built.**
 
 | Add | Feature | Component | Status |
 |----:|---------|-----------|--------|
@@ -33,7 +33,7 @@ Order: 1, 2, 3, 4. Do not enable views on a zone with secondaries before Add 4.
 - **D3 — secondaries have the views too.**
 - **D4 — `resolverd` counts as one client.**
 
-## Proposals
+## How (accepted 2026-12-31)
 
 ### P1 — one `view` line per policy, not an option on a rule
 

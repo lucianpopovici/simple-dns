@@ -39,7 +39,7 @@ import sys
 import tempfile
 import time
 
-REBUILT = ("ixfr:", "stats:", "cache:", "zidx:", "backup:")  # not worth restoring, or harmful
+REBUILT = ("ixfr:", "stats:", "cache:", "zidx:", "backup:", "parent_ds:")  # not worth restoring, or harmful
 RESTORING = "store:restoring"  # dnsd does not start on a store that has it
 SERIAL_MARGIN = 100000  # changes that a secondary we cannot ask may be ahead by
 EXT = {"age": "age", "rage": "age", "gpg": "gpg", "gpg2": "gpg"}

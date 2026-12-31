@@ -165,7 +165,7 @@ secondary set `config:primary_host` to it, and restart. If the DNSSEC keys are n
 go to section 6 before you start it.
 
 **It worked if** a change on it reaches the other secondaries. Then set up backups there
-today. The old host comes back only as a secondary, with an empty Valkey.
+today, and `dns-secret ds-check`: KSK rollovers wait for it. The old host comes back only as a secondary, with an empty Valkey.
 
 ---
 
