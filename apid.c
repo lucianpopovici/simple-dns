@@ -561,7 +561,7 @@ static int api_digits_ok(const char *v);
  * "order|preference|flags|services|regexp|replacement"? NULL, or what is wrong. The
  * regexp may contain '|' (as in stored_rdata). */
 static const char *api_rr_error(uint16_t type, const char *v) {
-    char b[1200], *f[6], *p = b;
+    char b[1200], *f[6] = {b, b, b, b, b, b}, *p = b;
     int naptr = type == DNS_TYPE_NAPTR, nf = naptr ? 6 : 4;
     for (const unsigned char *c = (const unsigned char *) v; *c; c++)
         if (*c < 0x20 || *c == 0x7f)
