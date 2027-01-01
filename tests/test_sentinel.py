@@ -224,8 +224,9 @@ def tool(*cmd, **env):
     return r.returncode, r.stdout + r.stderr
 
 
-def failover(c, d, names, certs, what, act, everyone):
-    """One failover under load, whatever `act` does to cause it."""
+def failover(c, d, names, certs, what, act, everyone, after=None):
+    """One failover under load, whatever `act` does to cause it. `after`: instead of the limit
+    from the start, changes must work within so many seconds of the Sentinels naming another."""
     print("  -- " + what)
     old, load = c.primary(), None
     load = Load(d, names, certs)
@@ -238,7 +239,10 @@ def failover(c, d, names, certs, what, act, everyone):
     ok = until(lambda: any(t > t1 for t in load.updates.values()) and
                any(t > t1 for t in load.contacts.values()), 30, 0.05)
     first = min([t for t in load.updates.values() if t > t1] or [0])
-    check(ok and first - t0 < DOWN_AFTER + 5, "changes work again in time", "%.1f s" % (first - t0))
+    if after is None:
+        check(ok and first - t0 < DOWN_AFTER + 5, "changes work again in time", "%.1f s" % (first - t0))
+    else:
+        check(ok and first - t1 < after, "changes work soon after the switch", "%.1f s" % (first - t1))
     print("        after %.1f s; the failover took %.1f s" % (first - t0, t1 - t0))
     time.sleep(2)
     seen = until(lambda: everyone <= clients(new), 40)
@@ -368,6 +372,12 @@ def main():
         failover(c, d, names, certs, "the primary hangs, and goes on after 12 s", freeze, everyone)
         check(all(p.poll() is None for p in alive.values()) and d.alive(), "no daemon was restarted",
               [n for n, p in alive.items() if p.poll() is not None])
+
+        # A switch that comes after a command's time-out (4 s): nothing may wait that long again
+        for s in c.s:
+            s("SENTINEL", "SET", "dns", "down-after-milliseconds", "3200")
+        check(c.ready(), "the replicas are back")
+        failover(c, d, names, certs, "the primary hangs, and Sentinel is slow", freeze, everyone, after=2.5)
 
         after = fds()
         check(all(after[n] <= before[n] + 6 for n in after), "no descriptor leak", (before, after))

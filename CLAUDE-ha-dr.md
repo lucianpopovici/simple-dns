@@ -487,6 +487,10 @@ and `_PORT` are ignored. `DNS_VALKEY_SENTINEL_PASSWORD` if Sentinel has one.
    `NOREPLICAS` is what a cut-off primary answers to a write; its `ROLE` is still `master`.
    The write itself is reported as failed (Fix 1).
 4. Addresses only, no names, from Sentinel: a chroot may have no resolver.
+5. While a reply from the primary does not come, ask the Sentinels after each second of
+   silence, in `vkc_fill`. Another server named → drop the connection. Else a command sent to
+   a hung primary, or its `AUTH`, waits the full 4 s, and after a failover that takes longer
+   than that the next one waits another 4 s: changes came back after 8 s instead of 6.
 
 Existing behaviour then does the rest: a failed write is reported (Fix 1), queries are
 served from the stale table, and each subscriber runs its full catch-up on reconnect, so
