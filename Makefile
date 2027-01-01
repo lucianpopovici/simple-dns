@@ -4582,7 +4582,6 @@ help:
 	@echo "  make check-wildcard  RFC 4592 wildcards (every type and depth), RFC 3403 NAPTR fields"
 	@echo "  make check-rrset-write  Several SRV/NAPTR/MX/TXT at one name through apid and UPDATE"
 	@echo "  make check-ent       Empty non-terminals: zidx index, NODATA not NXDOMAIN, signed ENT denial"
-	@echo "  make check-wildcard  RFC 4592 wildcards, RFC 3403 NAPTR fields (needs Valkey + dnspython)"
 	@echo "  make check-dashboard-rdata  dashboard shows records stored raw as text (needs Valkey + Flask)"
 	@echo "  make check-tcp-plain plain TCP vs DoT per listener, stream connection cap + handshake timeout"
 	@echo "  make check-resolverd-stress / check-resolverd-tsan  resolverd cache under concurrent load (ASan / TSan; STRESS_SECS)"
