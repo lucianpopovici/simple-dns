@@ -43,7 +43,9 @@ def connect(addr, timeout):
         why = "its certificate: " + e.verify_message
     except ssl.SSLError as e:
         why = "that port does not use TLS" if e.reason in (
-            "WRONG_VERSION_NUMBER", "PACKET_LENGTH_TOO_LONG") else str(e.reason or e)
+            "WRONG_VERSION_NUMBER", "PACKET_LENGTH_TOO_LONG",
+            # some builds of OpenSSL 3.5 add this one after it, and Python reads the last
+            "RECORD_LAYER_FAILURE") else str(e.reason or e)
     except TimeoutError:  # a Valkey port without TLS waits for the end of a line
         why = "no answer in time; does that port use TLS?"
     except OSError as e:
