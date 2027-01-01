@@ -286,6 +286,12 @@ changes with one server alone, until then:
 `valkey-cli -h ... CONFIG SET min-replicas-to-write 0`. New keys, rollovers and EPP still
 wait for a replica. Set it back to 1 afterwards.
 
+**Wait between two moves,** and after a failure before you touch the next host, until the
+primary has both replicas again: `INFO replication` shows `connected_slaves:2`, and both with
+`state=online` and a `lag` of 0 or 1. Before that, another failure can lose changes that were
+accepted. On servers set up before 2027, once on each: `CONFIG SET repl-diskless-sync-delay
+0`, then `CONFIG REWRITE` (README, "Failover", says why).
+
 **Move the primary to another server** (maintenance). The pause matters: without it, the
 old primary takes changes for some seconds more, and they are lost, even EPP objects that
 were reported as stored. `SENTINEL_HOST` is any of the three.

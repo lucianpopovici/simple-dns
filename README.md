@@ -372,7 +372,8 @@ writes nothing (`dns_store_lost 1` in `/metrics`). Restore the data, `store:id` 
 it goes on by itself. Do not restart it before: it still has the keys in memory, for as
 long as it runs.
 
-**When something is broken, go to [RUNBOOK.md](RUNBOOK.md).**
+**When something is broken, go to [RUNBOOK.md](RUNBOOK.md).** Before production, do the trial
+in [TRIAL.md](TRIAL.md).
 
 **Valkey settings.** Valkey holds everything: zones, keys, the registry. With its
 defaults, a crash or a reboot loses the changes since the last snapshot, so put this into
@@ -459,7 +460,13 @@ Sentinel, and TLS (above) or a VPN between them.
    masterauth PASSWORD
    min-replicas-to-write 1
    min-replicas-max-lag 10
+   repl-diskless-sync-delay 0
    ```
+
+   **Do not leave out the last line.** After a failover the other servers copy the new
+   primary. By default Valkey waits 5 seconds before each copy. If the new primary fails in
+   that time, Sentinel can choose a server with old data: every change since the first
+   failover was lost, in three of three trials, and in none of three with `0`.
 
    On two of them also `replicaof ADDRESS_OF_THE_FIRST 6379`. ACL rules are not replicated:
    set them on all three. If both replicas are down, the primary refuses every change.

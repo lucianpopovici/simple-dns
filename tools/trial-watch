@@ -1,0 +1,93 @@
+#!/bin/bash
+# Watches a simple-dns from outside while you break things (TRIAL.md). Once a second: a query,
+# and a change (a TXT record under dyn.ZONE). Every 5 seconds: does the zone validate with the
+# DS that the parent has now? Ctrl-C: it looks up every change that was accepted in the last
+# hour, and prints the sums.
+#
+#   tools/trial-watch SERVER ZONE KEYFILE PARENT
+#
+#   SERVER   address of dnsd        KEYFILE  TSIG key for the changes, as for nsupdate -k
+#   PARENT   address of a server of the parent zone, or "-" = do not validate
+#   EVERY=60 in the environment: once a minute instead (for a run of days)
+#
+# It prints a line when something begins to fail and when it works again, with the seconds.
+# Needs dig, nsupdate and delv (Debian: bind9-dnsutils; Fedora: bind-utils).
+set -u
+[ $# = 4 ] || { sed -n '2,16s/^# \{0,1\}//p' "$0"; exit 2; }
+server=$1 zone=${2%.} key=$3 parent=$4 every=${EVERY:-1}
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+declare -A since count
+run=$(date +%s)
+names=() times=() n=0 turn=0 stop=0
+trap 'stop=1' INT TERM
+
+say() { printf '%s  %s\n' "$(date +%T)" "$*"; }
+
+# result WHAT OK TEXT: only the changes from good to bad and back are printed
+result() {
+  if [ "$2" = 0 ]; then
+    [ -z "${since[$1]:-}" ] || say "$1: works again after $(($(date +%s) - ${since[$1]})) s"
+    since[$1]=''
+  else
+    count[$1]=$((${count[$1]:-0} + 1))
+    [ -n "${since[$1]:-}" ] || { since[$1]=$(date +%s); say "$1: FAILS: $3"; }
+  fi
+}
+
+query() {
+  local out
+  out=$(dig +tries=1 +time=2 +noall +comments +answer "@$server" "$zone" SOA 2>&1)
+  grep -q 'status: NOERROR' <<<"$out" && grep -q 'IN.SOA' <<<"$out"
+  result query $? "$(grep -oE 'status: [A-Z]+|timed out|refused|unreachable' <<<"$out" | head -1)"
+}
+
+change() {
+  local out name="n$n-$run.dyn.$zone" rc
+  n=$((n + 1))
+  out=$(printf 'server %s\nzone %s\nupdate add %s. 86400 TXT "%s"\nsend\n' "$server" "$zone" "$name" "$n" |
+    timeout 12 nsupdate -v -t 10 -k "$key" 2>&1)
+  rc=$?
+  [ $rc != 0 ] || { names+=("$name"); times+=("$(date +%s)"); }
+  result change $rc "$(tail -1 <<<"$out")"
+}
+
+validate() {
+  local out ds
+  ds=$(dig +short +tries=1 +time=2 "@$parent" "$zone" DS | grep -E '^[0-9]+ ')
+  [ -n "$ds" ] || { result validation 1 "the parent has no DS, or does not answer"; return; }
+  { echo 'trust-anchors {'
+    while read -r tag alg digest hex; do
+      echo "  \"$zone.\" static-ds $tag $alg $digest \"${hex// /}\";"
+    done <<<"$ds"
+    echo '};'; } > "$tmp/anchors"
+  out=$(timeout 12 delv "@$server" -a "$tmp/anchors" "+root=$zone" "$zone" SOA 2>&1)
+  grep -q '^; fully validated' <<<"$out"
+  result validation $? "$(grep '^;; ' <<<"$out" | tail -1)"
+}
+
+say "watching $zone at $server; Ctrl-C to end"
+while [ $stop = 0 ]; do
+  query
+  change
+  [ "$parent" = - ] || [ $((turn % 5)) != 0 ] || validate
+  turn=$((turn + 1))
+  sleep "$every" &
+  wait $! 2>/dev/null
+done
+trap - INT TERM
+
+say "looking for the changes that were accepted"
+sleep 2
+lost=() looked=0 now=$(date +%s)
+for i in "${!names[@]}"; do
+  [ $((now - ${times[i]})) -lt 3600 ] || continue
+  looked=$((looked + 1))
+  [ -n "$(dig +short +tries=3 +time=2 "@$server" "${names[i]}" TXT)" ] ||
+    lost+=("$(date -d "@${times[i]}" +%T)")
+done
+echo "rounds:               $turn"
+echo "failed queries:       ${count[query]:-0}"
+echo "refused changes:      ${count[change]:-0} of $n"
+echo "lost changes:         ${#lost[@]} of $looked accepted${lost[*]:+ (accepted at ${lost[*]})}"
+[ "$parent" = - ] || echo "failed validations:   ${count[validation]:-0}"

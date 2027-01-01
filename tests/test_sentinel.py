@@ -389,6 +389,14 @@ def main():
         check(rc == 0 and c.primary()("GET", "policy:bind:192.0.2.77"), "policy-bind", out)
         rc, out = tool("tools/dns-secret", "status")
         check(rc == 0, "dns-secret", out)
+        # the daemons have no keys, so it must refuse: because of them, not of the Sentinels
+        with open(tmp + "/keys", "w", encoding="ascii") as f:
+            os.fchmod(f.fileno(), 0o600)
+            for k in ("dnssec", "tls", "acme", "auth", "token"):
+                f.write(tool("tools/dns-secret", "keygen", k)[1])
+        rc, out = tool("tools/dns-secret", "enable", DNS_SECRETS_FILE=tmp + "/keys")
+        check(rc and "nothing changed" in out and "dnsd" in out and "sentinel-" not in out,
+              "dns-secret enable does not take a Sentinel for an old daemon", out)
         rc, out = tool("tools/dns-backup", "take", tmp, "--plain")
         check(rc == 0 and any(f.endswith(".rdb") for f in os.listdir(tmp)), "dns-backup", out)
         rc, out = tool("tools/vk-primary", DNS_VALKEY_PRIMARY="other")

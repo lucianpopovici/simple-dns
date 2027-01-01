@@ -2,8 +2,8 @@
 
 Implementation spec for `CLAUDE-architecture.md` ADR-006, option B: private keys
 and shared secrets are encrypted in Valkey with keys kept outside it. Anchors are
-against `main` @ `55f93e2` (2026-12-28), before Fixes 1 and 2. **Status: done 2026-12-29 except
-Add 6 (deferred); D1, D3, D4 and D6 decided by the owner 2026-12-28. D2 and D5 are the spec's own defaults.**
+against `main` @ `55f93e2` (2026-12-28), before Fixes 1 and 2. **Status: done 2026-12-29,
+Add 6 on 2026-12-31 (`CLAUDE-ksk-hsm.md`); D1, D3, D4 and D6 decided by the owner 2026-12-28. D2 and D5 are the spec's own defaults.**
 
 | Item | Feature | Component | Status |
 |-----:|---------|-----------|--------|
@@ -14,7 +14,7 @@ Add 6 (deferred); D1, D3, D4 and D6 decided by the owner 2026-12-28. D2 and D5 a
 | Add 3 | Every writer seals; schema 2.x switches it on | dnsd, certd, apid, libdnswire | **Done** 2026-12-29 (`make check-secret-write`); off until `dns-secret enable` |
 | Add 4 | `tools/dns-secret` | tools, libdnswire | **Done** 2026-12-29 (`make check-dns-secret`) |
 | Add 5 | Dashboard | dashboard | **Done** 2026-12-29 (`make check-dashboard-secrets`) |
-| Add 6 | KSK in an HSM | dnsd, tools | Specced 2026-12-31 in `CLAUDE-ksk-hsm.md` |
+| Add 6 | KSK in an HSM | dnsd, tools | **Done** 2026-12-31, in `CLAUDE-ksk-hsm.md` |
 
 Order: Fix 1, Fix 2, then Adds 1–5. **Fixes 1 and 2 were live bugs in the shipped
 daemon; release them on their own, first.** Sealing without them can destroy the KSK
