@@ -577,11 +577,40 @@ static void run_alg(uint8_t alg) {
     EVP_PKEY_free(pkey);
 }
 
+/* RFC 4034 §6.2: only NAPTR's replacement is a name. Flags, services and regexp
+ * keep their case; rdata that ends early is refused. */
+static void run_canon_naptr(void) {
+    printf("== canonical form, NAPTR ==\n");
+    static const uint8_t in[] = {0, 10,  0, 20,  1,   'S', 3, 'S', 'i', 'P',
+                                 1, 'X', 3, 'S', 'i', 'p', 2, 'E', 'x', 0};
+    static const uint8_t want[] = {0, 10,  0, 20,  1,   'S', 3, 'S', 'i', 'P',
+                                   1, 'X', 3, 's', 'i', 'p', 2, 'e', 'x', 0};
+    uint8_t out[64];
+    int n =
+        canon_rdata(in, (int) sizeof(in), 0, (int) sizeof(in), DNS_TYPE_NAPTR, out, sizeof(out));
+    CHECK(n == (int) sizeof(want) && memcmp(out, want, sizeof(want)) == 0,
+          "canon_rdata lowercases only the NAPTR replacement");
+    int refused = 1;
+    for (int len = 0; len < (int) sizeof(in); len++) {
+        uint8_t *cut = malloc((size_t) len + 1); /* ASan sees a read past it */
+        if (!cut)
+            break;
+        memcpy(cut, in, (size_t) len);
+        if (canon_rdata(cut, len, 0, len, DNS_TYPE_NAPTR, out, sizeof(out)) >= 0)
+            refused = 0;
+        free(cut);
+    }
+    CHECK(refused, "canon_rdata refuses truncated NAPTR rdata");
+    CHECK(canon_rdata(in, (int) sizeof(in), 0, (int) sizeof(in), DNS_TYPE_NAPTR, out, 8) < 0,
+          "canon_rdata refuses NAPTR rdata that does not fit");
+}
+
 int main(void) {
     run_alg(15); /* Ed25519 */
     run_alg(13); /* ECDSA P-256 */
     run_canon_mx(15);
     run_canon_mx(13);
+    run_canon_naptr();
     if (g_failures) {
         printf("\n%d FAILURE(S)\n", g_failures);
         return 1;
