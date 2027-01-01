@@ -4181,42 +4181,6 @@ static void zidx_rebuild_all(void) {
         zidx_rebuild_zone(names[i]);
 }
 
-/* Does `name` (in zone `zone`) own a record or have one below it? 1 / 0;
- * -1 if Valkey could not be asked. Used on the query path before wildcard
- * synthesis: RFC 4592 §2.2.1 — a wildcard never applies to a name that
- * exists, empty non-terminals included. */
-static int zidx_name_exists(const char *zone, const char *name) {
-    char rev[300];
-    if (zidx_rev(name, rev, sizeof(rev)) < 0)
-        return -1;
-    char zk[300];
-    char lo[320];
-    char hi[320];
-    snprintf(zk, sizeof(zk), "zidx:%s", zone);
-    strlower(zk);
-    snprintf(lo, sizeof(lo), "[%s" ZIDX_EXACT, rev);
-    snprintf(hi, sizeof(hi), "(%s" ZIDX_END, rev);
-    int slot;
-    vkc_conn_t *c = vk_read_take(&slot);
-    int rc = -1;
-    vkc_reply_t r;
-    if (vkc_call_to(c, g_valkey_host, g_valkey_port, g_valkey_pass, 1, &r, 7, "ZRANGEBYLEX", zk, lo,
-                    hi, "LIMIT", "0", "1") == 0 &&
-        r.type == 5) {
-        rc = r.count > 0;
-        for (int i = 0; i < r.count; i++) {
-            vkc_reply_t el;
-            if (vkc_parse(c, &el) < 0) {
-                rc = -1;
-                vkc_drop(c);
-                break;
-            }
-        }
-    }
-    vk_read_give(slot);
-    return rc;
-}
-
 /* CSA-CONC-002: a zone's serial counter (config:zone_serial for the primary
  * zone, config:zone:<z>:serial for the others) changes on every UPDATE and
  * every apid/eppd write. Apply just that value instead of re-running the
@@ -4673,6 +4637,8 @@ static int label_count(const char *n) {
             c++;
     if (n > start && n[-1] == '.')
         c--;
+    if (start[0] == '*' && (start[1] == '.' || !start[1]))
+        c--; /* RFC 4034 3.1.3: a leftmost "*" is not counted */
     return c;
 }
 static int ecdsa_der_to_raw(const uint8_t *der, int dl, uint8_t raw[64]) {
@@ -8013,33 +7979,26 @@ static int stored_rdata(uint16_t type, char *pipe, uint8_t *rd, int rdcap) {
                                 * ENUM regexps (RFC 6116) may contain '|' as alternation;
                                 * split only the first four stable fields on '|' then split
                                 * regexp|replacement at the LAST '|' so the regexp is intact. */
-            uint16_t order2 = 0, pref2 = 0;
-            char flags2[64] = "", svc2[64] = "", re2[256] = "", repl2[256] = "";
-            char *sp19 = NULL;
-            char *tok = strtok_r(pipe, "|", &sp19);
-            if (tok)
-                order2 = (uint16_t) atoi(tok);
-            tok = strtok_r(NULL, "|", &sp19);
-            if (tok)
-                pref2 = (uint16_t) atoi(tok);
-            tok = strtok_r(NULL, "|", &sp19);
-            if (tok)
-                safe_strcpy(flags2, tok, sizeof(flags2));
-            tok = strtok_r(NULL, "|", &sp19);
-            if (tok)
-                safe_strcpy(svc2, tok, sizeof(svc2));
-            /* Remainder: "regexp|replacement". Split at LAST '|' so the regexp
-             * may legally contain '|'. replacement is a DNS name — no '|'. */
-            if (sp19 && *sp19) {
-                char *last_bar = strrchr(sp19, '|');
-                if (last_bar) {
-                    *last_bar = '\0';
-                    safe_strcpy(re2, sp19, sizeof(re2));
-                    safe_strcpy(repl2, last_bar + 1, sizeof(repl2));
-                } else {
-                    safe_strcpy(re2, sp19, sizeof(re2));
-                }
+            /* Not strtok_r: FLAGS and SERVICES can be empty (RFC 3403 4.1). */
+            char *f[4], *p2 = pipe;
+            for (int i = 0; i < 4; i++) {
+                char *bar = strchr(p2, '|');
+                if (!bar)
+                    return -1;
+                *bar = 0;
+                f[i] = p2;
+                p2 = bar + 1;
             }
+            uint16_t order2 = (uint16_t) atoi(f[0]), pref2 = (uint16_t) atoi(f[1]);
+            const char *flags2 = f[2], *svc2 = f[3], *re2 = p2, *repl2 = "";
+            char *last_bar = strrchr(p2, '|');
+            if (last_bar) {
+                *last_bar = 0;
+                repl2 = last_bar + 1;
+            }
+            if (strlen(flags2) > 255 || strlen(svc2) > 255 || strlen(re2) > 255 ||
+                7 + strlen(flags2) + strlen(svc2) + strlen(re2) >= (size_t) rdcap)
+                return -1; /* never cut a field short */
             /* RFC 6116 §3: warn when service does not match E2U+<type> under
              * an ENUM apex (advisory only — we still serve the record). */
             if (g_enum_apex[0] && svc2[0] && strncasecmp(svc2, "E2U+", 4) != 0)
@@ -8065,9 +8024,9 @@ static int stored_rdata(uint16_t type, char *pipe, uint8_t *rd, int rdcap) {
             memcpy(rd + rp2, re2, rl);
             rp2 += rl;
             int nn2 = name_to_wire(repl2[0] ? repl2 : ".", rd + rp2, rdcap - rp2);
-            if (nn2 > 0)
-                rp2 += nn2;
-            return rp2;
+            if (nn2 <= 0)
+                return -1;
+            return rp2 + nn2;
         }
         case DNS_TYPE_SVCB:
         case DNS_TYPE_HTTPS: {
@@ -8831,6 +8790,115 @@ static int zone_types_at(const char *zn, const char *name, unsigned *out, int *e
     return 0;
 }
 
+/* RFC 4592 3.3.1: the source of synthesis for `qname`, "*.<closest encloser>". 1, or 0
+ * if qname exists or there is no such wildcard, -1 if Valkey could not be asked.
+ * From the apex down, and never past the first name that does not exist: nothing is
+ * below that one (RFC 8020), so a query with many labels costs no more than one. */
+static int synth_source(const char *qname, char *out, size_t cap) {
+    uint16_t t[NAME_TYPES_MAX];
+    size_t ql = strlen(qname), zl = t_zone ? strlen(t_zone->name) : 0;
+    if (!t_zone || ql <= zl)
+        return 0;
+    const char *ce = qname + ql - zl;
+    for (;;) {
+        const char *next = ce - 1; /* the dot before `ce` */
+        while (next > qname && next[-1] != '.')
+            next--;
+        int ent = 0, n = name_types_present(next, t, NAME_TYPES_MAX, &ent);
+        if (n < 0)
+            return -1;
+        if (n == 0 && !ent)
+            break;
+        if (next == qname)
+            return 0;
+        ce = next;
+    }
+    int ent = 0;
+    snprintf(out, cap, "*.%s", ce);
+    int n = name_types_present(out, t, NAME_TYPES_MAX, &ent);
+    if (n > 0 || ent)
+        return 1;
+    out[0] = 0;
+    return n;
+}
+
+/* Answer `qtype` with the records stored at `look`, under the owner name `owner`.
+ * Returns whether there were any. Not here: SOA, NS, DS, DNAME, ZONEMD, CSYNC. */
+static int answer_at(emit_ctx_t *c, const char *look, const char *owner, uint16_t qtype) {
+    static const uint16_t pts[] = {DNS_TYPE_CNAME, DNS_TYPE_MX,    DNS_TYPE_TXT,  DNS_TYPE_SRV,
+                                   DNS_TYPE_CAA,   DNS_TYPE_SSHFP, DNS_TYPE_TLSA, DNS_TYPE_LOC,
+                                   DNS_TYPE_URI,   DNS_TYPE_NAPTR, DNS_TYPE_SVCB, DNS_TYPE_HTTPS,
+                                   DNS_TYPE_PTR};
+    char k[768], val[ZVAL_MAX];
+    int any = 0;
+    for (int v6 = 0; v6 < 2; v6++) {
+        uint16_t t = v6 ? DNS_TYPE_AAAA : DNS_TYPE_A;
+        if (qtype != t && qtype != DNS_TYPE_ANY)
+            continue;
+        zkey(k, sizeof(k), type2str(t), look);
+        if (vk_get(k, val, LB_VAL_MAX)) {
+            any = 1;
+            c->off = emit_addr_rrset(c->resp, c->off, c->resp_len, owner, t, val, c->dnssec_ok,
+                                     c->count);
+        }
+    }
+    for (size_t i = 0; i < sizeof(pts) / sizeof(pts[0]); i++) {
+        if (qtype != pts[i] && qtype != DNS_TYPE_ANY)
+            continue;
+        zkey(k, sizeof(k), type2str(pts[i]), look);
+        if (vk_get(k, val, sizeof(val))) {
+            any = 1;
+            stored_each("zone", pts[i], owner, val, emit_stored_cb, c);
+        }
+    }
+    return any;
+}
+
+/* RFC 1034 4.3.2 step 3a and RFC 4592 3.3.3: if `look` has a CNAME, answer with it under
+ * `owner`, then start again at its target, as far as that is in the zone. */
+static int answer_cname(emit_ctx_t *c, const char *look, const char *owner, uint16_t qtype) {
+    char at[256], cur[256], val[ZVAL_MAX], k[768], seen[8][256];
+    safe_strcpy(at, look, sizeof(at));
+    safe_strcpy(cur, owner, sizeof(cur));
+    for (int hop = 0; hop < 8; hop++) {
+        zkey(k, sizeof(k), "CNAME", at);
+        if (!vk_get(k, val, sizeof(val)))
+            return hop > 0;
+        char *bar = strchr(val, '|');
+        char target[256];
+        safe_strcpy(target, bar ? bar + 1 : val, sizeof(target));
+        int before = *c->count;
+        stored_each("zone", DNS_TYPE_CNAME, cur, val, emit_stored_cb, c);
+        if (*c->count == before)
+            return 1;
+        size_t tl = strlen(target), zl = t_zone ? strlen(t_zone->name) : 0;
+        if (tl && target[tl - 1] == '.')
+            target[--tl] = 0;
+        strlower(target);
+        safe_strcpy(seen[hop], cur, sizeof(seen[hop]));
+        for (int i = 0; i <= hop; i++)
+            if (streq_ci(seen[i], target))
+                return 1; /* a loop: each CNAME once */
+        if (!zl || tl < zl || strcasecmp(target + tl - zl, t_zone->name) != 0 ||
+            (tl > zl && target[tl - zl - 1] != '.'))
+            return 1; /* not in this zone */
+        char cut[256], cutval[ZVAL_MAX];
+        if (zone_delegation_cut(t_zone, target, cut, sizeof(cut), cutval, sizeof(cutval)))
+            return 1;
+        safe_strcpy(cur, target, sizeof(cur));
+        safe_strcpy(at, target, sizeof(at));
+        if (answer_at(c, at, cur, qtype))
+            return 1;
+        char w[256] = "";
+        if (synth_source(cur, w, sizeof(w)) == 1) {
+            safe_strcpy(at, w, sizeof(at));
+            if (answer_at(c, at, cur, qtype))
+                return 1;
+        }
+    }
+    return 1;
+}
+
 /* The types that the client's view has at `name`, as in zone_types_at; 0 = the name is not
  * in it. If that cannot be found out, t_view_failed is set. */
 static unsigned view_types(const char *name) {
@@ -9230,7 +9298,8 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
                              "zone keys unavailable");
     }
     int answers = 0, auth_count = 0, found = 0;
-    int any_minimal = 0; /* RFC 8482: limit ANY responses */
+    char wname[256] = ""; /* the wildcard that qname is answered from */
+    int any_minimal = 0;  /* RFC 8482: limit ANY responses */
     if (qtype == DNS_TYPE_ANY)
         any_minimal = 1;
     int is_referral = 0; /* set below, after the zone's DNSSEC keys are in scope */
@@ -9776,90 +9845,25 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
     }
     /* RFC 1034 §3.6.2 — CNAME synthesis for non-CNAME queries */
     if (!found && answers == 0 && qtype != DNS_TYPE_CNAME && qtype != DNS_TYPE_ANY) {
-        char cname_key[768];
-        zkey(cname_key, sizeof(cname_key), "CNAME", qname);
-        char cname_val[512];
-        if (vk_get(cname_key, cname_val, sizeof(cname_val))) {
+        emit_ctx_t c = {resp, off, resp_len, dnssec_ok, &answers};
+        if (answer_cname(&c, qname, qname, qtype))
             found = 1;
-            uint32_t cname_ttl = DEFAULT_TTL;
-            char *cpipe = strchr(cname_val, '|');
-            const char *cname_target = cpipe ? cpipe + 1 : cname_val;
-            if (cpipe)
-                cname_ttl = (uint32_t) atoi(cname_val);
-            uint8_t crd[256];
-            int crlen = name_to_wire(cname_target, crd, sizeof(crd));
-            if (crlen > 0) {
-                off = emit_rr(resp, off, resp_len, qname, DNS_TYPE_CNAME, cname_ttl, crd,
-                              (uint16_t) crlen, dnssec_ok, &answers);
-                /* Follow chain within zone — up to 8 hops */
-                char cur[256];
-                safe_strcpy(cur, cname_target, sizeof(cur));
-                for (int hop = 0; hop < 8 && cur[0]; hop++) {
-                    const char *zn = t_zone ? t_zone->name : g_zone_name;
-                    size_t zl = strlen(zn), nl = strlen(cur);
-                    int in_zone = (nl == zl && strcasecmp(cur, zn) == 0) ||
-                                  (nl > zl + 1 && cur[nl - zl - 1] == '.' &&
-                                   strcasecmp(cur + nl - zl, zn) == 0);
-                    if (!in_zone)
-                        break;
-                    /* A/AAAA records at this hop — emit_addr_rrset applies
-                     * health filtering + RFC 1794/lb_mode rotation. */
-                    if (qtype == DNS_TYPE_A || qtype == DNS_TYPE_ANY) {
-                        char ck[768], cv[256];
-                        zkey(ck, sizeof(ck), "A", cur);
-                        if (vk_get(ck, cv, sizeof(cv)))
-                            off = emit_addr_rrset(resp, off, resp_len, cur, DNS_TYPE_A, cv,
-                                                  dnssec_ok, &answers);
-                    }
-                    if (qtype == DNS_TYPE_AAAA || qtype == DNS_TYPE_ANY) {
-                        char ck[768], cv[256];
-                        zkey(ck, sizeof(ck), "AAAA", cur);
-                        if (vk_get(ck, cv, sizeof(cv)))
-                            off = emit_addr_rrset(resp, off, resp_len, cur, DNS_TYPE_AAAA, cv,
-                                                  dnssec_ok, &answers);
-                    }
-                    /* Next CNAME hop? */
-                    zkey(cname_key, sizeof(cname_key), "CNAME", cur);
-                    if (answers == 0 && vk_get(cname_key, cname_val, sizeof(cname_val))) {
-                        cpipe = strchr(cname_val, '|');
-                        cname_target = cpipe ? cpipe + 1 : cname_val;
-                        uint32_t t_hop = cpipe ? (uint32_t) atoi(cname_val) : DEFAULT_TTL;
-                        crlen = name_to_wire(cname_target, crd, sizeof(crd));
-                        if (crlen > 0)
-                            off = emit_rr(resp, off, resp_len, cur, DNS_TYPE_CNAME, t_hop, crd,
-                                          (uint16_t) crlen, dnssec_ok, &answers);
-                        safe_strcpy(cur, cname_target, sizeof(cur));
-                    } else
-                        break;
-                }
-            }
-        }
+        off = c.off;
     }
 
-    /* RFC 4592: wildcard lookup — if no exact match, try *.<parent>. A
-     * wildcard never applies to a name that exists (§2.2.1) — one with
-     * records of another type or an empty non-terminal — so the zone name
-     * index is consulted, lazily and only when a wildcard owner is found. */
-    int qname_exists = -1;
-#define QNAME_EXISTS()                                                                             \
-    (qname_exists < 0                                                                              \
-         ? (qname_exists = (t_zone && (zidx_name_exists(t_zone->name, qname) == 1 ||               \
-                                       (t_view && zidx_name_exists(t_view->name, qname) != 0))))   \
-         : qname_exists)
-    if (!found) {
-        /* Build wildcard name: *.one-label-up */
-        char *dot = strchr(qname, '.');
-        if (dot) {
-            char wname[256];
-            snprintf(wname, sizeof(wname), "*%s", dot); /* e.g. "*.example.local" */
+    /* RFC 4592: no record of this type at qname. If qname does not exist, answer from
+     * the wildcard below its closest encloser, if there is one. */
+    int synth = found ? 0 : synth_source(qname, wname, sizeof(wname));
+    if (synth < 0)
+        t_vk_failed = 1; /* SERVFAIL, not a denial */
+    if (synth == 1) {
+        found = 1; /* the name exists through the wildcard: never NXDOMAIN */
+        {
             /* Search static zone for wildcard */
-            for (int i = 0; i < static_zone_sz && !found; i++) {
+            for (int i = 0; i < static_zone_sz; i++) {
                 dns_rec_t *r = &static_zone[i];
                 if (!streq_ci(r->name, wname))
                     continue;
-                if (QNAME_EXISTS())
-                    break; /* qname exists: the wildcard does not apply */
-                found = 1; /* wildcard owner exists */
                 if (r->type != qtype && qtype != DNS_TYPE_ANY)
                     continue;
                 uint8_t rd[256];
@@ -9909,33 +9913,14 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
                 off = emit_rr(resp, off, resp_len, qname, r->type, r->ttl, rd, rdlen, dnssec_ok,
                               &answers);
             }
-            /* Also check Valkey wildcard — emit with synthesised owner qname
-             * so rotation and health filtering apply via emit_addr_rrset. */
-            if (!found) {
-                char wk[768];
-                if (qtype == DNS_TYPE_A || qtype == DNS_TYPE_ANY) {
-                    zkey(wk, sizeof(wk), "A", wname);
-                    char wv[LB_VAL_MAX];
-                    if (vk_get(wk, wv, sizeof(wv)) && !QNAME_EXISTS()) {
-                        found = 1;
-                        off = emit_addr_rrset(resp, off, resp_len, qname, DNS_TYPE_A, wv, dnssec_ok,
-                                              &answers);
-                    }
-                }
-                if (qtype == DNS_TYPE_AAAA || qtype == DNS_TYPE_ANY) {
-                    zkey(wk, sizeof(wk), "AAAA", wname);
-                    char wv[LB_VAL_MAX];
-                    if (vk_get(wk, wv, sizeof(wv)) && !QNAME_EXISTS()) {
-                        found = 1;
-                        off = emit_addr_rrset(resp, off, resp_len, qname, DNS_TYPE_AAAA, wv,
-                                              dnssec_ok, &answers);
-                    }
-                }
-            }
+            emit_ctx_t c = {resp, off, resp_len, dnssec_ok, &answers};
+            if (!answer_at(&c, wname, qname, qtype) && answers == 0 && qtype != DNS_TYPE_CNAME &&
+                qtype != DNS_TYPE_ANY)
+                answer_cname(&c, wname, qname, qtype);
+            off = c.off;
         }
     }
 
-#undef QNAME_EXISTS
 finish_answer:
     if (t_view_failed) {
         t_pend.active = 0;
@@ -9974,14 +9959,12 @@ finish_answer:
             STAT_INC(g_stat_servfail);
         } else {
             if (np == 0 && found) {
-                /* Only a static wildcard owner matched (type absent there):
-                 * RFC 9824 §3.3 — the NODATA bitmap is the wildcard's. */
-                const char *dot = strchr(qname, '.');
-                if (dot) {
-                    char wname[256];
-                    snprintf(wname, sizeof(wname), "*%s", dot);
-                    static_types_at(wname, ptypes, &np, NAME_TYPES_MAX);
-                }
+                /* RFC 9824 §3.3: the NODATA bitmap is that of the wildcard. */
+                int went = 0;
+                if (wname[0])
+                    np = name_types_present(wname, ptypes, NAME_TYPES_MAX, &went);
+                if (np < 0)
+                    np = 0;
             }
             int is_apex = t_zone && streq_ci(qname, t_zone->name);
             /* An empty non-terminal (D2) exists: NODATA, and its compact-

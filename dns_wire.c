@@ -2150,6 +2150,23 @@ int canon_rdata(const uint8_t *pkt, int plen, int rdoff, int rdlen, uint16_t rty
                 return -1;
             return 6 + n;
         }
+        case DNS_TYPE_NAPTR: {
+            int q = 4; /* order, preference; then three character-strings */
+            for (int i = 0; i < 3; i++) {
+                if (q >= rdlen || q + 1 + pkt[rdoff + q] > rdlen)
+                    return -1;
+                q += 1 + pkt[rdoff + q];
+            }
+            if (q >= rdlen || q > outsz)
+                return -1;
+            memcpy(out, pkt + rdoff, (size_t) q);
+            if (name_from_wire(pkt, plen, rdoff + q, nm, sizeof(nm)) < 0)
+                return -1;
+            int n = name_to_wire(nm, out + q, outsz - q);
+            if (n < 0)
+                return -1;
+            return q + n;
+        }
         case DNS_TYPE_SOA: {
             int a = name_from_wire(pkt, plen, rdoff, nm, sizeof(nm));
             if (a < 0)
