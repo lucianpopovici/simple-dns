@@ -586,7 +586,7 @@ change gate.
 | 5 | **Done** — Writers, schema 2.x switch | Add 3 | 2, 4 |
 | 6 | **Done** — `tools/dns-secret` | Add 4 | 3, 5 |
 | 7 | **Done** — Dashboard | Add 5 | 6 |
-| 8 | KSK in an HSM — moved to Phase 6 | Add 6 | 5 |
+| 8 | **Done** — KSK in an HSM, in Phase 6 | Add 6 | 5 |
 
 **Release steps 1 and 2 on their own, before the rest.** Builds without them overwrite
 an unreadable KSK, and crash when keys are reloaded under load, including during an

@@ -408,6 +408,12 @@ static int client_has(const char *keys, sec_class_t c, const char *tag, int *req
     return 0;
 }
 
+/* Sentinel names its two connections itself: sentinel-<8 hex digits>-cmd and -pubsub. */
+static int is_sentinel(const char *name) {
+    return strncmp(name, "sentinel-", 9) == 0 && strspn(name + 9, "0123456789abcdef") == 8 &&
+           (strcmp(name + 17, "-cmd") == 0 || strcmp(name + 17, "-pubsub") == 0);
+}
+
 /* Report connected clients that could not cope with what is about to happen: those too
  * old to read a sealed secret (enable and reseal), without the key it will be sealed
  * with, or (disable) that refuse plaintext. `classes` holds the classes stored. */
@@ -428,6 +434,8 @@ static int bad_clients(job_t job, unsigned classes) {
         field(l, "cmd", cmd, sizeof(cmd));
         if (strpbrk(flags, "SM"))
             continue; /* a replica, or our own master */
+        if (is_sentinel(name))
+            continue;
         size_t pl = strlen(VKC_CLIENT_NAME);
         if (strncmp(name, VKC_CLIENT_NAME, pl) != 0 || (name[pl] && name[pl] != ':')) {
             if (job != DO_UNSEAL)
