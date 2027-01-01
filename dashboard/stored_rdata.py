@@ -103,9 +103,9 @@ def _record(rtype: str, r: _Reader) -> str:
             parts.append(r.chars())
         return " ".join(f'"{_text(p, bytes([0x5c, 0x22]))}"' for p in parts)
     if rtype == "CAA":
-        return f"{r.num(1)}|{_text(r.chars(), b"")}|{_text(r.rest(), b"")}"
+        return f"{r.num(1)}|{_text(r.chars(), b'')}|{_text(r.rest(), b'')}"
     if rtype == "URI":
-        return f"{r.num(2)}|{r.num(2)}|{_text(r.rest(), b"")}"
+        return f"{r.num(2)}|{r.num(2)}|{_text(r.rest(), b'')}"
     if rtype == "SSHFP":
         return f"{r.num(1)}|{r.num(1)}|{r.rest().hex()}"
     if rtype == "TLSA":
