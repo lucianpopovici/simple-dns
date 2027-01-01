@@ -422,6 +422,20 @@ def list_zones() -> list[str]:
     return zones
 
 
+VIEW_LABEL = "._view."
+# Always the public ones at a zone's own name (dnsd, view_owns)
+VIEW_NOT_AT_APEX = ("SOA", "NS", "DS", "CNAME", "DNSKEY", "CDS", "CDNSKEY", "ZONEMD", "CSYNC")
+
+
+def view_split(zone: str) -> tuple[str, str]:
+    """A view of a zone is stored as the zone <view>._view.<zone>: (view, zone), or
+    ("", zone) for a zone proper."""
+    view, label, base = zone.partition(VIEW_LABEL)
+    if label and re.fullmatch("[a-z0-9-]{1,32}", view):
+        return view, base
+    return "", zone
+
+
 def resolve_zone(name: str) -> str:
     """Longest-suffix match of a record name against the configured zones,
     mirroring dnsd/apid zone selection.  Falls back to config:zone_name."""
@@ -429,10 +443,33 @@ def resolve_zone(name: str) -> str:
     best, best_len = "", -1
     for z in list_zones():
         zl = len(z)
+        if view_split(z)[0]:
+            continue  # only ever chosen by name
         if name == z or name.endswith("." + z):
             if zl > best_len:
                 best, best_len = z, zl
     return best or (vk_get("config:zone_name") or "")
+
+
+def mark_replaced(records: list[dict]) -> None:
+    """Give each public record the views whose clients do not get it: those with any record
+    at its name, or at the zone's own name one of its type."""
+    served = set(list_zones())
+    names, types = {}, {}
+    for r in records:
+        if r["view"] and r["view"] + VIEW_LABEL + r["zone"] in served:
+            names.setdefault((r["zone"], r["name"]), set()).add(r["view"])
+            types.setdefault((r["zone"], r["type"]), set()).add((r["name"], r["view"]))
+    for r in records:
+        r["replaced"] = []
+        if r["view"]:
+            continue
+        if r["name"] == r["zone"]:
+            if r["type"] not in VIEW_NOT_AT_APEX:
+                r["replaced"] = sorted(v for n, v in types.get((r["zone"], r["type"]), ())
+                                       if n == r["name"])
+        else:
+            r["replaced"] = sorted(names.get((r["zone"], r["name"]), ()))
 
 
 def get_zone_records() -> list[dict]:
@@ -451,16 +488,19 @@ def get_zone_records() -> list[dict]:
             zone  = parts[1] if len(parts) > 1 else "?"
             rtype = parts[2] if len(parts) > 2 else "?"
             name  = parts[3] if len(parts) > 3 else "?"
+            view, base = view_split(zone)
             records.append({
                 "key":   k,
                 "ns":    ns,
-                "zone":  zone,
+                "zone":  base,
+                "view":  view,
                 "type":  rtype,
                 "name":  name,
                 "value": v or "",
                 "ttl":   t,
             })
-        return sorted(records, key=lambda r: (r["zone"], r["name"], r["type"]))
+        mark_replaced(records)
+        return sorted(records, key=lambda r: (r["zone"], r["name"], r["view"], r["type"]))
     except ValkeyError:
         return []
 
@@ -503,6 +543,31 @@ def get_dnssec_info() -> dict:
     info["nsec3_iters"] = vk_get("config:nsec3_iters") or "1"
     info["nsec3_salt"]  = vk_get("config:nsec3_salt")  or "(none)"
     return info
+
+
+def get_ksk_info() -> list[dict]:
+    """The KSK of every zone that dnsd has keys for: where it is, a rollover, how long the
+    signatures by an HSM last, and the DS that dns-secret ds-check has seen."""
+    try:
+        zones = {k.split(":")[1] for n in ("ksk", "ksk_pub") for k in vk.scan_match(f"dnssec:*:{n}")}
+    except ValkeyError:
+        return []
+    metrics = fetch_metrics()["raw"]
+    out = []
+    for z in sorted(zones):
+        left = metrics.get(f'dns_ksk_sig_expires_seconds{{zone="{z}"}}')
+        seen = (vk_get(f"parent_ds:{z}") or "").split("|")
+        ds = "never looked (dns-secret ds-check)"
+        if len(seen) == 5:
+            tags = sorted({"/".join(d.split("/")[:2]) for d in seen[4].split(",") if d})
+            ds = ", ".join(tags) or "none"
+            if seen[0].isdigit() and time.time() - int(seen[0]) > 3600:
+                ds += " (looked more than an hour ago)"
+        out.append({"zone": z, "hsm": vk_get(f"dnssec:{z}:ksk_source") == "hsm",
+                    "phase": (vk_get(f"dnssec:{z}:ksk_rollover") or "").split("|")[0],
+                    "days": int(left) // 86400 if left and left.lstrip("-").isdigit() else None,
+                    "ds": ds})
+    return out
 
 
 def run_tool(path, args, stdin=None):
@@ -1487,12 +1552,23 @@ RECORDS_TMPL = r"""
         <div class="form-field">
           <label>Value</label>
           <input name="value" placeholder="192.168.1.10" required>
-          <span class="hint">A/AAAA: IP · MX: prio|host · SRV: ttl|prio|weight|port|target · TXT: text</span>
+          <span class="hint">A/AAAA: IP · MX: prio|host · SRV: prio|weight|port|target · TXT: text</span>
         </div>
         <div class="form-field">
-          <label>TTL (0 = persist)</label>
+          <label>TTL (seconds)</label>
           <input name="ttl" type="number" value="300" min="0">
+          <span class="hint">A ddns record is also deleted after this time (0 = never).</span>
         </div>
+        {% if views %}
+        <div class="form-field">
+          <label>View</label>
+          <select name="view">
+            <option value="">— public —</option>
+            {% for z, v, base in views %}<option value="{{ z }}">{{ v }} ({{ base }})</option>{% endfor %}
+          </select>
+          <span class="hint">A name in a view replaces the whole public name for its clients.</span>
+        </div>
+        {% endif %}
       </div>
       <div style="margin-top:14px">
         <button type="submit" class="btn btn-success">⊕ Add / Update Record</button>
@@ -1521,9 +1597,10 @@ RECORDS_TMPL = r"""
         {% for r in records %}
         <tr>
           <td><span class="badge badge-{{ r.ns }}">{{ r.ns }}</span></td>
-          <td class="dim">{{ r.zone }}</td>
+          <td class="dim">{{ r.zone }}{% if r.view %} <span class="badge">view {{ r.view }}</span>{% endif %}</td>
           <td>{{ r.type|safe_badge }}</td>
-          <td class="name">{{ r.name }}</td>
+          <td class="name">{{ r.name }}{% if r.replaced %}
+            <span class="ttl-badge">replaced in view {{ r.replaced|join(", ") }}</span>{% endif %}</td>
           <td class="val" title="{{ r.value }}">{{ r.value[:80] }}{% if r.value|length > 80 %}…{% endif %}</td>
           <td>
             {% if r.ttl == -1 %}<span class="ttl-badge">∞</span>
@@ -1551,8 +1628,9 @@ RECORDS_TMPL = r"""
 @app.route("/records")
 def records():
     recs = [r for r in get_zone_records() if r["ns"] == "zone"]
+    views = [(z, *view_split(z)) for z in list_zones() if view_split(z)[0]]
     return render(RECORDS_TMPL, active="records", page_title="Zone Records",
-                  records=recs, rtypes=RECORD_TYPES)
+                  records=recs, rtypes=RECORD_TYPES, views=views)
 
 
 @app.route("/ddns")
@@ -1576,13 +1654,56 @@ def record_upsert():
     if not zone:
         flash(f"No authoritative zone configured for {name}.", "error")
         return redirect(request.referrer or url_for("records"))
-    key = f"{ns}:{zone}:{rtype}:{name}"
+    target = request.form.get("view", "")
+    if target:
+        return view_upsert(target, zone, ns, rtype, name, value, ttl)
+    if ns == "ddns":  # a lease: it expires by itself
+        store_record(zone, f"ddns:{zone}:{rtype}:{name}", value, max(ttl, 0))
+    else:
+        store_record(zone, f"zone:{zone}:{rtype}:{name}", with_ttl(rtype, value, ttl))
+    return redirect(request.referrer or url_for("records"))
+
+
+def serial_key(zone: str) -> str:
+    """As in apid and dnsd: the primary zone has a key of its own."""
+    if zone.lower() == (vk_get("config:zone_name") or "").lower():
+        return "config:zone_serial"
+    return f"config:zone:{zone}:serial"
+
+
+def with_ttl(rtype: str, value: str, ttl: int) -> str:
+    """The stored form, ttl|value. A TTL that is in the value already stays."""
+    first, _, rest = value.partition("|")
+    fields = {"A": 2, "AAAA": 2, "CNAME": 2, "NS": 2, "PTR": 2, "MX": 3, "SRV": 5}.get(rtype)
+    if fields and rest and first.isdigit() and value.count("|") >= fields - 1:
+        return value
+    return f"{ttl if ttl > 0 else 300}|{value}"
+
+
+def store_record(zone: str, key: str, value: str, expire: int = 0) -> None:
+    """Store a record with one step of its zone's serial, so that secondaries fetch it."""
     try:
-        vk.set(key, value, ex=ttl)
+        vk.txn(("SET", key, value, *(("EX", expire) if expire else ())), ("INCR", serial_key(zone)))
         flash(f"Set {key} = {value[:60]}", "success")
     except ValkeyError as e:
         flash(f"Valkey error: {e}", "error")
-    return redirect(request.referrer or url_for("records"))
+
+
+def view_upsert(target: str, zone: str, ns: str, rtype: str, name: str, value: str, ttl: int):
+    """Store a record in the view `target` (its zone name) of `zone`."""
+    view, base = view_split(target)
+    back = redirect(request.referrer or url_for("records"))
+    if ns != "zone":
+        flash("A view has no dynamic records.", "error")
+    elif not view or target not in list_zones():
+        flash("That view does not exist. Nothing was stored.", "error")
+    elif base != zone or not (name == base or name.endswith("." + base)):
+        flash(f"{name} is not in {base}. Nothing was stored.", "error")
+    elif name == base and rtype in VIEW_NOT_AT_APEX:
+        flash(f"A view cannot have {rtype} at {base}.", "error")
+    else:
+        store_record(target, f"zone:{target}:{rtype}:{name}", with_ttl(rtype, value, ttl))
+    return back
 
 
 @app.route("/records/delete", methods=["POST"])
@@ -1592,7 +1713,10 @@ def record_delete():
         flash("No key specified.", "error")
         return redirect(url_for("records"))
     try:
-        vk.delete(key)
+        if key.startswith(("zone:", "ddns:")):
+            vk.txn(("DEL", key), ("INCR", serial_key(key.split(":", 2)[1])))
+        else:
+            vk.delete(key)
         flash(f"Deleted {key}", "success")
     except ValkeyError as e:
         flash(f"Valkey error: {e}", "error")
@@ -2123,6 +2247,28 @@ DNSSEC_TMPL = r"""
   </div>
 </div>
 
+<div class="panel">
+  <div class="panel-header"><span class="panel-title">Key signing keys</span></div>
+  <div class="panel-body" style="padding:0">
+    <table class="data-table">
+      <thead><tr><th>Zone</th><th>KSK</th><th>Rollover</th><th>Signatures</th><th>DS at the parent (tag/algorithm)</th></tr></thead>
+      <tbody>
+        {% for k in ksks %}
+        <tr>
+          <td class="name">{{ k.zone }}</td>
+          <td>{{ "HSM" if k.hsm else "Valkey" }}</td>
+          <td>{{ k.phase or "none" }}</td>
+          <td>{% if k.days is not none %}<span {% if k.days < 5 %}style="color:var(--red)"{% endif %}>
+            {{ k.days }} days left{% if k.days < 5 %}: not renewed, see RUNBOOK.md{% endif %}</span>
+            {% elif k.hsm %}not known{% else %}made by dnsd{% endif %}</td>
+          <td>{{ k.ds }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
 <!-- Key regeneration -->
 <div class="panel">
   <div class="panel-header"><span class="panel-title">⚠ Key Management</span></div>
@@ -2148,7 +2294,8 @@ DNSSEC_TMPL = r"""
 
 @app.route("/dnssec")
 def dnssec_page():
-    return render(DNSSEC_TMPL, active="dnssec", page_title="DNSSEC", dnssec=get_dnssec_info())
+    return render(DNSSEC_TMPL, active="dnssec", page_title="DNSSEC", dnssec=get_dnssec_info(),
+                  ksks=get_ksk_info())
 
 
 @app.route("/dnssec/save", methods=["POST"])

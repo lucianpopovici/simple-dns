@@ -41,6 +41,7 @@ typedef struct {
     int ede;             /* reason= of the rule, or -1 */
     uint32_t ttl_max;    /* 0 = no cap */
     const pol_filter_t *filter;
+    const char *view; /* of the policy (CLAUDE-views.md), or NULL; valid like filter */
     pol_identity_t id;
     pol_binding_t binding; /* of the client's address, all empty if none */
     struct pol_snapshot *snap;
@@ -56,6 +57,8 @@ void pol_live_start(const pol_live_cfg_t *cfg);
 void pol_live_reload(void);
 
 int pol_live_enabled(void);
+/* Is a policy in force that puts its clients in this view (CLAUDE-views.md)? */
+int pol_live_gives_view(const char *view);
 /* 0 if policy is off (nothing to release). */
 int pol_live_eval(const pol_client_t *c, const char *qname, uint16_t qtype, int count,
                   pol_decision_t *d);

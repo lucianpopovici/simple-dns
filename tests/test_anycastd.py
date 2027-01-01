@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """tools/anycastd against a DNS server that can be made to fail, with a stub in
 place of birdc (CLAUDE-anycast.md Add 6; `make check-anycastd`)."""
+import http.server
 import json
 import os
 import shutil
@@ -61,7 +62,7 @@ class Dns:
 
     def __init__(self, hosts):
         self.mode = "ok"
-        self.soas = 0
+        self.soas = {}  # by address: each is judged on its own
         self.seen = []
         probe = socket.socket()
         probe.bind(("127.0.0.1", 0))
@@ -78,7 +79,7 @@ class Dns:
             for fn, s in ((self.udp, u), (self.tcp, t)):
                 threading.Thread(target=fn, args=(s,), daemon=True).start()
 
-    def answer(self, q, over_tcp):
+    def answer(self, q, over_tcp, host):
         end = q.index(b"\0", 12) + 5
         question = q[12:end]
         qtype = struct.unpack(">H", question[-4:-2])[0]
@@ -89,10 +90,10 @@ class Dns:
         record = b"\xc0\x0c" + struct.pack(">HHIH", qtype, 1, 60, 0)
         if qtype == 6:
             if not over_tcp:
-                self.soas += 1
+                self.soas[host] = self.soas.get(host, 0) + 1
             an = b"\xc0\x0c" + struct.pack(">HHIH", 6, 1, 60, len(soa_rdata)) + soa_rdata
             body = 1
-            if self.mode == "third" and self.soas % 3 == 0:
+            if self.mode == "third" and self.soas.get(host, 0) % 3 == 0:
                 rcode, an, body = 2, b"", 0
         elif q[2] & 1:  # recursive
             if b"good" in labels or self.mode == "ok":
@@ -111,7 +112,7 @@ class Dns:
     def udp(self, s):
         while True:
             q, frm = s.recvfrom(4096)
-            a = self.answer(q, False)
+            a = self.answer(q, False, s.getsockname()[0])
             if a:
                 s.sendto(a, frm)
 
@@ -122,7 +123,7 @@ class Dns:
                 c.settimeout(2)
                 try:
                     q = c.recv(4096)[2:]
-                    a = self.answer(q, True)
+                    a = self.answer(q, True, s.getsockname()[0])
                     if a:
                         c.sendall(struct.pack(">H", len(a)) + a)
                 except OSError:
@@ -274,7 +275,7 @@ def main():
     dns.mode = "dead"
     node.wait(down, 5)
     before = len(node.changes("svc_dnsd4"))
-    dns.mode, dns.soas = "third", 0
+    dns.mode, dns.soas = "third", {}
     time.sleep(8)
     check(down() and len(node.changes("svc_dnsd4")) == before,
           "failing every third check for a while: no announcement")
@@ -339,6 +340,43 @@ def main():
     check(rec.on("svc_res4"), "one name that resolves is enough")
     rec.stop()
 
+    print("-- views")
+    page = {"text": ""}
+
+    class Metrics(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(page["text"].encode())
+
+        def log_message(self, *a):
+            pass
+    dns.mode = "ok"
+    web = http.server.HTTPServer(("127.0.0.1", 0), Metrics)
+    threading.Thread(target=web.serve_forever, daemon=True).start()
+    vw = Node(tmp, settings(dns.port, ["127.0.0.1"], name="vw", last=False,
+                            extra='zone = "example.com"\nviews = ["inside", "lab@Other.test"]\n'
+                                  f"metrics_port = {web.server_address[1]}"))
+    ready = ('dns_view_ready{view="inside",zone="example.com"} 1\n'
+             'dns_view_ready{view="lab",zone="other.test"} %d\n')
+    vw.start()
+    time.sleep(3)
+    check(not vw.on("svc_vw4"), "not announced without the views")
+    page["text"] = ready % 0
+    time.sleep(3)
+    check(not vw.on("svc_vw4") and "view lab of other.test is not ready" in vw.cmd("status").stdout,
+          "nor when one is not ready, and status says which")
+    page["text"] = ready % 1
+    check(vw.wait(lambda: vw.on("svc_vw4"), 8), "announced with both")
+    page["text"] = ready % 0
+    check(vw.wait(lambda: not vw.on("svc_vw4"), 5), "withdrawn when one goes")
+    page["text"] = ready % 1
+    vw.wait(lambda: vw.on("svc_vw4"), 8)
+    web.shutdown()
+    web.server_close()
+    check(vw.wait(lambda: not vw.on("svc_vw4"), 5), "and when dnsd does not say")
+    vw.stop()
+
     print("-- settings that are refused")
     for why, text in (
             ("no zone", settings(dns.port, hosts, extra="")),
@@ -346,6 +384,7 @@ def main():
             ("a name that is not a BIRD symbol", settings(dns.port, hosts, name='"a b"')),
             ("one domain only", settings(dns.port, hosts,
                                          extra='kind="recursive"\nnames=["a.same.test", "b.same.test."]')),
+            ("a bad view", settings(dns.port, hosts, extra='zone="x.test"\nviews=["A b"]')),
             ("an unknown setting", settings(dns.port, hosts,
                                             extra='zone="x.test"\nfail_afer=1'))):
         bad = Node(tmp, text)

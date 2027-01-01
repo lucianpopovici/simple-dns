@@ -245,8 +245,8 @@ static void resolve_zone(const char *name, char *out, int outsz) {
     for (int i = 0; i < nz; i++) {
         const char *z = zns[i];
         size_t zl = strlen(z);
-        if (zl == 0 || zl > nl)
-            continue;
+        if (zl == 0 || zl > nl || dns_view_base(z))
+            continue; /* a view is only ever named by view= */
         int m = (zl == nl && strcasecmp(name, z) == 0) ||
                 (nl > zl + 1 && name[nl - zl - 1] == '.' && strcasecmp(name + nl - zl, z) == 0);
         if (m && zl > best) {
@@ -321,7 +321,7 @@ __attribute__((warn_unused_result)) static int txn_del_and_bump(const char *zn,
     for (int i = 0; i < n; i++)
         vkc_txn_queue(&t, 2, "DEL", keys[i]);
     vkc_txn_queue(&t, 2, "INCR", ikey);
-    vkc_reply_t out[16];
+    vkc_reply_t out[24];
     int ok = vkc_txn_commit(&t, out) == n + 1;
     pthread_mutex_unlock(&g_vk_mutex);
     if (!ok) {
@@ -819,6 +819,97 @@ static int api_valkey_down(api_resp_t *rs) {
     return t_vk_err;
 }
 
+/* The view= of a management call, in the body or the query: 1 found, 0 none, or -1 with the
+ * answer sent. An empty or bad one is an error: without it, the record would be public. */
+static int req_view(const api_req_t *rq, api_resp_t *rs, char *view, int cap) {
+    char other[DNS_VIEW_LEN + 8] = "";
+    int in_body = rq->body && qs_get((const char *) rq->body, "view", view, cap);
+    int in_qs = qs_get(rq->qs, "view", in_body ? other : view, in_body ? (int) sizeof(other) : cap);
+    if (!in_body && !in_qs)
+        return 0;
+    if (!dns_view_name_ok(view) || (in_body && in_qs && strcmp(view, other) != 0)) {
+        api_send(rs, 400, "bad view: 1 to 32 of a-z, 0-9 and '-'\n");
+        return -1;
+    }
+    return 1;
+}
+
+/* The zone_table entry of a view of zn: 1 there, 0 absent, -1 = not known (answer sent) or no
+ * possible name. vz gets the name of its zone. */
+static int view_lookup(api_resp_t *rs, const char *view, const char *zn, char *vz, size_t cap) {
+    char k[300], val[2048];
+    int n = snprintf(vz, cap, "%s" DNS_VIEW_LABEL "%s", view, zn);
+    if (n < 0 || n > 240) { /* zone_table:<it> has to fit where keys are listed */
+        api_send(rs, 400, "the zone's name is too long for a view\n");
+        return -1;
+    }
+    snprintf(k, sizeof(k), "zone_table:%s", vz);
+    int there = vk_get(k, val, sizeof(val));
+    return !there && api_valkey_down(rs) ? -1 : there;
+}
+
+/* Replace zn, the zone of `name`, by the given view of it. 0 = the answer is sent. */
+static int view_for_record(api_resp_t *rs, const char *view, const char *name, uint16_t type,
+                           char *zn, size_t cap) {
+    char vz[256];
+    if (!dns_name_in_suffix(name, zn)) { /* resolve_zone falls back to the primary zone */
+        api_send(rs, 400, "no authoritative zone for that name\n");
+        return 0;
+    }
+    if (strcasecmp(name, zn) == 0 &&
+        (type == DNS_TYPE_SOA || type == DNS_TYPE_NS || type == DNS_TYPE_DS ||
+         type == DNS_TYPE_CNAME || type == DNS_TYPE_DNSKEY || type == DNS_TYPE_CDS ||
+         type == DNS_TYPE_CDNSKEY || type == DNS_TYPE_ZONEMD || type == DNS_TYPE_CSYNC)) {
+        api_send(rs, 400, "a view cannot have that type at the zone's own name\n");
+        return 0;
+    }
+    int there = view_lookup(rs, view, zn, vz, sizeof(vz));
+    if (there == 0)
+        api_send(rs, 404, "that zone has no such view: make it with /zone/add\n");
+    if (there <= 0)
+        return 0;
+    safe_strcpy(zn, vz, cap);
+    return 1;
+}
+
+/* A comma-separated list of addresses, with a prefix length or a port. */
+static int addr_list_ok(const char *v) {
+    return strspn(v, "0123456789abcdefABCDEF.:/, ") == strlen(v);
+}
+
+/* Put new lists (NULL: keep) into fields 8 and 9 of a zone_table value. */
+static int view_set_lists(const char *old, const char *allow, const char *notify, char *head,
+                          size_t hcap, char *out, size_t cap) {
+    const char *f[9] = {old};
+    for (int i = 1; i < 9; i++) {
+        const char *bar = strchr(f[i - 1], '|');
+        if (!bar)
+            return 0;
+        f[i] = bar + 1;
+    }
+    if ((size_t) (f[7] - old) >= hcap)
+        return 0;
+    memcpy(head, old, (size_t) (f[7] - old));
+    head[f[7] - old] = 0;
+    const char *rest = f[8] + strcspn(f[8], "|"); /* "" or |soa_ttl */
+    int n =
+        snprintf(out, cap, "%s%.*s|%.*s%s", head,
+                 allow ? (int) strlen(allow) : (int) (f[8] - f[7] - 1), allow ? allow : f[7],
+                 notify ? (int) strlen(notify) : (int) (rest - f[8]), notify ? notify : f[8], rest);
+    return n > 0 && (size_t) n < cap;
+}
+
+/* How many zone_table entries match, or -1. */
+static int count_zones(const char *pattern) {
+    char keys[MAX_ZONES_LIST][256];
+    int n = -1;
+    pthread_mutex_lock(&g_vk_mutex);
+    if (vkc_ensure_to(&vk, g_valkey_host, g_valkey_port, g_valkey_pass) >= 0)
+        n = vkc_scan_keys(&vk, pattern, keys, MAX_ZONES_LIST);
+    pthread_mutex_unlock(&g_vk_mutex);
+    return n;
+}
+
 static void api_handle(const api_req_t *rq, api_resp_t *rs) {
     t_vk_err = 0;
     const char *method = rq->method;
@@ -908,6 +999,14 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
     }
     if (store_lost()) {
         api_send(rs, 503, "Valkey has lost its data\n");
+        return;
+    }
+    char view[DNS_VIEW_LEN + 8] = "";
+    if (req_view(rq, rs, view, sizeof(view)) < 0)
+        return;
+    if (view[0] && strcmp(path, "/zone") && strcmp(path, "/zone/add") &&
+        strcmp(path, "/zone/del")) {
+        api_send(rs, 400, "view= is for /zone, /zone/add and /zone/del\n");
         return;
     }
     char hostname[256] = {0};
@@ -1069,6 +1168,8 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
             api_send(rs, 400, "no authoritative zone for that name\n");
             return;
         }
+        if (view[0] && !view_for_record(rs, view, name, rt, zn, sizeof(zn)))
+            return;
         char vkey[600], vval[1024];
         snprintf(vkey, sizeof(vkey), "zone:%s:%s:%s", zn, type2str(rt), name);
         if (rt == 15)
@@ -1106,8 +1207,10 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
             api_send(rs, 400, "no authoritative zone for that name\n");
             return;
         }
-        char keybufs[12][600];
-        const char *dkeys[12];
+        if (view[0] && !view_for_record(rs, view, name, DNS_TYPE_ANY, zn, sizeof(zn)))
+            return;
+        char keybufs[18][600];
+        const char *dkeys[18];
         int nd = 0;
         if (type[0]) {
             uint16_t rt = str2type(type);
@@ -1118,8 +1221,9 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
             snprintf(keybufs[0], sizeof(keybufs[0]), "zone:%s:%s:%s", zn, type2str(rt), name);
             dkeys[nd++] = keybufs[0];
         } else {
-            const char *ts[] = {"A",   "AAAA",  "CNAME", "MX",    "TXT", "NS", "SRV",
-                                "CAA", "SSHFP", "TLSA",  "DNAME", "LOC", NULL};
+            const char *ts[] = {"A",    "AAAA",  "CNAME", "MX",    "TXT", "NS",  "SRV",
+                                "CAA",  "SSHFP", "TLSA",  "DNAME", "LOC", "URI", "NAPTR",
+                                "SVCB", "HTTPS", "PTR",   "DS",    NULL};
             for (int i = 0; ts[i]; i++) {
                 snprintf(keybufs[nd], sizeof(keybufs[nd]), "zone:%s:%s:%s", zn, ts[i], name);
                 dkeys[nd] = keybufs[nd];
@@ -1224,6 +1328,78 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
             snprintf(zrn, sizeof(zrn), "hostmaster.%s", zn);
         }
         char zkey[300], zval[2048];
+        if (strstr(zn, DNS_VIEW_LABEL) || (view[0] && !api_name_ok(zn, 0))) {
+            api_send(rs, 400, "bad name (a view is made with view=)\n");
+            return;
+        }
+        if (view[0]) {
+            char vz[256], primary[256] = "", val[2048];
+            snprintf(zkey, sizeof(zkey), "zone_table:%s", zn);
+            vk_get("config:zone_name", primary, sizeof(primary));
+            int served = strcasecmp(zn, primary) == 0 || vk_get(zkey, val, sizeof(val));
+            if (!served) {
+                if (!api_valkey_down(rs))
+                    api_send(rs, 404, "zone not found\n");
+                return;
+            }
+            /* who may transfer it, and whom to tell: with one of these, also for a view that
+             * exists; what is not given stays */
+            char allow[1024] = "", notify[1024] = "";
+            int lists = qs_get(bdy, "axfr_allow", allow, sizeof(allow)) ? 1 : 0;
+            lists |= qs_get(bdy, "notify", notify, sizeof(notify)) ? 2 : 0;
+            if (!addr_list_ok(allow) || !addr_list_ok(notify)) {
+                api_send(rs, 400, "bad axfr_allow or notify: addresses, separated by commas\n");
+                return;
+            }
+            int there = view_lookup(rs, view, zn, vz, sizeof(vz));
+            if (there < 0)
+                return;
+            if (there && !lists) {
+                api_send(rs, 409, "that view exists\n");
+                return;
+            }
+            snprintf(zkey, sizeof(zkey), "zone_table:%s", vz);
+            if (there) {
+                char head[700], new[2900];
+                if (!vk_get(zkey, val, sizeof(val)) ||
+                    !view_set_lists(val, lists & 1 ? allow : NULL, lists & 2 ? notify : NULL, head,
+                                    sizeof(head), new, sizeof(new))) {
+                    if (!api_valkey_down(rs))
+                        api_send(rs, 409, "the view's zone_table entry is not usable\n");
+                    return;
+                }
+                if (!vk_set(zkey, new, 0)) {
+                    api_send(rs, 503, "not stored: Valkey did not take the change\n");
+                    return;
+                }
+                dns_log(LOG_NOTICE, "[Zone] Changed the transfers of view %s of %s\n", view, zn);
+                api_send(rs, 200, "ok: changed\n");
+                return;
+            }
+            int nz = count_zones("zone_table:*");
+            snprintf(zkey, sizeof(zkey), "zone_table:%s", primary);
+            if (nz >= 0 && primary[0] && !vk_get(zkey, val, sizeof(val)))
+                nz++; /* dnsd serves it without an entry */
+            if (nz < 0 || nz >= MAX_ZONES_LIST) {
+                /* dnsd would not serve it, and give its clients the public answers */
+                api_send(rs, nz < 0 ? 503 : 409,
+                         nz < 0 ? "Valkey cannot be read\n" : "no room: 64 zones and views\n");
+                return;
+            }
+            snprintf(zkey, sizeof(zkey), "zone_table:%s", vz);
+            char vval[2900];
+            snprintf(vval, sizeof(vval), "%s|%s|1|3600|900|604800|300|%s|%s", zmn, zrn, allow,
+                     notify); /* no list: nobody can transfer it, nobody is told */
+            if (!vk_set(zkey, vval, 0)) {
+                api_send(rs, 503, "not stored: Valkey did not take the change\n");
+                return;
+            }
+            dns_log(LOG_NOTICE, "[Zone] Added view %s of %s\n", view, zn);
+            char rb[400];
+            snprintf(rb, sizeof(rb), "ok: view %s of %s added\n", view, zn);
+            api_send(rs, 201, rb);
+            return;
+        }
         snprintf(zkey, sizeof(zkey), "zone_table:%s", zn);
         /* mname|rname|serial|refresh|retry|expire|minimum|axfr_allow|notify_targets */
         snprintf(zval, sizeof(zval), "%s|%s|1|3600|900|604800|300|127.0.0.1|", zmn, zrn);
@@ -1250,7 +1426,21 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
             api_send(rs, 400, "name required\n");
             return;
         }
-        char zkey[300];
+        char zkey[340], vz[256];
+        if (view[0]) {
+            if (view_lookup(rs, view, zn, vz, sizeof(vz)) < 0)
+                return;
+            safe_strcpy(zn, vz, sizeof(zn));
+        } else if (!dns_view_base(zn)) {
+            snprintf(zkey, sizeof(zkey), "zone_table:*" DNS_VIEW_LABEL "%s", zn);
+            int nv = count_zones(zkey);
+            if (nv != 0) {
+                api_send(rs, nv < 0 ? 503 : 409,
+                         nv < 0 ? "Valkey cannot be read\n"
+                                : "the zone has views: delete them first\n");
+                return;
+            }
+        }
         snprintf(zkey, sizeof(zkey), "zone_table:%s", zn);
         int nd = vk_del(zkey);
         if (nd < 0) {

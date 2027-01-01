@@ -1,0 +1,9 @@
+[Unit]
+Description=Sign with the KSKs in the HSM every minute
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+
+[Install]
+WantedBy=timers.target

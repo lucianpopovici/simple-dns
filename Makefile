@@ -33,8 +33,8 @@
 # Valkey) go with it: every daemon reads at least one secret.
 SECRET_SRC := secret.c
 SECRET_HDR := secret.h
-WIRE_SRC   := dns_wire.c $(SECRET_SRC) secret_vk.c
-WIRE_HDR   := dns_wire.h $(SECRET_HDR) secret_vk.h svc_listen.h
+WIRE_SRC   := dns_wire.c $(SECRET_SRC) secret_vk.c ksksig.c
+WIRE_HDR   := dns_wire.h $(SECRET_HDR) secret_vk.h ksksig.h svc_listen.h
 # Shared privilege-drop / chroot / seccomp sandbox (sandbox.c/h); linked by the
 # daemons that confine themselves after binding (dnsd, resolverd).
 # svc_listen.c/h (listen address lists, CLAUDE-anycast.md) goes with it: every
@@ -153,7 +153,7 @@ VERSION_FLAGS := -DBUILD_VERSION='"$(GIT_SHA)"' -DBUILD_DATE='"$(BUILD_DATE)"'
 # Phony targets
 # =============================================================================
 .PHONY: all prod debug clean sign sign-openssl verify install uninstall \
-        check check-enum-zone check-ksk-ds check-cds check-catalog check-scan-equivalence check-axfr-concurrency check-resolverd check-resolverd-cache check-resolverd-cache-race check-resolverd-pog check-resolverd-cookie check-dnssec check-dnssec-live check-dnssec-validate check-ent check-tcp-plain check-resolverd-stress check-resolverd-tsan check-client-identity check-xfr-tsig-required check-xfr-tsig-interop check-zone-serial check-record-cache check-write-failure check-store-lost check-xfr-types check-notify-changes check-store-durable check-backup check-key-sync check-dr check-sentinel check-enum-zone check-secret-write check-dns-secret check-qlog-escape check-sandbox-threads check-resolverd-acl check-resolverd-proxy check-relay-pool check-apid-concurrency check-mdnsd-lookup check-dashboard-csrf check-sidecar-sandbox check-oob-reads check-dashboard-throttle check-dashboard-secrets check-notify-secondary check-reload-serial check-reload-tsan check-dnsd-serve-stale check-valkey-reconnect check-rrsig-signer check-dnssec-key-safety check-dnssec-reload-race check-axfr check-ixfr check-ixfr-wrap check-ixfr-client check-xfr-client check-xfr-refresh check-xfr-tsig check-dot-mtls check-ddns-acl check-ddns-sweeper check-notify check-ptr check-role check-sig0 check-update-auth check-srp check-forwarder check-lb check-lb-health check-wire check-conformance check-frag check-negttl check-svcb check-zonemd check-csync check-dnsxl check-rr-rotate check-enum check-enum-provision check-apid-auth check-classless-atomic check-rollover-txn check-txn-atomicity check-2317 check-zoneversion check-xot check-parent-notify check-error-reporting check-id-server check-ari check-acme-challenges check-caa check-star check-dns0x20 check-serve-stale check-aggressive-nsec check-ede check-ddr check-dns64 check-dp check-dso check-doq check-doq-behaviour check-eppd fuzz-wire fuzz-response fuzz-dnsd fuzz-tlv fuzz-doq fuzz-eppd gen-signing-key help ossl-sanity doqd-ossl-sanity apid-deps-sanity check-apid-http2 fuzz-apid-h2 check-policy fuzz-policy check-secret check-secret-live fuzz-secret fuzz-keys policy-tools check-policy-store check-sync-policy check-policy-dnsd check-policy-resolverd check-policy-identity check-policy-geo bgp-tools check-bgp-asn check-asnfeedd fuzz-mrt check-doh3 fuzz-doh3 doh3d doh3d_debug doh3d-deps-sanity \
+        check check-ksk-hsm check-views check-enum-zone check-ksk-ds check-cds check-catalog check-scan-equivalence check-axfr-concurrency check-resolverd check-resolverd-cache check-resolverd-cache-race check-resolverd-pog check-resolverd-cookie check-dnssec check-dnssec-live check-dnssec-validate check-ent check-tcp-plain check-resolverd-stress check-resolverd-tsan check-client-identity check-xfr-tsig-required check-xfr-tsig-interop check-zone-serial check-record-cache check-write-failure check-store-lost check-xfr-types check-notify-changes check-store-durable check-backup check-key-sync check-dr check-sentinel check-enum-zone check-secret-write check-dns-secret check-qlog-escape check-sandbox-threads check-resolverd-acl check-resolverd-proxy check-relay-pool check-apid-concurrency check-mdnsd-lookup check-dashboard-csrf check-sidecar-sandbox check-oob-reads check-dashboard-throttle check-dashboard-secrets check-notify-secondary check-reload-serial check-reload-tsan check-dnsd-serve-stale check-valkey-reconnect check-rrsig-signer check-dnssec-key-safety check-dnssec-reload-race check-axfr check-ixfr check-ixfr-wrap check-ixfr-client check-xfr-client check-xfr-refresh check-xfr-tsig check-dot-mtls check-ddns-acl check-ddns-sweeper check-notify check-ptr check-role check-sig0 check-update-auth check-srp check-forwarder check-lb check-lb-health check-wire check-conformance check-frag check-negttl check-svcb check-zonemd check-csync check-dnsxl check-rr-rotate check-enum check-enum-provision check-apid-auth check-classless-atomic check-rollover-txn check-txn-atomicity check-2317 check-zoneversion check-xot check-parent-notify check-error-reporting check-id-server check-ari check-acme-challenges check-caa check-star check-dns0x20 check-serve-stale check-aggressive-nsec check-ede check-ddr check-dns64 check-dp check-dso check-doq check-doq-behaviour check-eppd fuzz-wire fuzz-response fuzz-dnsd fuzz-tlv fuzz-doq fuzz-eppd gen-signing-key help ossl-sanity doqd-ossl-sanity apid-deps-sanity check-apid-http2 fuzz-apid-h2 check-policy fuzz-policy check-secret check-secret-live fuzz-secret fuzz-keys policy-tools check-policy-store check-sync-policy check-policy-dnsd check-policy-resolverd check-policy-identity check-policy-geo bgp-tools check-bgp-asn check-asnfeedd fuzz-mrt check-doh3 fuzz-doh3 doh3d doh3d_debug doh3d-deps-sanity \
         certd certd_debug mdnsd mdnsd_debug apid apid_debug resolverd resolverd_debug doqd doqd_debug eppd eppd_debug
 
 # Fail fast, with an actionable message, if the OpenSSL paths are wrong —
@@ -1125,6 +1125,18 @@ tools/dns-secret: tools/dns_secret.c $(WIRE_SRC) $(WIRE_HDR) | ossl-sanity
 	@echo "  CC [TOOL]  $@"
 	@$(CC) $(CSTD) $(WARN) -O2 $(INCLUDES) -I. -o $@ $(filter %.c,$^) $(LIBS)
 
+# KSKs in an HSM (CLAUDE-ksk-hsm.md). Needs pkcs11.h: apt install libp11-kit-dev.
+P11_CFLAGS ?= $(shell pkg-config --cflags p11-kit-1 2>/dev/null)
+tools/ksk-signer: tools/ksk_signer.c $(WIRE_SRC) $(WIRE_HDR) | ossl-sanity
+	@echo "  CC [TOOL]  $@"
+	@$(CC) $(CSTD) $(WARN) -O2 $(INCLUDES) $(P11_CFLAGS) -I. -o $@ $(filter %.c,$^) $(LIBS) -ldl
+
+# The same rollovers with the KSK in SoftHSM (Adds 1 to 4). Needs softhsm2. Own Valkeys.
+check-ksk-hsm: $(BIN_DEBUG) tools/dns-secret tools/ksk-signer tests/test_ksk_hsm.py tests/test_ksk_ds.py tests/sealing.py tests/dnssec_keys.py
+	@echo "  CHECK  KSK in an HSM: SoftHSM, rollovers, renewal, loss (own Valkey, dnspython)"
+	@python3 -c 'import dns.dnssec, cryptography' 2>/dev/null || { echo "  SKIP  python3 dnspython/cryptography not installed"; exit $(if $(filter 1,$(CHECK_STRICT)),1,0); }; \
+	 CHECK_STRICT=$(CHECK_STRICT) DASH_PY=$(DASH_PY) python3 tests/test_ksk_hsm.py ./$(BIN_DEBUG)
+
 # Check a policy, ask it about a client, manage its versions in Valkey.
 tools/policy-test: tools/policy_test.c policy.c policy.h policy_store.c policy_store.h policy_geo.c policy_geo.h $(WIRE_SRC) $(WIRE_HDR) | ossl-sanity
 	@echo "  CC [TOOL]  $@"
@@ -1838,6 +1850,18 @@ check-enum-zone: $(BIN_DEBUG) apid_debug tests/test_enum_zone.py tests/test_writ
 	@echo "  CHECK  ENUM in its own zone: provisioning, keys, denials, transfer (own Valkey, dnspython, h2)"
 	@python3 -c 'import dns.query, h2' 2>/dev/null || { echo "  SKIP  python3 dnspython/h2 not installed"; exit $(if $(filter 1,$(CHECK_STRICT)),1,0); }; \
 	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_enum_zone.py .
+
+# Split-horizon views (CLAUDE-views.md), then the same with views that come and go under
+# ThreadSanitizer. Own Valkeys.
+check-views: $(BIN_DEBUG) dns_server_tsan apid_debug tools/policy-test tests/test_views.py tests/dashboard_views.py tests/test_write_failure.py tests/h2_probe.py tests/dnssec_keys.py tests/dnssec_validate.py
+	@echo "  CHECK  split-horizon views (own Valkey, dnspython)"
+	@python3 -c 'import dns.query, h2' 2>/dev/null || { echo "  SKIP  python3 dnspython/h2 not installed"; exit $(if $(filter 1,$(CHECK_STRICT)),1,0); }; \
+	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_views.py ./$(BIN_DEBUG) ./tools/policy-test && \
+	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_views.py write ./$(BIN_DEBUG) ./tools/policy-test ./apid_debug && \
+	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_views.py replicate ./$(BIN_DEBUG) ./tools/policy-test && \
+	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_views.py tsan ./dns_server_tsan ./tools/policy-test
+	@$(DASH_PY) tests/dashboard_views.py; rc=$$?; \
+	 if [ $$rc = 77 ]; then echo "  SKIP  dashboard records page: set DASH_PY"; exit 0; fi; exit $$rc
 
 check-enum-provision: apid_debug | ossl-sanity
 	@echo "  CHECK  RFC 6116 ENUM provisioning: apid /enum/provision -> zone:*:NAPTR:* (requires Valkey + openssl + curl)"
@@ -4449,6 +4473,8 @@ help:
 	@echo "  make check-backup  tools/dns-backup: take, check, restore (own Valkey)"
 	@echo "  make check-key-sync  dns-secret copy, and rollovers with two servers (own Valkey)"
 	@echo "  make check-dr  Disaster drill: the commands of RUNBOOK.md (own Valkey)"
+	@echo "  make check-views   Split-horizon views: different records for different clients (own Valkey)"
+	@echo "  make check-ksk-hsm  KSK in an HSM, with SoftHSM: rollovers, renewal, loss (own Valkey)"
 	@echo "  make check-ksk-ds  A KSK rollover waits for the DS of the parent zone (own Valkey)"
 	@echo "  make check-sentinel  Failover: every daemon follows Sentinel (own Valkeys, 3 minutes)"
 	@echo "  make check-record-cache  Record cache: no command when warm, no change hidden (own Valkey)"

@@ -20,7 +20,15 @@
 #define SEC_FILE_MAX 8192
 #define SEC_SEALED_MAX 65535 /* longest value a Valkey reply holds (VKC_BUF - 1) */
 
-typedef enum { SEC_NONE = 0, SEC_DNSSEC, SEC_TLS, SEC_ACME, SEC_AUTH, SEC_TOKEN } sec_class_t;
+typedef enum {
+    SEC_NONE = 0,
+    SEC_DNSSEC,
+    SEC_TLS,
+    SEC_ACME,
+    SEC_AUTH,
+    SEC_TOKEN,
+    SEC_KSKSIGN
+} sec_class_t;
 
 /* Results of sec_seal and sec_open: positive = usable. */
 enum {

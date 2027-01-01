@@ -93,6 +93,19 @@ int dns_name_in_suffix(const char *name, const char *suffix) {
     return 0;
 }
 
+static int view_name_len(const char *s, size_t n) {
+    return n >= 1 && n <= DNS_VIEW_LEN && strspn(s, "abcdefghijklmnopqrstuvwxyz0123456789-") >= n;
+}
+
+int dns_view_name_ok(const char *view) {
+    return view_name_len(view, strlen(view));
+}
+
+const char *dns_view_base(const char *zone) {
+    const char *l = strstr(zone, DNS_VIEW_LABEL);
+    return l && view_name_len(zone, (size_t) (l - zone)) ? l + strlen(DNS_VIEW_LABEL) : NULL;
+}
+
 void safe_strcpy(char *dst, const char *src, size_t dstsz) {
     if (dstsz == 0)
         return;
@@ -3326,7 +3339,7 @@ int schema_version_check(const char *stored) {
         return SCHEMA_MALFORMED;
     if (major < 0 || minor < 0)
         return SCHEMA_MALFORMED;
-    if (major != SCHEMA_VERSION_MAJOR && major != SCHEMA_MAJOR_SEALED)
+    if (major < SCHEMA_VERSION_MAJOR || major > SCHEMA_MAJOR_HSM)
         return SCHEMA_MAJOR_DIFF;
     if (minor != SCHEMA_VERSION_MINOR)
         return SCHEMA_MINOR_DIFF;

@@ -34,8 +34,8 @@ typedef struct {
 static sec_ring_t g_ring;
 
 static const char *const g_class_names[] = {
-    [SEC_NONE] = "none", [SEC_DNSSEC] = "dnssec", [SEC_TLS] = "tls",
-    [SEC_ACME] = "acme", [SEC_AUTH] = "auth",     [SEC_TOKEN] = "token",
+    [SEC_NONE] = "none", [SEC_DNSSEC] = "dnssec", [SEC_TLS] = "tls",         [SEC_ACME] = "acme",
+    [SEC_AUTH] = "auth", [SEC_TOKEN] = "token",   [SEC_KSKSIGN] = "ksksign",
 };
 #define SEC_NCLASS ((int) (sizeof(g_class_names) / sizeof(g_class_names[0])))
 
@@ -73,6 +73,15 @@ sec_class_t sec_class_of(const char *vk_key) {
         for (size_t i = 0; i < sizeof(dnssec) / sizeof(dnssec[0]); i++)
             if (strcmp(last, dnssec[i]) == 0)
                 return SEC_DNSSEC;
+        /* not secret, but what the HSM signs: sealed so that only dnsd and ksk-signer can
+         * write it (ksksig.h) */
+        static const char *const ksk[] = {"ksk_pub", "ksk_ed25519_pub", "ksk_next_pub",
+                                          "ksk_ed25519_next_pub"};
+        for (size_t i = 0; i < sizeof(ksk) / sizeof(ksk[0]); i++)
+            if (strcmp(last, ksk[i]) == 0)
+                return SEC_KSKSIGN;
+        if (last - vk_key > 15 && strncmp(last - 8, ":sigreq:", 8) == 0)
+            return SEC_KSKSIGN;
         return SEC_NONE;
     }
     for (size_t i = 0; i < sizeof(g_fixed) / sizeof(g_fixed[0]); i++)

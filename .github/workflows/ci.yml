@@ -724,6 +724,16 @@ jobs:
           sudo apt-get install -y bind9-utils
           make check-ksk-ds CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
+      - name: KSK in an HSM, with SoftHSM (CLAUDE-ksk-hsm.md)
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get install -y softhsm2 libp11-kit-dev bind9-utils
+          make check-ksk-hsm CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
+      - name: Split-horizon views (CLAUDE-views.md)
+        if: ${{ !cancelled() }}
+        run: make check-views CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
       - name: ENUM in a zone of its own
         if: ${{ !cancelled() }}
         run: make check-enum-zone CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB

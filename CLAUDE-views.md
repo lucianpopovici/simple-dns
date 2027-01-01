@@ -1,16 +1,16 @@
 # Split-horizon views — different records for different clients
 
-Feature spec for `dnsd`. Anchors are against `main` @ `5ab1194` (2026-12-30).
-**Status: D1–D4 and P1–P4 decided by the owner 2026-12-31. Nothing is built.**
+Feature spec for `dnsd`. D1–D4 and P1–P4 were decided by the owner 2026-12-31.
+**Status: all built 2026-12-31 (`make check-views`).**
 
 | Add | Feature | Component | Status |
 |----:|---------|-----------|--------|
-| 1 | View zones, and answers from them | dnsd | Specced |
-| 2 | `view` in a policy | libpolicy, `policy-test` | Specced |
-| 3 | Writing records into a view | apid, dashboard | Specced |
-| 4 | Views on the secondaries | dnsd | Specced |
+| 1 | View zones, and answers from them | dnsd | **Done** |
+| 2 | `view` in a policy | libpolicy, `policy-test` | **Done** |
+| 3 | Writing records into a view | apid, dashboard | **Done** |
+| 4 | Views on the secondaries | dnsd, `anycastd` | **Done** |
 
-Order: 1, 2, 3, 4. Do not enable views on a zone with secondaries before Add 4.
+A zone with secondaries: set them up in the order that the README gives.
 
 ---
 
@@ -88,10 +88,9 @@ names: 1–32 of `a-z 0-9 -`. A view whose base zone is not served is ignored, a
 
 ### What to build
 
-1. `zone_entry_t`: `base` (index of the zone it belongs to, or -1). Set where zones are
-   loaded. Raise `MAX_ZONES` from 16 to 64, as each view takes a slot, and the matching
+1. `zone_entry_t`: `is_view`, set where zones are loaded. Raise `MAX_ZONES` from 16 to 64, as each view takes a slot, and the matching
    limits in `certd.c`, `eppd.c` and `apid.c`.
-2. `zone_for_qname` (`dns_server.c:647`) never returns a view. Transfers and NOTIFY look a
+2. `zone_for_qname` never returns a view. Transfers and NOTIFY look a
    view up by its exact name. A query for `*._view.example.com` is an ordinary query for a
    name that does not exist.
 3. No keys, CDS, ZONEMD, catalog membership or rollover for a view.
@@ -124,6 +123,21 @@ names: 1–32 of `a-z 0-9 -`. A view whose base zone is not served is ignored, a
 - An empty name above a view-only name: NODATA inside, NXDOMAIN outside.
 - With no view configured, the query path makes no extra Valkey request.
 
+### As built
+
+- `rec_zone()` decides, for each name and type, whether a record key is read from the view or
+  from the zone. `zkey`, `dkey` and `skey` all use it, so CNAME targets, glue, wildcards and
+  DS follow the same rule. `view_types()` asks once per name and request.
+- If the view cannot be asked, `t_view_failed` turns the answer into SERVFAIL at
+  `finish_answer`, whatever was collected. Serve-stale also keeps which names the view had.
+- At the apex, ZONEMD and CSYNC are public too: they describe the public zone.
+- A view is dropped while running when its `zone_table:` entry is deleted, and only if Valkey
+  says so and still has its `store:id`. An entry that cannot be read keeps the view, so its
+  clients get SERVFAIL.
+- A transfer is answered only for the exact name of a zone. Before, any name below a zone
+  returned the whole zone; for a view's name that would have been the public one.
+- A secondary that lists a view and has not loaded it answers SERVFAIL in it.
+
 ---
 
 ## Add 2: `view` in a policy
@@ -139,6 +153,13 @@ names: 1–32 of `a-z 0-9 -`. A view whose base zone is not served is ignored, a
 
 ---
 
+**As built:** `view` counts for the policy, not for a rule, so it does not depend on the
+question. A policy with `mode=log` gives no view. The warning about an address is left out for
+`token=`, `cert=` and `any`. `sync-policy.sh` needed no change: it already names a peer whose
+daemon refuses to load the version.
+
+---
+
 ## Add 3: writing records into a view
 
 - `apid`: `view=` on `POST`/`DELETE /zone` and the bulk calls. The owner name must lie in
@@ -149,6 +170,21 @@ names: 1–32 of `a-z 0-9 -`. A view whose base zone is not served is ignored, a
   replaces.
 - RFC 2136 UPDATE changes the public zone only.
 - ACME challenges go to the public zone: the CA is outside.
+
+**As built:**
+
+- There are no bulk calls in `apid`; `view=` works on `/zone`, `/zone/add` and `/zone/del`.
+  Anywhere else, empty, malformed, or different in body and query, it is a 400. A `view=`
+  that was only ignored would publish an internal record.
+- The zone is found first, then its view. So a name in a child zone needs a view of the child.
+- The types that are always public at the apex are refused there.
+- A view is made with no transfer list and no NOTIFY targets. It is refused if `dnsd` has no
+  room for it (64 zones and views), as its clients would get the public answers.
+- A write steps the view's own serial, not the zone's.
+- `DELETE /zone` without a type now takes URI, NAPTR, SVCB, HTTPS, PTR and DS as well. One
+  that stayed would have kept the whole public name replaced.
+- Dashboard: static records, public ones too, no longer expire in Valkey; the TTL is stored in
+  the value. Each change steps the serial in the same transaction.
 
 ---
 
@@ -165,16 +201,29 @@ names: 1–32 of `a-z 0-9 -`. A view whose base zone is not served is ignored, a
 - Policies reach the secondaries with `sync-policy.sh`, as today.
 - Until the view is loaded, its clients get SERVFAIL from that secondary.
 - `RUNBOOK.md`: add the view when a secondary is added.
+- **Anycast:** clients cannot choose the node, so every node needs the same views and
+  policies. `anycastd` must not announce a node that lacks one (`CLAUDE-anycast.md`).
 
 `dnsd` has one TSIG key. A third-party secondary that shares it must not be in the view's
 `axfr_allow`.
+
+**As built:**
+
+- **An SOA query for the view's name is not answered**, not even with TSIG. `dnsd` pulls with
+  IXFR, which carries the serial, so nothing needs it.
+- Without a TSIG key the primary gives out no view, and a secondary does not ask for one.
+- The refusal is byte for byte that of a view that does not exist. The log has the reason.
+- Records with a name outside the zone are ignored and logged, for ordinary zones as well.
+- `/zone/add` with `view=` and `axfr_allow=` or `notify=` also changes a view that exists.
+- `dns_view_ready{view,zone}` is 1 if the zone and the view are loaded and a policy in force
+  gives the view. `anycastd` announces a node only with all of the `views` in its settings
+  ready. They have to be listed there: a node cannot know what it lacks.
 
 ---
 
 ## Test
 
-`make check-views` (own Valkeys): one primary, one `dnsd` secondary, clients on two
-loopback addresses in different policies. Every acceptance line above, on both servers;
+`make check-views` (own Valkeys): one primary, one `dnsd` secondary, clients on two loopback addresses in different policies. Every acceptance line above, on both servers;
 the validator as each client; Valkey stopped, and a view not loaded yet, never give the
 public answer inside; a transfer without TSIG, from a wrong address, and with a view name
 that does not exist look the same. ThreadSanitizer run while views come and go.

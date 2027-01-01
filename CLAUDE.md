@@ -732,6 +732,12 @@ The Valkey bus is a **versioned contract**, not an ad-hoc set of strings
 - `dnsd` selects the most specific configured zone per query (longest-suffix
   match), and that zone drives SOA, NSEC/NSEC3 denial, and DNSSEC signing keys
   for the whole response. The same selection scopes UPDATE writes and AXFR.
+- A view (`CLAUDE-views.md`) is a zone entry named `<view>._view.<zone>` whose records keep
+  their real names. `zone_for_qname` never returns one. Build record keys on the query path
+  with `zkey`/`dkey`/`skey`, never from `t_zone->name`: they pick the view or the zone.
+- A zone's KSK can be in an HSM (`CLAUDE-ksk-hsm.md`): `ksk` in `zone_keys_t` is then only a
+  public key. Never sign with it; what is published must match a stored signature
+  (`zone_sets`, `hsm_sigs`). Change what DNSKEY, CDS or CDNSKEY hold in both places.
 - The primary zone (`config:zone_name`) seeds itself from the legacy global
   `config:*`/`dnssec:*` keys, so a single-zone deployment keeps its existing
   DS/keytags. Existing data is migrated with `tools/migrate-multizone.sh`.

@@ -578,6 +578,13 @@ int pol_live_enabled(void) {
     return atomic_load_explicit(&g.enabled, memory_order_relaxed);
 }
 
+int pol_live_gives_view(const char *view) {
+    struct pol_snapshot *s = pol_live_enabled() ? snapshot_get() : NULL;
+    int yes = s && s->p && policy_gives_view(s->p, view);
+    snapshot_put(s);
+    return yes;
+}
+
 /* ── Decisions ───────────────────────────────────────────────────────────── */
 static pol_action_t with_default(pol_action_t a) {
     if (a != POL_UNDECIDED)
@@ -671,6 +678,7 @@ int pol_live_eval(const pol_client_t *c, const char *qname, uint16_t qtype, int 
     d->ede = v.ede;
     d->ttl_max = v.ttl_max;
     d->filter = v.filter;
+    d->view = v.view;
     if (count) {
         if (v.log_line) {
             count_hit(s, v.policy, v.log_line, v.log_action, 1);

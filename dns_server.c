@@ -302,6 +302,9 @@
  *                              (SRV ttl|prio|weight|port|target; CAA ttl|flags|tag|value;
  *                               SSHFP ttl|alg|fptype|fp_hex; TLSA ttl|usage|sel|mtype|hex;
  *                               DNAME ttl|target; LOC ttl|loc_wire_hex; …)
+ *                              A view is a zone named <view>._view.<zone>, with a
+ *                              zone_table: entry; its records keep their real names
+ *                              (CLAUDE-views.md).
  *   ddns:<zone>:<TYPE>:<name>  Dynamic record (RFC 2136 / HTTP /update)
  *   ixfr:<zone>:journal        RFC 1995 IXFR journal (RPUSH list, capped at
  *                              IXFR_JOURNAL_MAX): "<from>|<to>|<A|D>|<name>|<value>"
@@ -334,6 +337,12 @@
  * Per-zone KSK rollover schema (RFC 6781 §4.1.2 Double-Signature; written by dnsd):
  *   dnssec:<zone>:ksk_created  Epoch the active KSK set was created
  *   dnssec:<zone>:ksk_rollover "double|<epoch>" or "retire|<epoch>" (absent = idle)
+ *   dnssec:<zone>:ksk_source   "hsm": the KSK is in an HSM (CLAUDE-ksk-hsm.md). Then
+ *                              ksk_pub / ksk_ed25519_pub in place of ksk / ksk_ed25519, and
+ *                              ksk_next_source / _next_pub, all sealed (class ksksign);
+ *                              sigreq:<hash> what dnsd asks tools/ksk-signer to sign, and
+ *                              sig:<hash> the RRSIGs. The rollovers have a phase "prepare"
+ *                              before the first, and the KSK's "replace".
  *   dnssec:<zone>:ksk_next / :ksk_ed25519_next
  *                              Incoming KSK set, present only during a rollover
  *   dnssec:<zone>:ksk_rollover_seen              Last manual-trigger value acted on (edge-trigger)
@@ -405,6 +414,7 @@
 #include <openssl/bio.h>
 #include "dns_wire.h"
 #include "secret_vk.h"
+#include "ksksig.h"
 #include "policy_geo.h"
 #include "policy_live.h"
 
@@ -449,6 +459,7 @@ static uint32_t xfr_get_serial(const char *);
 static void xfr_note_serial(const char *, uint32_t, uint32_t);
 static uint32_t xfr_get_serial(const char *zone);
 static int vk_read_secret(const char *, char *, size_t, int *);
+static void dns_log(int level, const char *fmt, ...);
 static int vk_list_keys_strict(const char *, char ***);
 static int vk_list_keys(const char *, char ***);
 static int emit_rr(uint8_t *, int, int, const char *, uint16_t, uint32_t, const uint8_t *, uint16_t,
@@ -472,7 +483,7 @@ typedef struct {
  * Valkey key: zone_table:<zone_name>
  * Value:      mname|rname|serial|refresh|retry|expire|minimum|axfr_allow|notify_targets[|soa_ttl]
  * ======================================================================= */
-#define MAX_ZONES 16
+#define MAX_ZONES 64     /* a view takes one too */
 #define XFR_SKIP_TYPES 8 /* record types counted that a transfer leaves out */
 
 /* One zone's DNSSEC keys (dnssec:<name>:*) and rollover state, as loaded in one
@@ -480,6 +491,14 @@ typedef struct {
  * set and swaps the pointer, and each request holds a reference to the set it
  * started with, so no key is freed while something signs with it
  * (CSA-CONC-003). See zone_keys_get / zone_keys_put. */
+typedef struct {
+    int n;
+    uint16_t len[KSIG_BY_MAX];
+    uint8_t rd[KSIG_BY_MAX][KSIG_RRSIG_MAX]; /* RRSIG rdata */
+} hsig_t;
+enum { KSET_DNSKEY, KSET_CDS, KSET_CDNSKEY, KSET_N };
+enum { KPREP_NONE, KPREP_SIGN, KPREP_REPLACE };
+
 typedef struct {
     int refs;      /* under g_zsk_mutex */
     int bad;       /* the keys could not be read: answer SERVFAIL, never unsigned */
@@ -515,6 +534,14 @@ typedef struct {
     int ksk_roll_phase;    /* KROLL_NONE / KROLL_DOUBLE / KROLL_RETIRE */
     time_t ksk_roll_since; /* epoch the current KSK phase was entered */
     time_t ksk_created;    /* epoch the current KSK set was created */
+    /* A KSK in an HSM (CLAUDE-ksk-hsm.md): ksk / ksk_ed, or the next ones, are only public
+     * keys. Their signatures over the sets published in this state are the ones stored. */
+    int ksk_hsm, ksk_next_hsm;
+    /* The next keys exist and are not published yet (roll_phase is still ROLL_NONE): the set
+     * with them has no signature yet, or (KPREP_REPLACE) the parent has no DS for them. */
+    int zsk_prep, ksk_prep;
+    hsig_t hsig[KSET_N];
+    uint32_t hsig_expiry; /* the earliest of them */
 } zone_keys_t;
 
 typedef struct {
@@ -534,14 +561,15 @@ typedef struct {
     time_t xfr_next_check;
     /* A rollover goes on only when every server of the zone has the same keys */
     struct {
-        int phase;            /* the one that this is about */
-        time_t ok_since;      /* all of them, without a break; 0 = not now */
-        time_t told;          /* when it was logged last */
-    } peers[2];               /* ZSK, KSK */
-    atomic_int peers_waiting; /* how many do not, for /metrics */
-    atomic_int ds_waiting;    /* the KROLL_ phase that waits for the parent, or 0 */
-    time_t ds_told;           /* when that was logged last */
-    atomic_int serial_behind; /* the counter in Valkey went back: serial_repair() */
+        int phase;                 /* the one that this is about */
+        time_t ok_since;           /* all of them, without a break; 0 = not now */
+        time_t told;               /* when it was logged last */
+    } peers[2];                    /* ZSK, KSK */
+    atomic_int peers_waiting;      /* how many do not, for /metrics */
+    atomic_int ds_waiting;         /* the KROLL_ phase that waits for the parent, or 0 */
+    time_t ds_told;                /* when that was logged last */
+    time_t hsm_told, hsm_sig_told; /* the same: a step waits for signatures; they end soon */
+    atomic_int serial_behind;      /* the counter in Valkey went back: serial_repair() */
     /* 1<<32 | the serial that the secondaries were last notified of; 0 = none yet */
     _Atomic uint64_t notify_serial;
     uint16_t xfr_skip_type[XFR_SKIP_TYPES]; /* transferred, but not stored */
@@ -565,8 +593,12 @@ typedef struct {
      * compacting the array, so a request thread that already holds a zone
      * pointer never dereferences freed memory. zone_for_qname skips inactive
      * slots; a member that reappears reuses its slot by name and reactivates. */
-    int active;               /* 1 = served; 0 = deprovisioned (slot retained) */
-    char catalog_origin[256]; /* owning catalog zone, or "" if operator-defined */
+    int active; /* 1 = served; 0 = deprovisioned (slot retained) */
+    /* A view (CLAUDE-views.md): the records of the zone <view>._view.<zone> that some
+     * clients get instead of the zone's own. Never the zone of a query. */
+    int is_view;
+    atomic_ullong view_answers; /* to clients in it, from its records */
+    char catalog_origin[256];   /* owning catalog zone, or "" if operator-defined */
 } zone_entry_t;
 
 /* ZSK rollover phases (RFC 6781 §4.1.1.1 Pre-Publish). */
@@ -611,7 +643,27 @@ static zone_keys_t g_no_keys;
 static __thread zone_keys_t *t_keys = &g_no_keys;
 static zone_keys_t *zone_keys_get(zone_entry_t *z);
 static void zone_keys_put(zone_keys_t *k);
+/* The view of t_zone that this client is in, or NULL; what is known of it so far in this
+ * request; and whether something could not be read: then SERVFAIL, for the public answer
+ * would be the wrong one (CLAUDE-views.md). */
+static __thread zone_entry_t *t_view = NULL;
+static __thread int t_view_failed;
+#define VIEW_MEMO 6
+static __thread struct {
+    int n;
+    char name[VIEW_MEMO][256];
+    unsigned mask[VIEW_MEMO];
+} t_vmemo;
+static unsigned view_types(const char *name);
+static int view_owns(const char *name, uint16_t type);
+static void view_select(zone_entry_t *v) {
+    t_view = v;
+    t_view_failed = 0;
+    t_vmemo.n = 0;
+}
+
 static void zone_select(zone_entry_t *z) {
+    view_select(NULL);
     zone_keys_t *old = t_keys;
     t_keys = zone_keys_get(z);
     t_zone = z;
@@ -669,8 +721,8 @@ static zone_entry_t *zone_for_qname(const char *qname) {
     pthread_mutex_lock(&g_zones_mutex);
     for (int i = 0; i < g_zone_count; i++) {
         zone_entry_t *z = &g_zones[i];
-        if (!z->active)
-            continue; /* deprovisioned catalog member — not served */
+        if (!z->active || z->is_view)
+            continue; /* deprovisioned catalog member, or not a zone to ask for */
         size_t zl = strlen(z->name);
         if (zl == 0 || zl > ql)
             continue;
@@ -689,20 +741,44 @@ static zone_entry_t *zone_for_qname(const char *qname) {
     return best;
 }
 
+/* The view with this zone name, or NULL. */
+static zone_entry_t *view_entry(const char *name) {
+    zone_entry_t *v = NULL;
+    pthread_mutex_lock(&g_zones_mutex);
+    for (int i = 0; i < g_zone_count && !v; i++)
+        if (g_zones[i].active && g_zones[i].is_view && strcasecmp(g_zones[i].name, name) == 0)
+            v = &g_zones[i];
+    pthread_mutex_unlock(&g_zones_mutex);
+    return v;
+}
+
+/* The zone entry that holds view `view` of `z`, or NULL. */
+static zone_entry_t *view_zone(const zone_entry_t *z, const char *view) {
+    char name[DNS_VIEW_LEN + sizeof(DNS_VIEW_LABEL) + 256];
+    snprintf(name, sizeof(name), "%s" DNS_VIEW_LABEL "%s", view, z->name);
+    return view_entry(name);
+}
+
+/* The zone whose records of this name and type the client gets: a name with any record in
+ * its view comes from there alone. */
+static const char *rec_zone(const char *type, const char *name) {
+    if (t_view && view_owns(name, str2type(type)))
+        return t_view->name;
+    return t_zone ? t_zone->name : "";
+}
+
 /* Build "zone:<zone>:<type>:<name>" for the current request's zone. */
 static int zkey(char *buf, size_t sz, const char *type, const char *name) {
-    const char *zn = t_zone ? t_zone->name : "";
-    return snprintf(buf, sz, "zone:%s:%s:%s", zn, type, name);
+    return snprintf(buf, sz, "zone:%s:%s:%s", rec_zone(type, name), type, name);
 }
 /* Build "ddns:<zone>:<type>:<name>" for the current request's zone. */
 static int dkey(char *buf, size_t sz, const char *type, const char *name) {
-    const char *zn = t_zone ? t_zone->name : "";
-    return snprintf(buf, sz, "ddns:%s:%s:%s", zn, type, name);
+    /* a view has none of these, so its names get none */
+    return snprintf(buf, sz, "ddns:%s:%s:%s", rec_zone(type, name), type, name);
 }
 /* Build "srp:<zone>:<type>:<name>" for the current request's zone (RFC 9665). */
 static int skey(char *buf, size_t sz, const char *type, const char *name) {
-    const char *zn = t_zone ? t_zone->name : "";
-    return snprintf(buf, sz, "srp:%s:%s:%s", zn, type, name);
+    return snprintf(buf, sz, "srp:%s:%s:%s", rec_zone(type, name), type, name);
 }
 
 /* Is `name` equal to, or a subdomain of, `zone`? Same longest-suffix match
@@ -723,7 +799,9 @@ static int name_in_zone(const char *name, const char *zone) {
  * is not z's own apex)? Walks qname upward toward (but excluding) the apex,
  * stopping at the first (most specific / closest enclosing) match. Builds
  * the Valkey key directly from `z->name` (not via zkey(), which reads the
- * thread-local t_zone) so this doesn't depend on the caller's call order. On
+ * thread-local t_zone) so this doesn't depend on the caller's call order. A
+ * name in the client's view is a cut if the view has an NS there, and if not,
+ * the view has taken it, and what is below it, over from the zone. On
  * a hit, fills `cut_out` with the delegation's owner name and `val_out` with
  * its stored "ttl|ns1|ns2|..." value and returns 1; returns 0 for an
  * ordinary in-zone name or the apex's own NS RRset (signed, authoritative
@@ -740,11 +818,14 @@ static int zone_delegation_cut(zone_entry_t *z, const char *qname, char *cut_out
         if (cl <= zl)
             return 0; /* reached the apex (or shorter) without finding a cut */
         char k[900];
-        snprintf(k, sizeof(k), "zone:%s:NS:%s", z->name, cand);
+        int own = t_view && view_types(cand) != 0;
+        snprintf(k, sizeof(k), "zone:%s:NS:%s", own ? t_view->name : z->name, cand);
         if (vk_get(k, val_out, (int) valsz)) {
             safe_strcpy(cut_out, cand, cutsz);
             return 1;
         }
+        if (own)
+            return 0;
         char *dot = strchr(cand, '.');
         if (!dot)
             return 0;
@@ -767,6 +848,8 @@ static int zone_upsert(const char *name, const char *mname, const char *rname, u
         added = 1;
         if (g_zone_count >= MAX_ZONES) {
             pthread_mutex_unlock(&g_zones_mutex);
+            dns_log(LOG_ERR, "[Zone] %s is not served: no room for more than %d zones and views\n",
+                    name, MAX_ZONES);
             return -1;
         }
         idx = g_zone_count++;
@@ -802,6 +885,11 @@ static int zone_upsert(const char *name, const char *mname, const char *rname, u
     pthread_mutex_unlock(&g_soa_mutex);
     ZU_STR(axfr_allow, axfr_allow ? axfr_allow : "127.0.0.1");
     ZU_STR(notify_targets, notify_targets ? notify_targets : "");
+    ZU_NUM(is_view, dns_view_base(name) != NULL);
+    if (z->is_view && !z->active) {
+        z->xfr_next_check = 0; /* removed, and there again: its copy may be old */
+        added = 1;
+    }
     ZU_NUM(active, 1); /* (re)affirm the slot; catalog_origin is preserved across upserts */
 #undef ZU_STR
 #undef ZU_NUM
@@ -1024,8 +1112,6 @@ static void qlog_write(const char *client_ip, const char *qname, uint16_t qtype,
     fflush(fp);
     pthread_mutex_unlock(&g_qlog_mutex);
 }
-
-static void dns_log(int priority, const char *fmt, ...); /* defined below */
 
 /* Open the new file before closing the old one: if the open fails (e.g. the
  * path is not writable by the unprivileged service user after the privilege
@@ -2231,18 +2317,28 @@ static void rcache_absent_key(char *out, size_t cap, const char *zone, const cha
 /* A record key changed: drop it, and what is known about its owner name and the
  * names above that (they may have become, or stopped being, non-terminals). */
 static void rcache_invalidate(const char *key) {
-    if (!g_rcache || !stale_eligible(key))
+    char zone[256], owner[256], tk[RCACHE_KEYLEN];
+    if (!stale_eligible(key))
+        return;
+    int parsed = zidx_parse_key(key, zone, sizeof(zone), owner, sizeof(owner));
+    /* the names in a view's zone are below the zone that it is a view of */
+    const char *base = parsed ? dns_view_base(zone) : NULL;
+    size_t zl = parsed ? strlen(base ? base : zone) : 0;
+    for (const char *n = base ? owner : NULL; n && strlen(n) >= zl;
+         n = strchr(n, '.'), n = n ? n + 1 : NULL) {
+        rcache_types_key(tk, sizeof(tk), zone, n);
+        stale_forget(tk);
+    }
+    if (!g_rcache)
         return;
     atomic_fetch_add(&g_rcache_epoch, 1);
     rcache_drop(key);
-    char zone[256], owner[256], tk[RCACHE_KEYLEN];
-    if (!zidx_parse_key(key, zone, sizeof(zone), owner, sizeof(owner)))
+    if (!parsed)
         return;
     rcache_absent_key(tk, sizeof(tk), zone, "A", owner);
     rcache_drop(tk);
     rcache_absent_key(tk, sizeof(tk), zone, "AAAA", owner);
     rcache_drop(tk);
-    size_t zl = strlen(zone);
     for (const char *n = owner; n && strlen(n) >= zl; n = strchr(n, '.'), n = n ? n + 1 : NULL) {
         rcache_types_key(tk, sizeof(tk), zone, n);
         rcache_drop(tk);
@@ -2567,11 +2663,35 @@ static uint32_t zone_serial_load(const char *zone, uint32_t initial) {
     return serial;
 }
 
+static int store_check(void);
+
+/* Stop serving the views whose zone_table: entry is gone. Only when Valkey says so, and is
+ * the one that dnsd started with: their clients get the public answers from then on. */
+static void views_drop_removed(void) {
+    for (int i = 0; i < MAX_ZONES; i++) {
+        char k[300], name[256] = "", val[8];
+        pthread_mutex_lock(&g_zones_mutex);
+        if (i < g_zone_count && g_zones[i].active && g_zones[i].is_view)
+            safe_strcpy(name, g_zones[i].name, sizeof(name));
+        pthread_mutex_unlock(&g_zones_mutex);
+        snprintf(k, sizeof(k), "zone_table:%s", name);
+        if (!name[0] || vk_get3(k, val, sizeof(val)) != 0 || store_check() != 1)
+            continue;
+        pthread_mutex_lock(&g_zones_mutex);
+        g_zones[i].active = 0;
+        pthread_mutex_unlock(&g_zones_mutex);
+        dns_log(LOG_INFO, "[Zone] view %s removed\n", name);
+    }
+}
+
 static void zones_load_from_valkey(void) {
     int primary_listed = 0;
     char **zkeys;
     int total = vk_list_keys("zone_table:*", &zkeys);
     int nk = total > MAX_ZONES ? MAX_ZONES : total;
+    if (total > MAX_ZONES)
+        dns_log(LOG_ERR, "[Zone] zone_table has %d entries: only %d are served\n", total,
+                MAX_ZONES);
     /* Now fetch each zone entry */
     for (int i = 0; i < total; i++) {
         if (i >= nk) {
@@ -2580,7 +2700,12 @@ static void zones_load_from_valkey(void) {
         }
         const char *zname = zkeys[i] + 11; /* skip "zone_table:" */
         char val[2048] = "";
-        if (!vk_get(zkeys[i], val, sizeof(val))) {
+        int got = vk_get3(zkeys[i], val, sizeof(val));
+        /* A view that cannot be read is there all the same: without it, its clients
+         * would get the public answers. */
+        if (got <= 0 && !dns_view_base(zname))
+            got = vk_get(zkeys[i], val, sizeof(val));
+        if (got == 0) {
             free(zkeys[i]);
             continue;
         }
@@ -2616,6 +2741,7 @@ static void zones_load_from_valkey(void) {
         free(zkeys[i]);
     }
     free(zkeys);
+    views_drop_removed();
     if (g_zone_name[0] && !primary_listed) {
         uint32_t was = zone_serial_now(NULL);
         xfr_note_serial(g_zone_name, zone_serial_load(g_zone_name, was), was);
@@ -3892,7 +4018,8 @@ static int zidx_parse_key(const char *key, char *zone, size_t zc, char *owner, s
     memcpy(owner, n, nl);
     owner[nl] = 0;
     strlower(owner);
-    return name_in_zone(owner, zone);
+    const char *base = dns_view_base(zone); /* the names in a view are those of its zone */
+    return name_in_zone(owner, base ? base : zone);
 }
 
 static int zidx_zone_configured(const char *zone) {
@@ -3953,7 +4080,7 @@ static void zidx_rebuild_zone(const char *zone) {
     int added = 0;
     for (int ni = 0; ni < 3; ni++) {
         char pat[320];
-        snprintf(pat, sizeof(pat), "%s:%s:*", nss[ni], zone);
+        snprintf(pat, sizeof(pat), "%s:%.255s:*", nss[ni], zone);
         char **keys = NULL;
         int nk = vk_list_keys(pat, &keys);
         for (int i = 0; i < nk; i++) {
@@ -3964,7 +4091,7 @@ static void zidx_rebuild_zone(const char *zone) {
         added += nk;
     }
     char zk[300];
-    snprintf(zk, sizeof(zk), "zidx:%s", zone);
+    snprintf(zk, sizeof(zk), "zidx:%.255s", zone);
     strlower(zk);
     /* Collect members first (ZREM while walking ranges would shift indexes). */
     char **mem = NULL;
@@ -4146,6 +4273,8 @@ static void keyspace_apply(const char *key) {
             memcpy(zn, p, (size_t) (colon - p));
             zn[colon - p] = 0;
         }
+        if (strstr(p, ":sigreq:"))
+            return; /* one of our own (hsm_request) */
         zone_entry_t *z = NULL;
         pthread_mutex_lock(&g_zones_mutex);
         for (int i = 0; i < g_zone_count; i++) {
@@ -4774,6 +4903,19 @@ static zone_keys_t *zone_keys_get(zone_entry_t *z) {
     pthread_mutex_unlock(&g_zsk_mutex);
     return k ? k : &g_no_keys;
 }
+/* A set that nobody else has seen, or whose last reference is gone. */
+static void zone_keys_free(zone_keys_t *k) {
+    EVP_PKEY_free(k->zsk); /* NULL is fine */
+    EVP_PKEY_free(k->zsk_ed);
+    EVP_PKEY_free(k->ksk);
+    EVP_PKEY_free(k->ksk_ed);
+    EVP_PKEY_free(k->zsk_next);
+    EVP_PKEY_free(k->zsk_ed_next);
+    EVP_PKEY_free(k->ksk_next);
+    EVP_PKEY_free(k->ksk_ed_next);
+    free(k);
+}
+
 static void zone_keys_put(zone_keys_t *k) {
     if (!k || k == &g_no_keys)
         return;
@@ -4788,17 +4930,8 @@ static void zone_keys_put(zone_keys_t *k) {
     if (left <= 0)
         left = 1;
 #endif
-    if (left > 0)
-        return;
-    EVP_PKEY_free(k->zsk); /* NULL is fine */
-    EVP_PKEY_free(k->zsk_ed);
-    EVP_PKEY_free(k->ksk);
-    EVP_PKEY_free(k->ksk_ed);
-    EVP_PKEY_free(k->zsk_next);
-    EVP_PKEY_free(k->zsk_ed_next);
-    EVP_PKEY_free(k->ksk_next);
-    EVP_PKEY_free(k->ksk_ed_next);
-    free(k);
+    if (left <= 0)
+        zone_keys_free(k);
 }
 
 /* Generate a fresh private key (alg 13 or 15) as PEM.  Returns 0 on success. */
@@ -4895,6 +5028,38 @@ static int dnssec_load_existing(const char *vk_key, EVP_PKEY **out, uint16_t *ta
                 vk_key, alg == DNS_ALG_ED25519 ? "Ed25519" : "P-256");
         return KEY_BAD;
     }
+    return KEY_OK;
+}
+
+/* Load the public key of a KSK in an HSM. Only sealed: whoever could write another one here
+ * would have it published and signed. */
+static int dnssec_load_public(const char *vk_key, EVP_PKEY **out, uint16_t *tag, int alg) {
+    char pem[2048] = "";
+    int sealed = 0, got = vk_read_secret(vk_key, pem, sizeof(pem), &sealed);
+    if (got == SEC_READ_ABSENT) {
+        dns_log(LOG_ERR, "[DNSSEC] %s is missing: the KSK is in an HSM, so none is made here\n",
+                vk_key);
+        return KEY_UNKNOWN;
+    }
+    if (got == SEC_READ_UNKNOWN)
+        return KEY_UNKNOWN;
+    BIO *b = got == SEC_READ_OK && sealed ? BIO_new_mem_buf(pem, -1) : NULL;
+    EVP_PKEY *k = b ? PEM_read_bio_PUBKEY(b, NULL, NULL, NULL) : NULL;
+    BIO_free(b);
+    ERR_clear_error();
+    uint8_t rd[68];
+    int ed = alg == DNS_ALG_ED25519;
+    int ok = k && EVP_PKEY_base_id(k) == (ed ? EVP_PKEY_ED25519 : EVP_PKEY_EC) &&
+             (ed || EVP_PKEY_bits(k) == 256);
+    int rl = ok ? dnskey_rdata_for(k, alg, 1, rd, sizeof(rd)) : 0;
+    if (rl <= 0) {
+        EVP_PKEY_free(k);
+        dns_log(LOG_ERR, "[DNSSEC] %s is not a sealed %s public key (class ksksign)\n", vk_key,
+                ed ? "Ed25519" : "P-256");
+        return KEY_BAD;
+    }
+    *tag = keytag(rd, rl);
+    *out = k;
     return KEY_OK;
 }
 
@@ -5015,8 +5180,23 @@ static int zone_created_load(const zone_entry_t *z, const char *suffix, time_t *
 /* Load one rollover: the phase marker dnssec:<zone>:<t>sk_rollover
  * ("<phase>|<epoch>", absent = none) and, while one runs, the incoming keys
  * <t>sk_next and <t>sk_ed25519_next. */
-static int zone_roll_load(const zone_entry_t *z, int is_ksk, int *phase, time_t *since,
-                          EVP_PKEY **n1, uint16_t *t1, EVP_PKEY **n2, uint16_t *t2) {
+static int ksk_from_hsm(const char *zone, const char *which) {
+    char k[360], v[16] = "";
+    snprintf(k, sizeof(k), "dnssec:%.255s:%s", zone, which);
+    int got = vk_get3(k, v, sizeof(v));
+    if (got < 0)
+        return KEY_UNKNOWN;
+    if (got == 1 && v[0] && strcmp(v, "hsm") != 0) {
+        dns_log(LOG_ERR, "[DNSSEC] %s has an unknown value\n", k);
+        return KEY_BAD;
+    }
+    return got == 1 && v[0];
+}
+
+/* *prep: the phase is one in which the incoming keys are not published yet (KPREP_*); *phase
+ * stays "none" then. *hsm: the incoming KSK is in an HSM. */
+static int zone_roll_load(const zone_entry_t *z, int is_ksk, int *phase, int *prep, int *hsm,
+                          time_t *since, EVP_PKEY **n1, uint16_t *t1, EVP_PKEY **n2, uint16_t *t2) {
     const char *t = is_ksk ? "ksk" : "zsk";
     char k[360], v[64] = "";
     snprintf(k, sizeof(k), "dnssec:%.255s:%s_rollover", z->name, t);
@@ -5031,13 +5211,27 @@ static int zone_roll_load(const zone_entry_t *z, int is_ksk, int *phase, time_t 
         *phase = is_ksk ? KROLL_DOUBLE : ROLL_PUBLISH;
     else if (strcmp(ph, is_ksk ? "retire" : "commit") == 0)
         *phase = is_ksk ? KROLL_RETIRE : ROLL_COMMIT;
+    else if (strcmp(ph, "prepare") == 0)
+        *prep = KPREP_SIGN;
+    else if (is_ksk && strcmp(ph, "replace") == 0)
+        *prep = KPREP_REPLACE;
     else
         return KEY_OK;
     *since = (time_t) si;
-    snprintf(k, sizeof(k), "dnssec:%.255s:%s_next", z->name, t);
-    int r1 = dnssec_load_existing(k, n1, t1, DNS_ALG_ECDSAP256SHA256, is_ksk);
-    snprintf(k, sizeof(k), "dnssec:%.255s:%s_ed25519_next", z->name, t);
-    int r2 = dnssec_load_existing(k, n2, t2, DNS_ALG_ED25519, is_ksk);
+    if (is_ksk && (*hsm = ksk_from_hsm(z->name, "ksk_next_source")) < 0)
+        return *hsm;
+    int r1, r2;
+    if (*hsm) {
+        snprintf(k, sizeof(k), "dnssec:%.255s:ksk_next_pub", z->name);
+        r1 = dnssec_load_public(k, n1, t1, DNS_ALG_ECDSAP256SHA256);
+        snprintf(k, sizeof(k), "dnssec:%.255s:ksk_ed25519_next_pub", z->name);
+        r2 = dnssec_load_public(k, n2, t2, DNS_ALG_ED25519);
+    } else {
+        snprintf(k, sizeof(k), "dnssec:%.255s:%s_next", z->name, t);
+        r1 = dnssec_load_existing(k, n1, t1, DNS_ALG_ECDSAP256SHA256, is_ksk);
+        snprintf(k, sizeof(k), "dnssec:%.255s:%s_ed25519_next", z->name, t);
+        r2 = dnssec_load_existing(k, n2, t2, DNS_ALG_ED25519, is_ksk);
+    }
     if (r1 < 0 || r2 < 0)
         return r1 < 0 ? r1 : r2;
     if (r1 == KEY_ABSENT || r2 == KEY_ABSENT) {
@@ -5047,11 +5241,126 @@ static int zone_roll_load(const zone_entry_t *z, int is_ksk, int *phase, time_t 
         EVP_PKEY_free(*n2);
         *n1 = *n2 = NULL;
         *t1 = *t2 = 0;
-        *phase = 0; /* ROLL_NONE == KROLL_NONE */
+        *phase = *prep = *hsm = 0; /* ROLL_NONE == KROLL_NONE */
         *since = 0;
     }
     return KEY_OK;
 }
+
+/* ── Sets that a KSK in an HSM signs ──────────────────────────────────────────
+ * What the zone publishes in rollover state (rp, kp), and which HSM keys sign it. Besides
+ * the phases, ROLL_DONE is the state after the last one: only the new keys. The query path
+ * publishes the same (own_keyset, cds_old / cds_new). */
+#define ROLL_DONE 9
+
+static void zone_sets(const zone_keys_t *k, int rp, int kp, ksig_set_t s[KSET_N]) {
+    const struct {
+        EVP_PKEY *key;
+        int alg, is_ksk, hsm;
+        int on;  /* in DNSKEY; a KSK there also signs all three */
+        int cds; /* in CDS and CDNSKEY */
+    } all[] = {
+        {k->zsk, DNS_ALG_ECDSAP256SHA256, 0, 0, rp != ROLL_DONE, 0},
+        {k->zsk_ed, DNS_ALG_ED25519, 0, 0, rp != ROLL_DONE, 0},
+        {k->zsk_next, DNS_ALG_ECDSAP256SHA256, 0, 0, rp != ROLL_NONE, 0},
+        {k->zsk_ed_next, DNS_ALG_ED25519, 0, 0, rp != ROLL_NONE, 0},
+        {k->ksk, DNS_ALG_ECDSAP256SHA256, 1, k->ksk_hsm, kp != ROLL_DONE,
+         kp == KROLL_NONE || kp == KROLL_DOUBLE},
+        {k->ksk_ed, DNS_ALG_ED25519, 1, k->ksk_hsm, kp != ROLL_DONE,
+         kp == KROLL_NONE || kp == KROLL_DOUBLE},
+        {k->ksk_next, DNS_ALG_ECDSAP256SHA256, 1, k->ksk_next_hsm, kp != KROLL_NONE,
+         kp != KROLL_NONE},
+        {k->ksk_ed_next, DNS_ALG_ED25519, 1, k->ksk_next_hsm, kp != KROLL_NONE, kp != KROLL_NONE},
+    };
+    memset(s, 0, KSET_N * sizeof(*s));
+    s[KSET_DNSKEY].type = DNS_TYPE_DNSKEY;
+    s[KSET_CDS].type = DNS_TYPE_CDS;
+    s[KSET_CDNSKEY].type = DNS_TYPE_CDNSKEY;
+    for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
+        uint8_t rd[68];
+        int n = all[i].key ? dnskey_rdata_for(all[i].key, all[i].alg, all[i].is_ksk, rd, sizeof(rd))
+                           : -1;
+        if (n <= 0)
+            continue;
+        if (all[i].on)
+            ksig_add(&s[KSET_DNSKEY], rd, n);
+        for (int j = 0; all[i].on && all[i].hsm && j < KSET_N; j++)
+            ksig_add_by(&s[j], (uint8_t) all[i].alg, keytag(rd, n));
+        if (all[i].cds)
+            ksig_add(&s[KSET_CDNSKEY], rd, n);
+    }
+}
+
+/* The CDS set follows from CDNSKEY. */
+static int zone_sets_named(const char *zone, const zone_keys_t *k, int rp, int kp,
+                           ksig_set_t s[KSET_N]) {
+    zone_sets(k, rp, kp, s);
+    for (int i = 0; i < s[KSET_CDNSKEY].n; i++) {
+        uint8_t ds[36];
+        if (ksig_cds(zone, s[KSET_CDNSKEY].rd[i], s[KSET_CDNSKEY].len[i], ds) != 0 ||
+            ksig_add(&s[KSET_CDS], ds, sizeof(ds)) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+/* The DNSKEY rdata of the HSM key alg/tag among this zone's. Length, or 0. */
+static int hsm_key(const zone_keys_t *k, uint8_t alg, uint16_t tag, int which, uint8_t rd[68]) {
+    EVP_PKEY *key[2] = {k->ksk_hsm ? (alg == DNS_ALG_ED25519 ? k->ksk_ed : k->ksk) : NULL,
+                        k->ksk_next_hsm ? (alg == DNS_ALG_ED25519 ? k->ksk_ed_next : k->ksk_next)
+                                        : NULL};
+    int n = key[which] ? dnskey_rdata_for(key[which], alg, 1, rd, 68) : 0;
+    return n > 0 && keytag(rd, n) == tag ? n : 0;
+}
+
+/* Look up the stored signatures over everything that is published in state (rp, kp), and
+ * check them. 1 all there (in out, if given), 0 not, -1 Valkey does not say. *expiry: the
+ * earliest. */
+static int hsm_sigs(const char *zone, const zone_keys_t *k, int rp, int kp, hsig_t *out,
+                    uint32_t *expiry) {
+    ksig_set_t s[KSET_N];
+    *expiry = 0;
+    if (!k->ksk_hsm && !k->ksk_next_hsm)
+        return 1;
+    if (zone_sets_named(zone, k, rp, kp, s) != 0)
+        return -1;
+    for (int i = 0; i < KSET_N; i++) {
+        char key[400], hash[65], v[KSIG_STORED_MAX] = "";
+        if (!s[i].nby)
+            continue;
+        if (ksig_hash(zone, &s[i], hash) != 0)
+            return -1;
+        snprintf(key, sizeof(key), "dnssec:%.255s:sig:%s", zone, hash);
+        int got = vk_get3(key, v, sizeof(v));
+        if (got < 0)
+            return -1;
+        for (int b = 0; b < s[i].nby; b++) {
+            const char *p = v;
+            uint8_t sig[KSIG_RRSIG_MAX], rd[68];
+            int n, ok = 0;
+            while (!ok && (n = ksig_stored_next(&p, sig)) > 0) {
+                if (sig[2] != s[i].by[b].alg || get16(sig, 16) != s[i].by[b].tag)
+                    continue;
+                for (int w = 0; w < 2 && !ok; w++) {
+                    int kl = hsm_key(k, s[i].by[b].alg, s[i].by[b].tag, w, rd);
+                    ok = kl > 0 && ksig_verify(zone, &s[i], rd, kl, sig, n);
+                }
+            }
+            if (!ok)
+                return 0;
+            if (!*expiry || (int32_t) (ksig_expiry(sig) - *expiry) < 0)
+                *expiry = ksig_expiry(sig);
+            if (out) {
+                hsig_t *o = &out[i];
+                memcpy(o->rd[o->n], sig, (size_t) n);
+                o->len[o->n++] = (uint16_t) n;
+            }
+        }
+    }
+    return 1;
+}
+
+static void hsm_ask(const char *zone, const zone_keys_t *k);
 
 /* Read a zone's complete key state from Valkey into k. The primary zone
  * (== g_zone_name) falls back to the legacy un-prefixed dnssec:* keys so an
@@ -5069,28 +5378,56 @@ static int zone_keys_load(const zone_entry_t *z, zone_keys_t *k, int in_use) {
         {"ksk", "KSK-P256", &k->ksk, &k->ksk_tag, DNS_ALG_ECDSAP256SHA256, 1},
         {"ksk_ed25519", "KSK-Ed25519", &k->ksk_ed, &k->ksk_ed_tag, DNS_ALG_ED25519, 1},
     };
-    int bad = KEY_OK;
+    int bad = KEY_OK, hsm = ksk_from_hsm(z->name, "ksk_source");
+    if (hsm < 0)
+        return hsm;
+    k->ksk_hsm = hsm;
     for (int i = 0; i < 4; i++) { /* all four, so the log names every bad key */
         char key[360], legacy[64], label[300];
         snprintf(key, sizeof(key), "dnssec:%.255s:%s", z->name, want[i].suffix);
         snprintf(legacy, sizeof(legacy), "dnssec:%s", want[i].suffix);
         snprintf(label, sizeof(label), "%.255s %s", z->name, want[i].what);
-        int rc = dnssec_init_key(key, primary ? legacy : NULL, want[i].key, want[i].tag,
+        int rc;
+        char pub[366], v[2048];
+        snprintf(pub, sizeof(pub), "%s_pub", key);
+        if (want[i].is_ksk && hsm) {
+            rc = dnssec_load_public(pub, want[i].key, want[i].tag, want[i].alg);
+        } else if (want[i].is_ksk && (rc = vk_get3(pub, v, sizeof(v))) != 0) {
+            /* ksk_source is gone, but not the keys: do not make a KSK that no DS knows */
+            if (rc > 0)
+                dns_log(LOG_ERR, "[DNSSEC] %s is there, but dnssec:%s:ksk_source is not \"hsm\"\n",
+                        pub, z->name);
+            rc = rc < 0 ? KEY_UNKNOWN : KEY_BAD;
+        } else {
+            rc = dnssec_init_key(key, primary ? legacy : NULL, want[i].key, want[i].tag,
                                  want[i].alg, want[i].is_ksk, in_use, label);
+        }
         if (rc < 0)
             bad = rc;
     }
     if (bad < 0)
         return bad;
-    int rc;
+    int rc, none = 0;
     if ((rc = zone_created_load(z, "zsk_created", &k->zsk_created)) < 0 ||
-        (rc = zone_roll_load(z, 0, &k->roll_phase, &k->roll_since, &k->zsk_next, &k->zsk_next_tag,
-                             &k->zsk_ed_next, &k->zsk_ed_next_tag)) < 0 ||
+        (rc =
+             zone_roll_load(z, 0, &k->roll_phase, &k->zsk_prep, &none, &k->roll_since, &k->zsk_next,
+                            &k->zsk_next_tag, &k->zsk_ed_next, &k->zsk_ed_next_tag)) < 0 ||
         (rc = zone_created_load(z, "ksk_created", &k->ksk_created)) < 0 ||
-        (rc = zone_roll_load(z, 1, &k->ksk_roll_phase, &k->ksk_roll_since, &k->ksk_next,
-                             &k->ksk_next_tag, &k->ksk_ed_next, &k->ksk_ed_next_tag)) < 0)
+        (rc = zone_roll_load(z, 1, &k->ksk_roll_phase, &k->ksk_prep, &k->ksk_next_hsm,
+                             &k->ksk_roll_since, &k->ksk_next, &k->ksk_next_tag, &k->ksk_ed_next,
+                             &k->ksk_ed_next_tag)) < 0)
         return rc;
-    return KEY_OK;
+    if ((rc = hsm_sigs(z->name, k, k->roll_phase, k->ksk_roll_phase, k->hsig, &k->hsig_expiry)) ==
+        1)
+        return KEY_OK;
+    if (rc == 0 && !g_zone_secondary)
+        hsm_ask(z->name, k); /* rollover_tick does not come to this zone */
+    if (rc == 0)
+        dns_log(LOG_ERR,
+                "[DNSSEC] %s: there is no signature by the KSK in the HSM over what these keys "
+                "make up: not used (RUNBOOK.md)\n",
+                z->name);
+    return KEY_UNKNOWN;
 }
 
 static int same_key(const EVP_PKEY *a, const EVP_PKEY *b) {
@@ -5103,13 +5440,18 @@ static int zone_keys_same(const zone_keys_t *a, const zone_keys_t *b) {
            same_key(a->ksk_next, b->ksk_next) && same_key(a->ksk_ed_next, b->ksk_ed_next) &&
            a->roll_phase == b->roll_phase && a->roll_since == b->roll_since &&
            a->ksk_roll_phase == b->ksk_roll_phase && a->ksk_roll_since == b->ksk_roll_since &&
-           a->zsk_created == b->zsk_created && a->ksk_created == b->ksk_created;
+           a->zsk_created == b->zsk_created && a->ksk_created == b->ksk_created &&
+           a->ksk_hsm == b->ksk_hsm && a->ksk_next_hsm == b->ksk_next_hsm &&
+           a->zsk_prep == b->zsk_prep && a->ksk_prep == b->ksk_prep &&
+           memcmp(a->hsig, b->hsig, sizeof(a->hsig)) == 0;
 }
 
 /* Load a zone's keys (boot, a new zone, a dnssec:<zone>:* event, a rollover step)
  * and publish them in one step. If they cannot be read, the set in memory stays in
  * use; a zone that has none yet answers SERVFAIL until a later call succeeds. */
 static int zone_dnssec_reload(zone_entry_t *z) {
+    if (z->is_view)
+        return KEY_OK; /* its records are signed with the keys of its zone */
     /* one load at a time: the keyspace and rollover threads both come here, and an
      * older read must not be published over a newer one */
     static pthread_mutex_t load_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -5124,11 +5466,11 @@ static int zone_dnssec_reload(zone_entry_t *z) {
     if (rc < 0 && loaded) {
         dns_log(LOG_ERR, "[DNSSEC] %s: keys not reloaded — still using the ones in memory\n",
                 z->name);
-        zone_keys_put(nk);
+        zone_keys_free(nk);
         nk = NULL;
     } else {
         if (rc < 0) {
-            zone_keys_put(nk);
+            zone_keys_free(nk);
             nk = calloc(1, sizeof(*nk));
             if (nk) {
                 nk->refs = 1;
@@ -5278,7 +5620,10 @@ static void rollover_start(zone_entry_t *z) {
     snprintf(k2, sizeof(k2), "dnssec:%.255s:zsk_ed25519_next", z->name);
     snprintf(k3, sizeof(k3), "dnssec:%.255s:zsk_rollover", z->name);
     char st[64];
-    snprintf(st, sizeof(st), "publish|%lld", (long long) time(NULL));
+    zone_keys_t *zk = zone_keys_get(z);
+    int hsm = zk->ksk_hsm || zk->ksk_next_hsm; /* the set with the new keys needs a signature */
+    zone_keys_put(zk);
+    snprintf(st, sizeof(st), "%s|%lld", hsm ? "prepare" : "publish", (long long) time(NULL));
     if (secret_to_store(k1, pem1, sizeof(pem1), 0) != SEC_READ_OK ||
         secret_to_store(k2, pem2, sizeof(pem2), 0) != SEC_READ_OK) {
         OPENSSL_cleanse(pem1, sizeof(pem1));
@@ -5317,21 +5662,22 @@ static void rollover_start(zone_entry_t *z) {
     serial_bump_txn_apply(z, &out[3]);
     notify_send();
     zone_keys_t *tk = zone_keys_get(z);
-    dns_log(LOG_NOTICE, "[Rollover] %s: started — publish (new ZSK tags %u/%u)\n", z->name,
-            tk->zsk_next_tag, tk->zsk_ed_next_tag);
+    dns_log(LOG_NOTICE, "[Rollover] %s: started — %s (new ZSK tags %u/%u)\n", z->name,
+            hsm ? "prepare" : "publish", tk->zsk_next_tag, tk->zsk_ed_next_tag);
     zone_keys_put(tk);
 }
 
-/* publish -> commit: keep both keys published, switch the signer to `next`. */
-static void rollover_to_commit(zone_entry_t *z) {
+/* publish -> commit: keep both keys published, switch the signer to `next`. And with a KSK in
+ * an HSM, prepare -> publish. */
+static void rollover_to(zone_entry_t *z, const char *phase) {
     char k[360], st[64];
-    snprintf(st, sizeof(st), "commit|%lld", (long long) time(NULL));
+    snprintf(st, sizeof(st), "%s|%lld", phase, (long long) time(NULL));
     snprintf(k, sizeof(k), "dnssec:%.255s:zsk_rollover", z->name);
     pthread_mutex_lock(&g_vk_mutex);
     if (valkey_ensure(&vk) < 0) {
         pthread_mutex_unlock(&g_vk_mutex);
-        dns_log(LOG_ERR, "[Rollover] %s: Valkey unreachable — commit phase not advanced\n",
-                z->name);
+        dns_log(LOG_ERR, "[Rollover] %s: Valkey unreachable — %s phase not advanced\n", z->name,
+                phase);
         return;
     }
     vkc_txn_t t;
@@ -5342,15 +5688,16 @@ static void rollover_to_commit(zone_entry_t *z) {
     int ok = vkc_txn_commit(&t, out) == 2;
     pthread_mutex_unlock(&g_vk_mutex);
     if (!ok) {
-        dns_log(LOG_ERR, "[Rollover] %s: commit-phase transaction failed\n", z->name);
+        dns_log(LOG_ERR, "[Rollover] %s: %s-phase transaction failed\n", z->name, phase);
         return;
     }
     zone_dnssec_reload(z);
     serial_bump_txn_apply(z, &out[1]);
     notify_send();
     zone_keys_t *tk = zone_keys_get(z);
-    dns_log(LOG_NOTICE, "[Rollover] %s: commit — now signing with ZSK tags %u/%u\n", z->name,
-            tk->zsk_next_tag, tk->zsk_ed_next_tag);
+    dns_log(LOG_NOTICE, "[Rollover] %s: %s — %s ZSK tags %u/%u\n", z->name, phase,
+            tk->roll_phase == ROLL_COMMIT ? "now signing with" : "published", tk->zsk_next_tag,
+            tk->zsk_ed_next_tag);
     zone_keys_put(tk);
 }
 
@@ -5505,15 +5852,17 @@ static void ksk_rollover_start(zone_entry_t *z) {
 }
 
 /* double -> retire: keep both KSKs published and double-signing, but advertise
- * only the new KSK in CDS/CDNSKEY so the parent drops DS(old). */
-static void ksk_rollover_to_retire(zone_entry_t *z) {
+ * only the new KSK in CDS/CDNSKEY so the parent drops DS(old). And for a KSK in an HSM,
+ * prepare -> double. */
+static void ksk_rollover_to(zone_entry_t *z, const char *phase) {
     char k[360], st[64];
-    snprintf(st, sizeof(st), "retire|%lld", (long long) time(NULL));
+    snprintf(st, sizeof(st), "%s|%lld", phase, (long long) time(NULL));
     snprintf(k, sizeof(k), "dnssec:%.255s:ksk_rollover", z->name);
     pthread_mutex_lock(&g_vk_mutex);
     if (valkey_ensure(&vk) < 0) {
         pthread_mutex_unlock(&g_vk_mutex);
-        dns_log(LOG_ERR, "[Rollover] %s: Valkey unreachable — KSK retire not advanced\n", z->name);
+        dns_log(LOG_ERR, "[Rollover] %s: Valkey unreachable — KSK %s not advanced\n", z->name,
+                phase);
         return;
     }
     vkc_txn_t t;
@@ -5524,81 +5873,92 @@ static void ksk_rollover_to_retire(zone_entry_t *z) {
     int ok = vkc_txn_commit(&t, out) == 2;
     pthread_mutex_unlock(&g_vk_mutex);
     if (!ok) {
-        dns_log(LOG_ERR, "[Rollover] %s: KSK retire transaction failed\n", z->name);
+        dns_log(LOG_ERR, "[Rollover] %s: KSK %s transaction failed\n", z->name, phase);
         return;
     }
     zone_dnssec_reload(z);
     serial_bump_txn_apply(z, &out[1]);
     notify_send();
-    /* RFC 9859: CDS/CDNSKEY just shrank to {new} — tell the parent to re-pull. */
+    /* RFC 9859: CDS/CDNSKEY just changed — tell the parent to re-pull. */
     notify_parent(z, DNS_TYPE_CDS);
     notify_parent(z, DNS_TYPE_CDNSKEY);
-    dns_log(LOG_NOTICE, "[Rollover] %s: KSK retire — CDS/CDNSKEY = {new} only (parent drops old)\n",
-            z->name);
+    dns_log(LOG_NOTICE, "[Rollover] %s: KSK %s — CDS/CDNSKEY = %s\n", z->name, phase,
+            strcmp(phase, "retire") == 0 ? "{new} only (parent drops old)" : "{old, new}");
 }
 
 /* retire -> done: promote the new KSK to current, drop the old one. */
 static void ksk_rollover_finish(zone_entry_t *z) {
-    char k1[360], k2[360], k3[360], pem1[MAX_PEM] = "", pem2[MAX_PEM] = "";
-    snprintf(k1, sizeof(k1), "dnssec:%.255s:ksk_next", z->name);
-    snprintf(k2, sizeof(k2), "dnssec:%.255s:ksk_ed25519_next", z->name);
-    char ck1[360], ck2[360];
-    snprintf(ck1, sizeof(ck1), "dnssec:%.255s:ksk", z->name);
-    snprintf(ck2, sizeof(ck2), "dnssec:%.255s:ksk_ed25519", z->name);
+    /* a KSK in an HSM is stored as ksk_pub, another as ksk */
+    static const char *const pem_name[2] = {"ksk", "ksk_ed25519"};
+    char from[2][360], to[2][360], pem[2][MAX_PEM] = {"", ""};
+    zone_keys_t *zk = zone_keys_get(z);
+    int hsm = zk->ksk_next_hsm, usable = 1;
+    zone_keys_put(zk);
     /* Read both incoming keys first. If either is not there and usable, change
      * nothing and try again on the next tick: going on would delete the only copy
      * of the key the zone is moving to (CSA-KEY-001). */
-    uint16_t pt1, pt2;
-    EVP_PKEY *p1 = NULL, *p2 = NULL;
-    int s1, s2;
-    int usable = vk_read_secret(k1, pem1, sizeof(pem1), &s1) == 1 &&
-                 vk_read_secret(k2, pem2, sizeof(pem2), &s2) == 1 &&
-                 (p1 = dnssec_parse_pem(pem1, DNS_ALG_ECDSAP256SHA256, 1, &pt1)) != NULL &&
-                 (p2 = dnssec_parse_pem(pem2, DNS_ALG_ED25519, 1, &pt2)) != NULL;
-    EVP_PKEY_free(p1);
-    EVP_PKEY_free(p2);
-    usable = usable && secret_to_store(ck1, pem1, sizeof(pem1), s1) == SEC_READ_OK &&
-             secret_to_store(ck2, pem2, sizeof(pem2), s2) == SEC_READ_OK;
+    for (int i = 0; i < 2; i++) {
+        int alg = i ? DNS_ALG_ED25519 : DNS_ALG_ECDSAP256SHA256, sealed = 0;
+        uint16_t tag;
+        EVP_PKEY *p = NULL;
+        snprintf(from[i], sizeof(from[i]), "dnssec:%.255s:%s_next%s", z->name, pem_name[i],
+                 hsm ? "_pub" : "");
+        snprintf(to[i], sizeof(to[i]), "dnssec:%.255s:%s%s", z->name, pem_name[i],
+                 hsm ? "_pub" : "");
+        usable = usable && vk_read_secret(from[i], pem[i], sizeof(pem[i]), &sealed) == 1 &&
+                 (hsm ? sealed && dnssec_load_public(from[i], &p, &tag, alg) == KEY_OK
+                      : (p = dnssec_parse_pem(pem[i], alg, 1, &tag)) != NULL) &&
+                 secret_to_store(to[i], pem[i], sizeof(pem[i]), sealed) == SEC_READ_OK;
+        EVP_PKEY_free(p);
+    }
     if (!usable) {
-        OPENSSL_cleanse(pem1, sizeof(pem1));
-        OPENSSL_cleanse(pem2, sizeof(pem2));
+        OPENSSL_cleanse(pem, sizeof(pem));
         dns_log(LOG_ERR,
                 "[Rollover] %s: incoming KSK cannot be read or stored — not finished, will retry\n",
                 z->name);
         return;
     }
-    snprintf(k3, sizeof(k3), "dnssec:%.255s:ksk_rollover", z->name);
-    char now_s[32], k4[360];
+    char now_s[32], k[360];
     snprintf(now_s, sizeof(now_s), "%lld", (long long) time(NULL));
-    snprintf(k4, sizeof(k4), "dnssec:%.255s:ksk_created", z->name);
     pthread_mutex_lock(&g_vk_mutex);
     if (valkey_ensure(&vk) < 0) {
         pthread_mutex_unlock(&g_vk_mutex);
+        OPENSSL_cleanse(pem, sizeof(pem));
         dns_log(LOG_ERR, "[Rollover] %s: Valkey unreachable — KSK not finished\n", z->name);
         return;
     }
+    /* what belongs to the old key, or to the rollover */
+    static const char *const gone_hsm[] = {"ksk", "ksk_ed25519"};
+    static const char *const gone_pem[] = {"ksk_pub", "ksk_ed25519_pub", "ksk_source"};
+    static const char *const gone[] = {"ksk_next_source", "ksk_rollover"};
     vkc_txn_t t;
-    vkc_txn_begin(&t, &vk);
     int n = 0;
-    vkc_txn_queue(&t, 3, "SET", ck1, pem1);
-    n++;
-    vkc_txn_queue(&t, 2, "DEL", k1);
-    n++;
-    vkc_txn_queue(&t, 3, "SET", ck2, pem2);
-    n++;
-    vkc_txn_queue(&t, 2, "DEL", k2);
-    n++;
-    vkc_txn_queue(&t, 2, "DEL", k3);
-    n++;
-    vkc_txn_queue(&t, 3, "SET", k4, now_s);
-    n++;
+    vkc_txn_begin(&t, &vk);
+    for (int i = 0; i < 2; i++, n += 2) {
+        vkc_txn_queue(&t, 3, "SET", to[i], pem[i]);
+        vkc_txn_queue(&t, 2, "DEL", from[i]);
+    }
+    for (int i = 0; i < (hsm ? 2 : 3); i++, n++) {
+        snprintf(k, sizeof(k), "dnssec:%.255s:%s", z->name, hsm ? gone_hsm[i] : gone_pem[i]);
+        vkc_txn_queue(&t, 2, "DEL", k);
+    }
+    for (int i = 0; i < 2; i++, n++) {
+        snprintf(k, sizeof(k), "dnssec:%.255s:%s", z->name, gone[i]);
+        vkc_txn_queue(&t, 2, "DEL", k);
+    }
+    if (hsm) {
+        snprintf(k, sizeof(k), "dnssec:%.255s:ksk_source", z->name);
+        vkc_txn_queue(&t, 3, "SET", k, "hsm");
+        n++;
+    }
+    snprintf(k, sizeof(k), "dnssec:%.255s:ksk_created", z->name);
+    vkc_txn_queue(&t, 3, "SET", k, now_s);
     serial_bump_txn_queue(&t, z);
-    n++;
-    vkc_reply_t out[8];
+    n += 2;
+    vkc_reply_t out[14];
     int ok = vkc_txn_commit(&t, out) == n;
     pthread_mutex_unlock(&g_vk_mutex);
-    OPENSSL_cleanse(pem1, sizeof(pem1));
-    OPENSSL_cleanse(pem2, sizeof(pem2));
+    OPENSSL_cleanse(pem, sizeof(pem));
     if (!ok) {
         dns_log(LOG_ERR, "[Rollover] %s: KSK finish transaction failed\n", z->name);
         return;
@@ -5607,9 +5967,134 @@ static void ksk_rollover_finish(zone_entry_t *z) {
     serial_bump_txn_apply(z, &out[n - 1]);
     notify_send();
     zone_keys_t *tk = zone_keys_get(z);
-    dns_log(LOG_NOTICE, "[Rollover] %s: KSK complete — active KSK tags %u/%u\n", z->name,
-            tk->ksk_tag, tk->ksk_ed_tag);
+    dns_log(LOG_NOTICE, "[Rollover] %s: KSK complete — active KSK tags %u/%u%s\n", z->name,
+            tk->ksk_tag, tk->ksk_ed_tag, hsm ? ", in an HSM" : "");
+    if (!hsm)
+        hsm_ask(z->name, tk); /* nothing now: drops what is left of an HSM before */
     zone_keys_put(tk);
+}
+
+/* ── Asking for signatures (tools/ksk-signer makes them) ───────────────────── */
+#define SIGREQ_REFRESH 43200 /* a request older than KSIG_REQ_MAX_AGE is not signed */
+
+/* Store the request for one set, unless it is there and recent. */
+static void hsm_request(const char *zone, const ksig_set_t *s, const char *hash) {
+    char key[400], old[KSIG_REQ_MAX] = "", new[KSIG_REQ_MAX], box[2 * KSIG_REQ_MAX], z2[256];
+    ksig_set_t was;
+    time_t at = 0, now = time(NULL);
+    int sealed = 0;
+    snprintf(key, sizeof(key), "dnssec:%.255s:sigreq:%.64s", zone, hash);
+    int got = vk_read_secret(key, old, sizeof(old), &sealed);
+    if (got == SEC_READ_UNKNOWN)
+        return;
+    if (got == SEC_READ_OK && sealed && ksig_req_read(old, z2, &was, &at) == 0 && at <= now + 300 &&
+        now - at < SIGREQ_REFRESH && ksig_req_write(zone, s, at, new, sizeof(new)) > 0 &&
+        strcmp(old, new) == 0)
+        return;
+    /* never in plaintext: the signer takes only what is sealed */
+    if (ksig_req_write(zone, s, now, new, sizeof(new)) < 0 ||
+        sec_seal(key, new, box, sizeof(box)) != SEC_OK || !vk_set(key, box, 0))
+        dns_log(LOG_ERR, "[DNSSEC] %s: cannot ask for a signature by the KSK in the HSM: %s\n",
+                zone,
+                sec_can_seal(key) ? "Valkey refuses it" : "no ksksign key in DNS_SECRETS_FILE");
+}
+
+/* Ask for the signatures over what the zone publishes now and after its next step, and drop
+ * what belongs to neither, so that no old set is signed again. */
+static void hsm_ask(const char *zone, const zone_keys_t *k) {
+    ksig_set_t s[KSET_N], want[3 * KSET_N];
+    char hash[3 * KSET_N][65];
+    int nw = 0, rp = k->roll_phase, kp = k->ksk_roll_phase;
+    int rn = k->zsk_prep ? ROLL_PUBLISH : rp == ROLL_COMMIT ? ROLL_DONE : rp;
+    int kn = k->ksk_prep == KPREP_SIGN      ? KROLL_DOUBLE
+             : k->ksk_prep == KPREP_REPLACE ? ROLL_DONE
+             : kp == KROLL_DOUBLE           ? KROLL_RETIRE
+             : kp == KROLL_RETIRE           ? ROLL_DONE
+                                            : kp;
+    const int state[3][2] = {{rp, kp}, {rn, kp}, {rp, kn}};
+    for (int i = 0; i < 3; i++) {
+        if (i && state[i][0] == rp && state[i][1] == kp)
+            continue;
+        if (zone_sets_named(zone, k, state[i][0], state[i][1], s) != 0)
+            return;
+        for (int j = 0; j < KSET_N; j++) {
+            char h[65];
+            int at = 0;
+            if (!s[j].nby)
+                continue;
+            if (ksig_hash(zone, &s[j], h) != 0)
+                return;
+            while (at < nw && strcmp(hash[at], h) != 0)
+                at++;
+            if (at == nw) {
+                want[nw] = s[j];
+                memcpy(hash[nw++], h, sizeof(h));
+            }
+            for (int b = 0; b < s[j].nby; b++) /* the same set may need others later */
+                ksig_add_by(&want[at], s[j].by[b].alg, s[j].by[b].tag);
+        }
+    }
+    for (int i = 0; i < nw; i++)
+        hsm_request(zone, &want[i], hash[i]);
+    static const char *const kind[] = {"sigreq", "sig"};
+    for (int t = 0; t < 2; t++) {
+        char pat[400], **keys = NULL;
+        int pl = snprintf(pat, sizeof(pat), "dnssec:%.255s:%s:", zone, kind[t]);
+        snprintf(pat + pl, sizeof(pat) - (size_t) pl, "*");
+        int n = vk_list_keys_strict(pat, &keys);
+        for (int i = 0; i < n; i++) {
+            int keep = 0;
+            for (int w = 0; w < nw && !keep; w++)
+                keep = strcmp(keys[i] + pl, hash[w]) == 0;
+            if (!keep)
+                vk_del(keys[i]);
+            free(keys[i]);
+        }
+        free(keys);
+    }
+}
+
+/* May the zone go over to state (rp, kp)? Not before its KSK in the HSM has signed what it
+ * publishes then. */
+static int hsm_may_go_to(zone_entry_t *z, int rp, int kp) {
+    zone_keys_t *k = zone_keys_get(z);
+    uint32_t e;
+    time_t now = time(NULL);
+    int rc = hsm_sigs(z->name, k, rp, kp, NULL, &e);
+    zone_keys_put(k);
+    if (rc == 1) {
+        z->hsm_told = 0;
+        return 1;
+    }
+    if (rc == 0 && now - z->hsm_told >= 3600) {
+        /* not at once: the signer runs every minute */
+        if (z->hsm_told)
+            dns_log(LOG_WARNING,
+                    "[Rollover] %s: the next step waits for signatures by the KSK in the HSM. Does "
+                    "ksk-signer run?\n",
+                    z->name);
+        z->hsm_told = z->hsm_told ? now : now - 3600 + 300;
+    }
+    return 0;
+}
+
+#define HSIG_WARN (5 * 86400)
+static void hsm_check_expiry(zone_entry_t *z, const zone_keys_t *k) {
+    time_t now = time(NULL);
+    long left = (long) (int32_t) (k->hsig_expiry - (uint32_t) now);
+    if (!k->hsig_expiry || left >= HSIG_WARN) {
+        z->hsm_sig_told = 0;
+        return;
+    }
+    if (now - z->hsm_sig_told < 21600)
+        return;
+    z->hsm_sig_told = now;
+    dns_log(LOG_ERR,
+            left > 0 ? "[DNSSEC] %s: the signatures by the KSK in the HSM end in %ld hours, and "
+                       "nobody renews them (RUNBOOK.md)\n"
+                     : "[DNSSEC] %s: the signatures by the KSK in the HSM have ended (%ld hours): "
+                       "the zone is bogus. RUNBOOK.md\n",
+            z->name, left / 3600);
 }
 
 /* Drive each zone's rollover state machine one step (time- and request-based). */
@@ -5749,6 +6234,11 @@ static int ds_list_has(const char *list, const char *zone, EVP_PKEY *key, int al
     return 0;
 }
 
+/* Not a phase: the KSK in the HSM is lost, so it cannot sign a set with another one. The
+ * parent takes the DS of the new one first, beside the old; then the zone changes over in one
+ * step (RFC 6781 section 4.1.2, "Double-DS"). */
+#define KROLL_REPLACE 7
+
 /* Has the parent done its part, so that the KSK rollover of `z` may leave its phase
  * (CSA-KEY-004)? Double: every server of the parent has a DS for a new KSK. Retire: and
  * none has one for an old KSK, for as long as a resolver can still know it. If the parent
@@ -5759,7 +6249,8 @@ static int ksk_parent_ready(zone_entry_t *z, int phase, time_t since, long hold)
     char k[300], v[8192] = "", *f[5] = {0}, *p = v;
     const char *why = NULL;
     time_t now = time(NULL);
-    if (roll_cfg(z->name, "ksk_wait_ds", 1) == 0) {
+    /* without the old KSK there is no other way than to have the new DS first */
+    if (phase != KROLL_REPLACE && roll_cfg(z->name, "ksk_wait_ds", 1) == 0) {
         atomic_store(&z->ds_waiting, 0);
         return 1;
     }
@@ -5791,6 +6282,8 @@ static int ksk_parent_ready(zone_entry_t *z, int phase, time_t since, long hold)
             why = "not every server of the parent has a DS for the new key";
         else if (phase == KROLL_RETIRE && has_old)
             why = "the parent still has the DS of the old key";
+        else if (phase == KROLL_REPLACE && now - atoll(f[1]) <= atoll(f[2]))
+            why = "resolvers may not have the DS of the new key yet";
         else if (phase == KROLL_RETIRE && now - atoll(f[1]) <= atoll(f[2]))
             why = "resolvers may still have the DS of the old key";
     }
@@ -5828,17 +6321,25 @@ static void rollover_tick(void) {
     pthread_mutex_unlock(&g_zones_mutex);
     for (int i = 0; i < n; i++) {
         zone_entry_t *z = &g_zones[i];
-        if (!z->active)
-            continue; /* deprovisioned catalog member — no key rollover */
+        if (!z->active || z->is_view)
+            continue; /* deprovisioned catalog member, or a view — no key rollover */
         if (zone_dnssec_ensure(z) < 0)
             continue; /* keys unreadable: this was the retry */
-        if (g_zone_secondary)
-            continue; /* its keys, and the phase, are copies: the primary decides */
         zone_keys_t *zk = zone_keys_get(z);
-        int phase = zk->roll_phase;
+        hsm_check_expiry(z, zk);
+        if (g_zone_secondary) {
+            zone_keys_put(zk);
+            continue; /* its keys, and the phase, are copies: the primary decides */
+        }
+        if (zk->ksk_hsm || zk->ksk_next_hsm)
+            hsm_ask(z->name, zk);
+        int phase = zk->roll_phase, kphase = zk->ksk_roll_phase, zprep = zk->zsk_prep;
         time_t since = zk->roll_since, created = zk->zsk_created;
         zone_keys_put(zk);
-        if (phase == ROLL_NONE) {
+        if (zprep) {
+            if (hsm_may_go_to(z, ROLL_PUBLISH, kphase) && roll_confirmed(z))
+                rollover_to(z, "publish");
+        } else if (phase == ROLL_NONE) {
             /* Manual request: control plane sets a new value at
              * config:zone:<z>:zsk_rollover_request; dnsd records the last value
              * it handled in its own namespace (dnssec:*), so it is edge-triggered
@@ -5864,26 +6365,35 @@ static void rollover_tick(void) {
             if (roll_may_go_on(z, 0, phase, since,
                                roll_cfg(z->name, "rollover_publish_hold", 3600)) &&
                 roll_confirmed(z))
-                rollover_to_commit(z);
+                rollover_to(z, "commit");
         } else if (phase == ROLL_COMMIT) {
             if (roll_may_go_on(z, 0, phase, since,
                                roll_cfg(z->name, "rollover_commit_hold", 3600)) &&
-                roll_confirmed(z))
+                hsm_may_go_to(z, ROLL_DONE, kphase) && roll_confirmed(z))
                 rollover_finish(z);
         }
 
         /* KSK rollover (RFC 6781 §4.1.2). Independent of the ZSK roll, but we do
          * not *start* one while a ZSK roll is mid-flight, to limit DNSKEY churn. */
         zk = zone_keys_get(z);
-        int kphase = zk->ksk_roll_phase;
+        kphase = zk->ksk_roll_phase;
+        phase = zk->roll_phase;
         time_t ksince = zk->ksk_roll_since, kcreated = zk->ksk_created;
-        int zsk_idle = (zk->roll_phase == ROLL_NONE);
+        int zsk_idle = (zk->roll_phase == ROLL_NONE && !zk->zsk_prep);
+        int kprep = zk->ksk_prep, khsm = zk->ksk_hsm;
         zone_keys_put(zk);
         if (zsk_idle && kphase == KROLL_NONE)
             atomic_store(&z->peers_waiting, 0);
-        if (kphase == KROLL_NONE)
+        if (kphase == KROLL_NONE && kprep != KPREP_REPLACE)
             atomic_store(&z->ds_waiting, 0);
-        if (kphase == KROLL_NONE) {
+        if (kprep == KPREP_SIGN) {
+            if (zsk_idle && hsm_may_go_to(z, phase, KROLL_DOUBLE) && roll_confirmed(z))
+                ksk_rollover_to(z, "double");
+        } else if (kprep == KPREP_REPLACE) {
+            if (ksk_parent_ready(z, KROLL_REPLACE, ksince, 0) &&
+                hsm_may_go_to(z, phase, ROLL_DONE) && roll_confirmed(z))
+                ksk_rollover_finish(z);
+        } else if (kphase == KROLL_NONE) {
             long req = roll_cfg(z->name, "ksk_rollover_request", 0);
             char sk[360], sv[64] = "";
             snprintf(sk, sizeof(sk), "dnssec:%.255s:ksk_rollover_seen", z->name);
@@ -5893,7 +6403,15 @@ static void rollover_tick(void) {
             int manual = (req > 0 && req != seen);
             long validity = roll_cfg(z->name, "ksk_validity", 0); /* 0 = no auto-roll */
             int age_due = (validity > 0 && (now - kcreated) >= validity);
-            if ((manual || age_due) && zsk_idle && roll_confirmed(z)) {
+            if (khsm && (manual || age_due)) {
+                if (now - z->hsm_told >= 86400) {
+                    dns_log(LOG_WARNING,
+                            "[Rollover] %s: its KSK is in an HSM: only ksk-signer starts a "
+                            "rollover. The request or ksk_validity is ignored\n",
+                            z->name);
+                    z->hsm_told = now;
+                }
+            } else if ((manual || age_due) && zsk_idle && roll_confirmed(z)) {
                 ksk_rollover_start(z);
                 if (manual) {
                     char b[32];
@@ -5904,12 +6422,14 @@ static void rollover_tick(void) {
         } else if (kphase == KROLL_DOUBLE) {
             long hold = roll_cfg(z->name, "ksk_publish_hold", 3600);
             int same = roll_may_go_on(z, 1, kphase, ksince, hold);
-            if (ksk_parent_ready(z, kphase, ksince, hold) && same && roll_confirmed(z))
-                ksk_rollover_to_retire(z);
+            if (ksk_parent_ready(z, kphase, ksince, hold) && same &&
+                hsm_may_go_to(z, phase, KROLL_RETIRE) && roll_confirmed(z))
+                ksk_rollover_to(z, "retire");
         } else if (kphase == KROLL_RETIRE) {
             long hold = roll_cfg(z->name, "ksk_commit_hold", 3600);
             int same = roll_may_go_on(z, 1, kphase, ksince, hold);
-            if (ksk_parent_ready(z, kphase, ksince, hold) && same && roll_confirmed(z))
+            if (ksk_parent_ready(z, kphase, ksince, hold) && same &&
+                hsm_may_go_to(z, phase, ROLL_DONE) && roll_confirmed(z))
                 ksk_rollover_finish(z);
         }
     }
@@ -5988,6 +6508,11 @@ static void zones_post_load(void) {
         zone_apply_config(&g_zones[i]);
         zone_dnssec_ensure(&g_zones[i]);
         zonemd_seed_if_stale(&g_zones[i]);
+        const char *base = g_zones[i].is_view ? dns_view_base(g_zones[i].name) : NULL;
+        const zone_entry_t *of = base ? zone_for_qname(base) : NULL;
+        if (base && (!of || strcasecmp(of->name, base) != 0))
+            dns_log(LOG_WARNING, "[Zone] %s is a view of a zone that is not served: ignored\n",
+                    g_zones[i].name);
     }
 }
 static void dnssec_init(void) {
@@ -6148,8 +6673,8 @@ static void catalog_scan_all(void) {
     int ncand = 0;
     pthread_mutex_lock(&g_zones_mutex);
     for (int i = 0; i < g_zone_count && ncand < MAX_ZONES; i++) {
-        if (!g_zones[i].active || g_zones[i].catalog_origin[0])
-            continue; /* inactive, or itself a catalog member — not a catalog */
+        if (!g_zones[i].active || g_zones[i].catalog_origin[0] || g_zones[i].is_view)
+            continue; /* inactive, a view, or itself a catalog member — not a catalog */
         zone_entry_t *z = &g_zones[i];
         catalog_tmpl_t *t = &cand[ncand++];
         safe_strcpy(t->name, z->name, sizeof(t->name));
@@ -7181,6 +7706,21 @@ typedef struct {
 } pending_rrset_t;
 static __thread pending_rrset_t t_pend;
 
+/* The stored signatures by a KSK in an HSM over one of the zone's three sets. */
+static int append_hsm_sigs(uint8_t *resp, int off, int resp_len, const char *name, uint32_t ttl,
+                           int set, int *counter) {
+    const hsig_t *h = &t_keys->hsig[set];
+    for (int i = 0; i < h->n; i++) {
+        int so = append_rr(resp, off, resp_len, name, DNS_TYPE_RRSIG, DNS_CLASS_IN, ttl, h->rd[i],
+                           h->len[i]);
+        if (so > 0) {
+            off = so;
+            (*counter)++;
+        }
+    }
+    return off;
+}
+
 static int rrset_flush(uint8_t *resp, int off, int resp_len) {
     if (!t_pend.active)
         return off;
@@ -7205,14 +7745,18 @@ static int rrset_flush(uint8_t *resp, int off, int resp_len) {
         /* RFC 7344 section 4.1: by a key that the parent's DS points at, so the KSKs, like
          * DNSKEY. During a rollover both, as the parent may have either. */
         int roll = t_keys->ksk_roll_phase != KROLL_NONE;
-        by[0].key = t_keys->ksk;
+        int old = !t_keys->ksk_hsm, new = roll && !t_keys->ksk_next_hsm;
+        by[0].key = old ? t_keys->ksk : NULL;
         by[0].tag = t_keys->ksk_tag;
-        by[1].key = t_keys->ksk_ed;
+        by[1].key = old ? t_keys->ksk_ed : NULL;
         by[1].tag = t_keys->ksk_ed_tag;
-        by[2].key = roll ? t_keys->ksk_next : NULL;
+        by[2].key = new ? t_keys->ksk_next : NULL;
         by[2].tag = t_keys->ksk_next_tag;
-        by[3].key = roll ? t_keys->ksk_ed_next : NULL;
+        by[3].key = new ? t_keys->ksk_ed_next : NULL;
         by[3].tag = t_keys->ksk_ed_next_tag;
+        off =
+            append_hsm_sigs(resp, off, resp_len, t_pend.name, t_pend.ttl,
+                            t_pend.type == DNS_TYPE_CDS ? KSET_CDS : KSET_CDNSKEY, t_pend.counter);
     }
     for (int k = 0; k < 4; k++) { /* ECDSA P-256 (alg 13), then Ed25519 (alg 15) */
         if (!by[k].key)
@@ -8081,8 +8625,14 @@ static void static_types_at(const char *name, uint16_t *types, int *n, int max) 
  * connection vk_get would use (CSA-PROTO-001 — NODATA vs NXDOMAIN must be
  * decided by name existence, not by whether the queried type was found).
  * Called only for negative answers. */
+static int zone_types_at(const char *zn, const char *name, unsigned *out, int *ent);
+
 static int name_types_present(const char *name, uint16_t *types, int max, int *ent) {
     int n = 0;
+    unsigned own = t_view ? view_types(name) : 0, mask = 0;
+    int below = 0, vbelow = 0, apex = t_zone && streq_ci(name, t_zone->name);
+    if (t_view_failed)
+        return -1;
     if (ent) {
         /* Empty non-terminal in the static zone: a static owner below `name`. */
         *ent = 0;
@@ -8094,8 +8644,9 @@ static int name_types_present(const char *name, uint16_t *types, int max, int *e
                 *ent = 1;
         }
     }
-    static_types_at(name, types, &n, max);
-    if (t_zone && streq_ci(name, t_zone->name)) {
+    if (!own || apex)
+        static_types_at(name, types, &n, max);
+    if (apex) {
         types_add(types, &n, max, DNS_TYPE_SOA);
         if (t_keys->zsk)
             types_add(types, &n, max, DNS_TYPE_DNSKEY);
@@ -8104,8 +8655,30 @@ static int name_types_present(const char *name, uint16_t *types, int max, int *e
             types_add(types, &n, max, DNS_TYPE_CDNSKEY);
         }
     }
+    if ((!own || apex || ent) &&
+        zone_types_at(t_zone ? t_zone->name : "", name, &mask, ent ? &below : NULL) < 0)
+        return -1;
+    if (own && !apex)
+        mask = 0; /* the view's records are the only ones at a name that it has */
+    if (t_view && ent) {
+        unsigned again;
+        if (zone_types_at(t_view->name, name, &again, &vbelow) < 0)
+            return -1;
+    }
+    for (size_t i = 0; i < sizeof(k_served_types) / sizeof(k_served_types[0]); i++)
+        if (((mask | own) & (1u << i)) &&
+            (!apex || !(own & (1u << i)) || view_owns(name, k_served_types[i].type) ||
+             (mask & (1u << i))))
+            types_add(types, &n, max, k_served_types[i].type);
+    if (ent && (below || vbelow))
+        *ent = 1;
+    return n;
+}
+
+/* The records of one zone at `name`: a bit per k_served_types entry, and with `ent`
+ * whether anything exists at or below it. 0, or -1 if Valkey could not be asked. */
+static int zone_types_at(const char *zn, const char *name, unsigned *out, int *ent) {
     const int nk = (int) (sizeof(k_served_types) / sizeof(k_served_types[0]));
-    const char *zn = t_zone ? t_zone->name : "";
     /* "<bit per k_served_types entry, hex>|<1 = something exists at or below>" */
     _Static_assert(sizeof(k_served_types) / sizeof(k_served_types[0]) <= 32, "mask too small");
     char tk[RCACHE_KEYLEN], tv[32];
@@ -8114,13 +8687,10 @@ static int name_types_present(const char *name, uint16_t *types, int max, int *e
     rcache_types_key(tk, sizeof(tk), zn, name);
     if (rcache_lookup(tk, tv, sizeof(tv), &cached) && cached) {
         char *bar = NULL;
-        mask = (unsigned) strtoul(tv, &bar, 16);
-        for (int i = 0; i < nk; i++)
-            if (mask & (1u << i))
-                types_add(types, &n, max, k_served_types[i].type);
-        if (ent && bar && strcmp(bar, "|1") == 0)
-            *ent = 1;
-        return n;
+        *out = (unsigned) strtoul(tv, &bar, 16);
+        if (ent)
+            *ent = bar && strcmp(bar, "|1") == 0;
+        return 0;
     }
     int below = 0;
     char cmds[16384];
@@ -8179,10 +8749,8 @@ static int name_types_present(const char *name, uint16_t *types, int max, int *e
                 rc = -1; /* error reply: keep reading so the stream stays in sync */
                 continue;
             }
-            if (atol(line + 1) > 0) {
-                types_add(types, &n, max, k_served_types[i].type);
+            if (atol(line + 1) > 0)
                 mask |= 1u << i;
-            }
         }
         if (ent && rc == 0) {
             /* ZRANGEBYLEX reply: "*0" or "*1" + one bulk member. */
@@ -8201,7 +8769,7 @@ static int name_types_present(const char *name, uint16_t *types, int max, int *e
                         rc = -1;
                 }
                 if (rc == 0 && cnt > 0)
-                    *ent = below = 1;
+                    below = 1;
             }
         }
         if (rc == 0) {
@@ -8227,8 +8795,51 @@ static int name_types_present(const char *name, uint16_t *types, int max, int *e
     if (ent) { /* else the names below were not looked for */
         snprintf(tv, sizeof(tv), "%x|%d", mask, below);
         rcache_store(tk, tv, 1, epoch);
+        *ent = below;
     }
-    return n;
+    *out = mask;
+    return 0;
+}
+
+/* The types that the client's view has at `name`, as in zone_types_at; 0 = the name is not
+ * in it. If that cannot be found out, t_view_failed is set. */
+static unsigned view_types(const char *name) {
+    for (int i = 0; i < t_vmemo.n && i < VIEW_MEMO; i++)
+        if (streq_ci(t_vmemo.name[i], name))
+            return t_vmemo.mask[i];
+    unsigned mask = 0;
+    int below;
+    char tk[RCACHE_KEYLEN], tv[32];
+    rcache_types_key(tk, sizeof(tk), t_view->name, name);
+    if (zone_types_at(t_view->name, name, &mask, &below) == 0) {
+        if (stale_due()) {
+            snprintf(tv, sizeof(tv), "%x", mask);
+            stale_store(tk, tv);
+        }
+    } else if (!atomic_load(&g_store_lost) && stale_lookup(tk, tv, sizeof(tv))) {
+        mask = (unsigned) strtoul(tv, NULL, 16); /* like the records: what it was last */
+    } else {
+        t_view_failed = 1;
+    }
+    int at = t_vmemo.n++ % VIEW_MEMO;
+    safe_strcpy(t_vmemo.name[at], name, sizeof(t_vmemo.name[at]));
+    t_vmemo.mask[at] = mask;
+    return mask;
+}
+
+/* Does the client get this type at `name` from its view? At the apex, only the types that
+ * the view has, and never those that make up the zone. */
+static int view_owns(const char *name, uint16_t type) {
+    unsigned mask = view_types(name);
+    if (!mask || !t_zone || !streq_ci(name, t_zone->name))
+        return mask != 0;
+    if (type == DNS_TYPE_SOA || type == DNS_TYPE_NS || type == DNS_TYPE_DS ||
+        type == DNS_TYPE_CNAME || type == DNS_TYPE_ZONEMD || type == DNS_TYPE_CSYNC)
+        return 0;
+    for (size_t i = 0; i < sizeof(k_served_types) / sizeof(k_served_types[0]); i++)
+        if (k_served_types[i].type == type && (mask & (1u << i)))
+            return 1;
+    return 0;
 }
 
 static int axfr_ip_allowed(const client_addr_t *cip, const char *allow_list);
@@ -8367,6 +8978,7 @@ static void dnsd_policy_eval(const char *qname, uint16_t qtype, const client_add
             return;
     }
     pol_client_t c;
+    char view[DNS_VIEW_LEN + 1] = "";
     dnsd_policy_client(&c, cip, is_tcp, ei);
     /* ecs_echo: the sender is allowed. Only answers from a zone use it. */
     if (ei && ei->ecs_echo && !t_ecs_ignore && t_zone) {
@@ -8376,8 +8988,12 @@ static void dnsd_policy_eval(const char *qname, uint16_t qtype, const client_add
             pol_live_eval(&c, qname, qtype, 0, &own);
             c.geo_addr = subnet;
             pol_live_eval(&c, qname, qtype, 0, &moved);
-            /* only the addresses a filter keeps may differ */
-            t_ecs_used = pol_positive(&own) && pol_positive(&moved);
+            /* Only the addresses a filter keeps may differ. A resolver may give an answer
+             * with a scope to all of the subnet, so never one from a view that its own
+             * address is not in, or the other way round. */
+            safe_strcpy(view, own.view ? own.view : "", sizeof(view));
+            t_ecs_used = pol_positive(&own) && pol_positive(&moved) &&
+                         strcmp(view, moved.view ? moved.view : "") == 0;
             pol_live_release(&own);
             pol_live_release(&moved);
             if (!t_ecs_used)
@@ -8385,7 +9001,7 @@ static void dnsd_policy_eval(const char *qname, uint16_t qtype, const client_add
         }
     }
     pol_live_eval(&c, qname, qtype, !t_ecs_ignore, &t_pol);
-    if (t_ecs_used && !pol_positive(&t_pol)) {
+    if (t_ecs_used && (!pol_positive(&t_pol) || strcmp(view, t_pol.view ? t_pol.view : "") != 0)) {
         /* the policy changed between the two */
         pol_live_release(&t_pol);
         t_ecs_used = 0;
@@ -8520,6 +9136,8 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
                 return dnsd_policy_reply(query, off, qname, qtype, resp, resp_len, is_tcp, &ei,
                                          cip);
         }
+        if (in_zone && t_pol.view)
+            view_select(view_zone(t_zone, t_pol.view));
         if (!in_zone && !is_local_zone(qname)) {
             /* Out-of-zone forwarding (CLAUDE-forwarder.md Gap 2). Only here for
              * TCP/DoT/DoH, which already run one thread per connection so the
@@ -8559,6 +9177,8 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
     /* Secondary: a zone that was never loaded has no answers yet, and one past its
      * SOA expire has none any more (RFC 1035 §4.3.5), until a transfer succeeds. */
     int xs = t_zone ? xfr_zone_state(t_zone) : XFR_ZONE_OK;
+    if (xs == XFR_ZONE_OK && t_view)
+        xs = xfr_zone_state(t_view); /* not the public answer instead */
     if (xs != XFR_ZONE_OK) {
         dns_log(LOG_DEBUG, "[XFR] %s %s — SERVFAIL\n", t_zone->name,
                 xs == XFR_ZONE_EXPIRED ? "is past its SOA expire"
@@ -8671,13 +9291,16 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
             if (parent && strlen(parent + 1) >= zl)
                 snprintf(pk[pn++], RCACHE_KEYLEN, "zone:%s:%s:*.%s", t_zone->name, tn, parent + 1);
         }
-        if (pn > 1)
+        int own_name = t_view && view_types(qname) != 0;
+        if (own_name)
+            atomic_fetch_add(&t_view->view_answers, 1);
+        if (pn > 1 && !own_name) /* those are the zone's keys */
             vk_prefetch(pk, pn, absent_key, own);
         char cut[256], cutval[ZVAL_MAX];
         int at_cut = zone_delegation_cut(t_zone, qname, cut, sizeof(cut), cutval, sizeof(cutval));
         if (at_cut && qtype == DNS_TYPE_DS && streq_ci(qname, cut)) {
             char dsval[900], dk[900];
-            snprintf(dk, sizeof(dk), "zone:%s:DS:%s", t_zone->name, cut);
+            zkey(dk, sizeof(dk), "DS", cut);
             if (vk_get(dk, dsval, sizeof(dsval))) {
                 found = 1;
                 rh->flags = htons(DNS_QR | DNS_AA | DNS_RCODE_NOERROR); /* parent-authoritative */
@@ -8713,11 +9336,11 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
                 if (!name_in_zone(ns, t_zone->name))
                     continue; /* out of bailiwick — not ours to glue */
                 char gk[900], gval[LB_VAL_MAX];
-                snprintf(gk, sizeof(gk), "zone:%s:A:%s", t_zone->name, ns);
+                zkey(gk, sizeof(gk), "A", ns);
                 if (vk_get(gk, gval, sizeof(gval)))
                     off = emit_addr_rrset(resp, off, resp_len, ns, DNS_TYPE_A, gval,
                                           0 /* unsigned */, &glue_count);
-                snprintf(gk, sizeof(gk), "zone:%s:AAAA:%s", t_zone->name, ns);
+                zkey(gk, sizeof(gk), "AAAA", ns);
                 if (vk_get(gk, gval, sizeof(gval)))
                     off = emit_addr_rrset(resp, off, resp_len, ns, DNS_TYPE_AAAA, gval,
                                           0 /* unsigned */, &glue_count);
@@ -8777,8 +9400,9 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
             ndk++;
         }
         if (dnssec_ok && ndk > 0) {
+            off = append_hsm_sigs(resp, off, resp_len, qname, KSIG_TTL, KSET_DNSKEY, &answers);
             for (int i = 4; i < 8; i++) { /* the KSK entries */
-                if (!pub[i].k)
+                if (!pub[i].k || (i < 6 ? t_keys->ksk_hsm : t_keys->ksk_next_hsm))
                     continue;
                 uint8_t sig[512];
                 int sl = make_rrsig_set(qname, t_zone->name, DNS_TYPE_DNSKEY, 3600, dkp, dkl, ndk,
@@ -8873,7 +9497,7 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
     /* Static zone */
     for (int i = 0; i < static_zone_sz; i++) {
         dns_rec_t *r = &static_zone[i];
-        if (!streq_ci(r->name, qname))
+        if (!streq_ci(r->name, qname) || (t_view && view_owns(qname, r->type)))
             continue;
         found = 1;
         if (r->type != qtype && qtype != DNS_TYPE_ANY)
@@ -9029,7 +9653,7 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
          * sweepers use) rather than a single vk_get. */
         {
             char pat[900];
-            snprintf(pat, sizeof(pat), "srp:%s:PTR:%s:*", t_zone ? t_zone->name : "", qname);
+            snprintf(pat, sizeof(pat), "srp:%s:PTR:%s:*", rec_zone("PTR", qname), qname);
             char **keys = NULL;
             int nk = vk_list_keys_strict(pat, &keys);
             for (int i = 0; i < nk; i++) {
@@ -9188,8 +9812,10 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
      * index is consulted, lazily and only when a wildcard owner is found. */
     int qname_exists = -1;
 #define QNAME_EXISTS()                                                                             \
-    (qname_exists < 0 ? (qname_exists = (t_zone && zidx_name_exists(t_zone->name, qname) == 1))    \
-                      : qname_exists)
+    (qname_exists < 0                                                                              \
+         ? (qname_exists = (t_zone && (zidx_name_exists(t_zone->name, qname) == 1 ||               \
+                                       (t_view && zidx_name_exists(t_view->name, qname) != 0))))   \
+         : qname_exists)
     if (!found) {
         /* Build wildcard name: *.one-label-up */
         char *dot = strchr(qname, '.');
@@ -9281,6 +9907,14 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
 
 #undef QNAME_EXISTS
 finish_answer:
+    if (t_view_failed) {
+        t_pend.active = 0;
+        rh->ancount = rh->nscount = rh->arcount = 0;
+        rh->flags = htons(DNS_QR | DNS_RCODE_SERVFAIL);
+        STAT_INC(g_stat_servfail);
+        return dnsd_edns_opt(resp, 12 + qsec, resp_len, is_tcp, dnssec_ok, 0, &ei, cip,
+                             EDE_NETWORK_ERROR, "zone data unavailable");
+    }
     if (t_ecs_used && (t_pol_hid_a || t_pol_hid_aaaa) && !t_pol_kept)
         return DNSD_ECS_RETRY;
     off = rrset_flush(resp, off, resp_len);
@@ -10776,6 +11410,7 @@ typedef struct {
     int ixfr;
     uint32_t ixfr_serial;
     uint16_t query_id;
+    int tsig_ok;    /* signed with our key */
     char zone[256]; /* requested zone (AXFR/IXFR question name) */
 } axfr_conn_t;
 
@@ -11245,7 +11880,7 @@ static void zonemd_update(zone_entry_t *z, uint32_t new_serial) {
  * a large zone does not rehash on every keyspace notification. */
 static void zonemd_seed_if_stale(zone_entry_t *z) {
     const char *zname = z ? z->name : g_zone_name;
-    if (roll_cfg(zname, "zonemd", 0) == 0)
+    if ((z && z->is_view) || roll_cfg(zname, "zonemd", 0) == 0)
         return; /* not enabled for this zone */
     uint32_t cur = zone_serial_now(z);
     char key[768], val[700];
@@ -11920,6 +12555,11 @@ static int xfr_tsig_verify_msg(xfr_tsig_t *x, const uint8_t *msg, int mlen, int 
 static int xfr_pull(const char *zone) {
     if (!g_primary_host[0])
         return -1;
+    const char *base = dns_view_base(zone);
+    if (base && g_tsig_secret_len <= 0) {
+        dns_log(LOG_ERR, "[XFR] %s: a view is only transferred with a TSIG key\n", zone);
+        return -1;
+    }
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof(hints));
     hints.ai_socktype = SOCK_STREAM;
@@ -12055,7 +12695,7 @@ static int xfr_pull(const char *zone) {
      * serial equals the target), an odd count begins an addition section. */
     xfr_rec_t *recs = malloc(sizeof(xfr_rec_t) * XFR_MAX_RECORDS);
     xfr_skip_t skipped[XFR_SKIP_TYPES] = {0};
-    int nrec = 0, ok = 0, overflow = 0, up_to_date = 0;
+    int nrec = 0, ok = 0, overflow = 0, up_to_date = 0, outside = 0;
     int soa_count = 0;   /* total SOAs seen */
     int mode = 0;        /* 0 unknown, 1 AXFR-style full, 2 incremental */
     int in_add = 0;      /* current incremental section: 1 = additions, 0 = deletions */
@@ -12143,6 +12783,11 @@ static int xfr_pull(const char *zone) {
                         xfr_skip(skipped, rtype, sign);
                     continue;
                 }
+                /* a view's records have the names of its zone, not of the transfer */
+                if (!name_in_zone(rname, base ? base : zone)) {
+                    outside++;
+                    continue;
+                }
                 if (nrec >= (mode == 2 ? XFR_MAX_DIFFS : XFR_MAX_RECORDS)) {
                     overflow = 1;
                     goto stream_done;
@@ -12186,6 +12831,9 @@ static int xfr_pull(const char *zone) {
         SSL_CTX_free(cctx);
     }
     close(fd);
+    if (outside)
+        dns_log(LOG_WARNING, "[XFR] %s: ignored %d record(s) with a name outside the zone\n", zone,
+                outside);
     if (!ok) {
         dns_log(LOG_WARNING,
                 "[XFR] %s: transfer from %s:%d failed (incomplete) — store unchanged\n", zone,
@@ -12316,7 +12964,7 @@ static int xfr_check_loaded(void) {
         }
         zone_entry_t *z = &g_zones[i];
         safe_strcpy(name, z->name, sizeof(name));
-        todo = !atomic_load(&z->xfr_loaded);
+        todo = !(z->is_view && !z->active) && !atomic_load(&z->xfr_loaded);
         if (z->xfr_last_ok == 0)
             __atomic_store_n(&z->xfr_last_ok, time(NULL), __ATOMIC_RELAXED);
         pthread_mutex_unlock(&g_zones_mutex);
@@ -12361,6 +13009,8 @@ static void *xfr_refresh_thread(void *arg) {
         time_t now = time(NULL);
         pthread_mutex_lock(&g_zones_mutex);
         for (int i = 0; i < g_zone_count && nz < MAX_ZONES; i++) {
+            if (g_zones[i].is_view && !g_zones[i].active)
+                continue; /* removed */
             safe_strcpy(names[nz], g_zones[i].name, sizeof(names[0]));
             refresh[nz] = g_zones[i].soa_refresh ? g_zones[i].soa_refresh : 3600;
             retry[nz] = g_zones[i].soa_retry ? g_zones[i].soa_retry : 900;
@@ -12399,6 +13049,8 @@ static void *xfr_refresh_thread(void *arg) {
         long sleep_s = unknown ? 5 : 3600;
         pthread_mutex_lock(&g_zones_mutex);
         for (int i = 0; i < g_zone_count; i++) {
+            if (g_zones[i].is_view && !g_zones[i].active)
+                continue;
             long d = (long) (g_zones[i].xfr_next_check - now);
             if (d < sleep_s) /* 0 = added, or kicked, during this pass */
                 sleep_s = d;
@@ -12426,12 +13078,15 @@ static void *axfr_thread(void *arg) {
 
     /* Select the requested zone; all SOA/keys/static records below are scoped
      * to t_zone.  Refuse if we are not authoritative for it. */
-    zone_select(zone_for_qname(c.zone));
+    zone_entry_t *view = view_entry(c.zone);
+    zone_select(view ? view : zone_for_qname(c.zone));
     const char *allow = (t_zone && t_zone->axfr_allow[0]) ? t_zone->axfr_allow : g_axfr_allow;
+    if (view) /* only its own list, and none is nobody; the refusal is that of any other name */
+        allow = c.tsig_ok && view->axfr_allow[0] ? view->axfr_allow : NULL;
     /* a zone without its keys would go out unsigned, and one that is not loaded
      * would go out empty: the secondary keeps its copy */
-    if (!t_zone || t_keys->bad || g_tsig_secret_invalid || xfr_zone_state(t_zone) != XFR_ZONE_OK ||
-        !axfr_ip_allowed(&c.addr, allow)) {
+    if (!t_zone || strcasecmp(t_zone->name, c.zone) != 0 || t_keys->bad || g_tsig_secret_invalid ||
+        xfr_zone_state(t_zone) != XFR_ZONE_OK || !allow || !axfr_ip_allowed(&c.addr, allow)) {
         dns_log(LOG_ERR, "[AXFR] REFUSED %s for %s\n", cip, c.zone);
         /* Send REFUSED response */
         uint8_t ref[12] = {0};
@@ -13032,7 +13687,8 @@ static void notify_send(void) {
     int n = g_zone_count;
     pthread_mutex_unlock(&g_zones_mutex);
     for (int i = 0; i < n; i++) {
-        if (!g_zones[i].notify_targets[0] || zone_keys_bad(&g_zones[i]))
+        if (!g_zones[i].notify_targets[0] || zone_keys_bad(&g_zones[i]) ||
+            (g_zones[i].is_view && !g_zones[i].active))
             continue;
         atomic_store(&g_zones[i].notify_serial, 1ULL << 32 | zone_serial_now(&g_zones[i]));
         notify_zone(g_zones[i].name, g_zones[i].notify_targets);
@@ -13980,6 +14636,7 @@ static void dot_thread_body(dot_conn_t *cp) {
                 free(ac);
                 goto dot_done;
             }
+            ac->tsig_ok = g_tsig_secret_len > 0 && trc == TSIG_OK;
             axfr_thread(ac);
             return;
         }
@@ -14160,7 +14817,7 @@ static void handle_metrics(int fd) {
     if (head > 0 && (size_t) head < sizeof(body) - used)
         used += (size_t) head;
     for (int i = 0; i < g_zone_count; i++) {
-        if (!g_zones[i].active)
+        if (!g_zones[i].active || g_zones[i].is_view)
             continue;
         int n = snprintf(body + used, sizeof(body) - used, "dnssec_key_error{zone=\"%s\"} %d\n",
                          g_zones[i].name, zone_keys_bad(&g_zones[i]));
@@ -14230,6 +14887,39 @@ static void handle_metrics(int fd) {
             continue;
         ln = snprintf(body + used, sizeof(body) - used,
                       "dns_rollover_waiting_servers{zone=\"%s\"} %d\n", g_zones[i].name, waiting);
+        if (ln > 0 && (size_t) ln < sizeof(body) - used)
+            used += (size_t) ln;
+    }
+    for (int i = 0; i < g_zone_count; i++) {
+        const char *base = g_zones[i].is_view ? dns_view_base(g_zones[i].name) : NULL;
+        if (!base)
+            continue;
+        char view[DNS_VIEW_LEN + 1];
+        snprintf(view, sizeof(view), "%.*s",
+                 (int) (base - g_zones[i].name - (long) strlen(DNS_VIEW_LABEL)), g_zones[i].name);
+        const zone_entry_t *of = NULL;
+        for (int k = 0; k < g_zone_count && g_zones[i].active && !of; k++)
+            if (g_zones[k].active && strcasecmp(g_zones[k].name, base) == 0)
+                of = &g_zones[k];
+        /* loaded, and some client can get it: anycastd looks at this */
+        int ready = of && xfr_zone_state(of) == XFR_ZONE_OK &&
+                    xfr_zone_state(&g_zones[i]) == XFR_ZONE_OK && pol_live_gives_view(view);
+        ln = snprintf(body + used, sizeof(body) - used,
+                      "dns_view_answers_total{view=\"%s\",zone=\"%s\"} %llu\n"
+                      "dns_view_ready{view=\"%s\",zone=\"%s\"} %d\n",
+                      view, base, atomic_load(&g_zones[i].view_answers), view, base, ready);
+        if (ln > 0 && (size_t) ln < sizeof(body) - used)
+            used += (size_t) ln;
+    }
+    for (int i = 0; i < g_zone_count; i++) {
+        pthread_mutex_lock(&g_zsk_mutex);
+        uint32_t end = g_zones[i].active && g_zones[i].keys ? g_zones[i].keys->hsig_expiry : 0;
+        pthread_mutex_unlock(&g_zsk_mutex);
+        if (!end)
+            continue;
+        ln = snprintf(body + used, sizeof(body) - used,
+                      "dns_ksk_sig_expires_seconds{zone=\"%s\"} %d\n", g_zones[i].name,
+                      (int) (int32_t) (end - (uint32_t) time(NULL)));
         if (ln > 0 && (size_t) ln < sizeof(body) - used)
             used += (size_t) ln;
     }

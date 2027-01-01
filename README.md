@@ -714,6 +714,48 @@ It asks every server of the parent, over TCP; one that does not answer holds the
 up. `dnsd` logs once an hour what it waits for, and `/metrics` has
 `dns_ksk_rollover_waiting_for_ds`. A zone without any DS at the parent does not wait.
 
+### A KSK in an HSM
+
+The key that the parent's DS points at can live in a PKCS#11 device: nobody can copy it,
+from Valkey, a backup or a daemon. After a break-in a new ZSK is enough. It does **not**
+protect the records: the ZSK stays online and signs what Valkey has. Tested with SoftHSM
+only. The HSM must have P-256 **and Ed25519**.
+
+`tools/ksk-signer` talks to the HSM, from a timer; `dnsd` never does. `dnsd` asks for
+signatures over DNSKEY, CDS and CDNSKEY and serves what is stored. They last 14 days and are
+renewed when 7 are left, so the HSM may be away for a week.
+
+1. Encryption must be on ([below](#encrypting-private-keys-and-shared-secrets)), and every
+   daemon and tool of this release or later. Upgrade the secondaries too.
+2. `dns-secret keygen ksksign`. Add the line to `all.keys` and to the file of every `dnsd`,
+   secondaries included, and restart them. A file with this line alone is for the signer.
+3. `make tools/ksk-signer` (needs `libp11-kit-dev`). Copy it to `/usr/local/bin`, and
+   `tools/systemd/ksk-signer.*` to `/etc/systemd/system`. Make the user `ksk-signer`, and the
+   files that the service names. Enable `ksk-signer.timer`. `dns-ds-check.timer` must run as
+   well.
+4. As that user, with the same settings and `KSK_STATE_DIR=/var/lib/ksk-signer`:
+
+   ```bash
+   ksk-signer create example.com     # both keys, in the HSM
+   # back up the HSM now
+   ksk-signer start example.com      # a KSK rollover to them
+   ```
+
+From here it is an ordinary KSK rollover: it waits for the DS at the parent. At its end the
+old private KSK is deleted from Valkey. It stays in old backups, so expire those.
+`schema:version` is then 3.x, and an older `dnsd` does not start.
+
+- `ksk-signer status`: keys, signatures, days left. `/metrics` has
+  `dns_ksk_sig_expires_seconds`: alert below 5 days (432000).
+- **The next KSK:** `create`, back up, `start`. Nothing starts by itself: `ksk_validity` and
+  `ksk_rollover_request` are ignored for such a zone. Then `retire-key ZONE TAG` for each old
+  one.
+- A ZSK rollover first waits until the HSM has signed the set with the new keys.
+- The signer refuses any set with a KSK that it does not know, and requests that `dnsd` did not
+  seal or that are older than two days. Keep the `ksksign` key as safe as the PIN.
+- `dns-secret copy` gives the secondaries the public keys and the signatures.
+- HSM away, lost, or a new PIN: `RUNBOOK.md`, section 10.
+
 ### Certificates
 
 Before requesting any cert, `certd` checks the zone's CAA (RFC 8659) policy —
@@ -775,6 +817,7 @@ There is one key per class of secret, so that a daemon can be given only what it
 | `acme` | ACME account and order keys | certd |
 | `auth` | TSIG, DDNS and cookie secrets | dnsd, apid, dashboard |
 | `token` | policy token key | dnsd, resolverd, apid, doh3d |
+| `ksksign` | not a secret: what the HSM is asked to sign ([KSK in an HSM](#a-ksk-in-an-hsm)) | dnsd, ksk-signer |
 
 **Switching it on**
 
@@ -994,6 +1037,63 @@ Before you rely on it:
   `ipv6hint` values inside HTTPS and SVCB records.
 - A rule with `type=` matches the type asked for.
 - Transfers, UPDATE and NOTIFY are not affected, also with a `deny` default.
+
+### Different records for some clients (views)
+
+A view holds the records that some clients get instead of the public ones, for example
+internal addresses. The normal zone stays the public one.
+
+    policy staff
+      identify  net=10.0.0.0/8
+      view      inside
+      default   allow
+
+The view `inside` of `example.com` is stored as a zone named `inside._view.example.com`.
+Its records have their real names. Make it, and write into it, with `view=` on `apid`'s
+management port:
+
+    alias api='curl --http2 --cert op.pem --key op.key --cacert ca.pem'
+    api https://ns1:8443/zone/add -d 'name=example.com&view=inside'
+    api https://ns1:8443/zone -d 'view=inside&name=www.example.com&type=A&value=10.0.0.5'
+    api -X DELETE 'https://ns1:8443/zone?view=inside&name=www.example.com'
+    api https://ns1:8443/zone/del -d 'name=example.com&view=inside'
+
+The dashboard's records page has a view selector once a view exists, and marks the public
+records that a view replaces. **An `apid` or dashboard from an older release ignores `view=`
+and stores the record as a public one: upgrade it first.** Once a record is gone from the
+view, its clients get the public one again. UPDATE, `/update`, SRP and `certd` write only
+public records. Deleting a view leaves its records in Valkey, as for a zone.
+
+- **A name in the view replaces the whole public name.** If the view has only an A record
+  for `www`, these clients get no AAAA for it. At the zone's own name, types are replaced one
+  by one; SOA, NS, DS, DNSKEY, CDS, CDNSKEY, ZONEMD and CSYNC are always the public ones.
+- Names that are not in the view get the public answer, dynamic records included. To hide a
+  public name, use a policy rule (`nxdomain`).
+- The answers are signed with the zone's keys, so the DS does not change.
+- If the view cannot be read, its clients get SERVFAIL, never the public answer. With policy
+  off, no matching policy, or `mode=log`, a client gets the public answers.
+- **`dnsd` sees the resolver, not the person.** Do not let internal and other clients share a
+  resolver; `resolverd` is one client too, and ignores the `view` line.
+- `verified=yes` leaves out clients that use plain UDP without a cookie: they get the public
+  answers. Without it a forged address matches, but the reply goes to that address.
+- **Upgrade every daemon before the first `view` line.** An older one rejects the policy.
+- `tools/policy-test eval` shows a client's view. `/metrics`: `dns_view_answers_total`, and
+  `dns_view_ready`, which is 1 if the view is loaded and a policy gives it.
+
+**Secondaries.** Each `dnsd` secondary needs the view too, or it gives internal clients the
+public answers. In this order:
+
+1. A TSIG key on all of them (`config:tsig_*`). Without one a view is never transferred. TSIG
+   does not encrypt: use `config:primary_tls=1` where others can read the traffic.
+2. On the primary, say who may fetch the view and who gets a NOTIFY:
+   `api https://ns1:8443/zone/add -d 'name=example.com&view=inside&axfr_allow=192.0.2.2&notify=192.0.2.2:53'`.
+   This also works for a view that exists. An empty list is nobody; `config:axfr_allow` does
+   not count here.
+3. On each secondary: `api https://ns2:8443/zone/add -d 'name=example.com&view=inside'`. Until
+   it is loaded, its clients get SERVFAIL there. `dns_view_ready` must become 1.
+4. Copy the policy last (`tools/sync-policy.sh`).
+
+Servers of other makes cannot take a view. Keep internal clients away from them.
 
 ### Copying policy to other instances
 

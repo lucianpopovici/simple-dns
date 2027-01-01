@@ -8,6 +8,7 @@
  *     allow|refuse|nxdomain|nodata|drop|tcp|filter [zone=] [name=] [type=]
  *             [keep=|remove=] [ttl=] [reason=] [mode=log]
  *     default allow|deny
+ *     view <name>                       (dnsd: CLAUDE-views.md)
  *
  *   asn-source <source>[,<source>...]   (live, online, offline, db)
  *     only-on <instance>[,<instance>...]
@@ -118,6 +119,7 @@ typedef struct {
     const pol_filter_t *filter;
     const char *policy; /* NULL if no policy identified the client */
     const char *as;     /* the identify line's as= label, or NULL */
+    const char *view;   /* the policy's view line, or NULL */
     uint32_t line;      /* of the rule or default that decided, 0 if none */
     uint32_t log_line;  /* a mode=log rule that matched on the way, or 0 */
     pol_action_t log_action;
@@ -178,6 +180,8 @@ int policy_has_token(const policy_t *p, const uint8_t hash[POL_HASH_LEN]);
 /* 1 if anything in it can allow a query; with policy_default=deny and 0,
  * every client is refused. */
 int policy_allows_something(const policy_t *p);
+/* Does a policy that is enforced here put its clients in this view? */
+int policy_gives_view(const policy_t *p, const char *view);
 /* The name of policy `index` if it allows something and finds its clients by
  * asn= without rpki=valid, where `priority` offers BGP data; else NULL. */
 const char *policy_trusts_asn(const policy_t *p, int index, const pol_srclist_t *priority);

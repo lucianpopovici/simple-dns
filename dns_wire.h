@@ -220,6 +220,13 @@ const char *json_escape(const char *in, char *out, size_t cap);
  * suffix ACL has exactly one implementation (CSA-AUTH-004). */
 int dns_name_in_suffix(const char *name, const char *suffix);
 
+/* A view of a zone (CLAUDE-views.md) is stored as the zone <view>._view.<zone>. */
+#define DNS_VIEW_LEN 32 /* a-z, 0-9 and '-' */
+#define DNS_VIEW_LABEL "._view."
+int dns_view_name_ok(const char *view);
+/* The zone that `zone` is a view of (a pointer into it), or NULL: not a view. */
+const char *dns_view_base(const char *zone);
+
 /* ── Hex / base64 / base32hex codecs ─────────────────────────────────────── */
 
 /* Lowercase hex; out must hold 2*n+1 bytes. */
@@ -897,6 +904,9 @@ void *keyspace_watch_loop(void *arg);
  * daemons that cannot open them; the minors are shared. Only an operator switches
  * to it (CLAUDE-key-custody.md, Add 3). */
 #define SCHEMA_MAJOR_SEALED 2
+/* And with 3 a zone has its KSK in an HSM (CLAUDE-ksk-hsm.md): a dnsd that does not know that
+ * would find no KSK and make one. */
+#define SCHEMA_MAJOR_HSM 3
 
 enum {
     SCHEMA_OK = 0,          /* stored == compiled */
