@@ -1,8 +1,8 @@
 # Wildcards (RFC 4592) and NAPTR (RFC 3403) — fixes, and several records per name
 
 Spec for `dnsd`, `libdnswire` and `apid`. Anchors are against `main` @ `fd8dfa8`.
-**Status: Fixes 1–3 and Add 1 built 2027-01-01** (`make check-wildcard`). Add 2 needs decision
-D1 and is not built.
+**Status: Fixes 1–3 and Add 1 built 2027-01-01** (`make check-wildcard`). D1 was decided
+2027-01-01; of Add 2, only the decoding in the dashboard is built.
 
 | Item | What | Component | Status |
 |-----:|------|-----------|--------|
@@ -10,7 +10,7 @@ D1 and is not built.
 | Fix 2 | NAPTR canonical form (RRSIG does not validate) | libdnswire | Done |
 | Fix 3 | RRSIG label count at a wildcard owner | dnsd | Done |
 | Add 1 | Wildcards: every type, every depth, CNAME, NODATA | dnsd | Done |
-| Add 2 | Several SRV/NAPTR records at one name, written as text | apid, dashboard, dnsd UPDATE | **Needs D1** |
+| Add 2 | Several SRV/NAPTR records at one name, written as text | apid, dashboard, dnsd UPDATE | Specced; decoding in the dashboard done |
 
 Order: Fixes 1–3, Add 1, Add 2. The fixes do not depend on each other. Add 1 needs
 Fixes 1 and 2 for NAPTR, as it serves NAPTR from wildcards.
@@ -242,16 +242,20 @@ the other types there is the raw form `ttl|\#|<hex>|<hex>`, which `dnsd` reads
 Also, `POST /zone` in `apid` refuses any `|` in `value` (`api_value_ok`, `apid.c:549`,
 CSA-AUTH-004), so it cannot write even one SRV or NAPTR.
 
-### D1 — how to store them (**owner decision**)
+### D1 — stored in the raw form (decided 2027-01-01)
 
-- **A (recommended): the raw form.** It is in the schema already, and all readers must accept
-  it (`CLAUDE.md`, "Raw form, any type"). No change of the format and no mixed-version
-  risk for secondaries. Cost: unreadable in `valkey-cli`, so the dashboard must decode it.
-- **B: a second separator in the text form**, e.g. a newline. Readable, but an older `dnsd`
-  or `certd` would misread it: a breaking change, so a new major schema version and a
-  migration (ADR-003).
+It is in the schema already, and all readers must accept it (`CLAUDE.md`, "Raw form, any
+type"). Nothing changes for a `dnsd` that reads the same Valkey, or a replica of it, with an
+older version. Cost: unreadable in `valkey-cli`; the dashboard decodes it.
 
-### With A
+**Rejected: a newline between records in the text form**, `60|10|5|5060|a…\n20|5|5060|b…`.
+Readable, but a `dnsd` without the change misreads it. Tried on `fd8dfa8`: one SRV with the
+target `a.rt.test\01020`, one MX that is just as wrong, a malformed message for NAPTR, and no error in
+the log. So it would need a new major schema version, with all daemons upgraded together. TXT
+would need an escape, as a newline is legal there. Secondaries that fetch by AXFR are not
+concerned in either case.
+
+### How
 
 1. **libdnswire:** move `stored_rdata()`, `xfr_rdata_text()` and the choice text/raw of
    `xfr_set_value()` (`dns_server.c:12158`) there, so that `apid` and `dnsd` share them. The
@@ -260,8 +264,9 @@ CSA-AUTH-004), so it cannot write even one SRV or NAPTR.
    TTL (`10|5|5060|sip.example.com`). One request **replaces the whole set**: one SET and one
    serial step (ADR-004), no read-modify-write. Check each by encoding it; 400 if that fails.
    One record is stored as text, several as raw.
-3. **dashboard:** decode the raw form for display (it has no code for that form), one record per line
-   in the form.
+3. **dashboard:** decoding for display is written (`dashboard/stored_rdata.py`,
+   `make check-dashboard-rdata`). Open: one record per line in the form, sent as in step 2. Until
+   then, "Add / Update" on such a name replaces all its records with one.
 4. **UPDATE** (`dns_server.c:11144`–`:11235`): an add joins the set (RFC 2136 §3.4.2.2) for MX,
    SRV, TXT and NAPTR, through `xfr_set_*` and `xfr_set_value()`. Until then, answer an add of a
    type that is not stored with REFUSED **before** anything is applied. Today the client
@@ -329,9 +334,10 @@ static zone has no test, as the built-in zone has none; it was tried with a temp
 - [x] Fix 2 — NAPTR canonical form
 - [x] Fix 3 — RRSIG label count
 - [x] Add 1 — wildcards, `make check-wildcard` in CI, release note
-- [ ] D1 decided
-- [ ] Add 2 — apid, dashboard, UPDATE
-- [x] Documents (for Fixes 1–3 and Add 1; no `SECURITY_AUDIT.md` IDs)
+- [x] D1 — raw form, 2027-01-01
+- [x] Add 2 — dashboard display (`make check-dashboard-rdata`)
+- [ ] Add 2 — apid, dashboard form, UPDATE
+- [x] Documents (for Fixes 1–3, Add 1 and the display; no `SECURITY_AUDIT.md` IDs)
 
 ## Seen on the way, out of scope
 
