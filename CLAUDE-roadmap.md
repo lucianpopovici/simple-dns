@@ -45,7 +45,7 @@ these three, plus `specs/CLAUDE-rfc-additions.md` (batch 1–2) and
 `CLAUDE-libdnswire.md`, `CLAUDE-ENUM.md`, and `CLAUDE-rfc-additions-batch3.md`
 were considered for the same move but kept at root on purpose — each has a
 real remaining item (libdnswire: the libFuzzer harness never moved into the
-lib's own test tree; ENUM: NAPTR wildcards and the number-portability/EPP-
+lib's own test tree; ENUM: the number-portability/EPP-
 federation roadmap items are still open — the one item that *was* closed,
 the `+E.164`→reversed-name provisioning writer, landed 2026-07-06 as `POST
 /enum/provision` in `apid.c`, `make check-enum-provision`; batch3: Add 11

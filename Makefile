@@ -4561,6 +4561,7 @@ help:
 	@echo "  make check-serve-stale resolverd RFC 8767 serve-stale + RFC 9520 SERVFAIL cache (needs dig + python3)"
 	@echo "  make check-dnssec-validate  Independent DNSSEC validation (dnspython): KSK tags, NODATA, RFC 9824 compact denial"
 	@echo "  make check-ent       Empty non-terminals: zidx index, NODATA not NXDOMAIN, signed ENT denial"
+	@echo "  make check-wildcard  RFC 4592 wildcards, RFC 3403 NAPTR fields (needs Valkey + dnspython)"
 	@echo "  make check-tcp-plain plain TCP vs DoT per listener, stream connection cap + handshake timeout"
 	@echo "  make check-resolverd-stress / check-resolverd-tsan  resolverd cache under concurrent load (ASan / TSan; STRESS_SECS)"
 	@echo "  make check-client-identity  IPv6 clients, PROXY v2 from apid/doqd, RRL per client prefix"

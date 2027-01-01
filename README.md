@@ -234,6 +234,11 @@ their own addresses, but their loopback ports must differ.
 and `mdnsd` (Discovery Proxy, Push) listen on IPv6 as well as IPv4. On a host
 with IPv6, check the firewall before upgrading.
 
+**Release notes, wildcards (RFC 4592):** answers change for existing zones. A
+wildcard now answers for every type it holds and at any depth, so a zone with an
+apex `*` also covers `a.b.<zone>`, and a query that got NXDOMAIN may now get the
+records or an empty answer. Look at your `*` records before upgrading.
+
 **Anycast** (the same service address on several nodes, announced by BGP):
 `tools/anycastd` announces an address only while its daemon gives right answers,
 `tools/anycast/` has the BIRD and checker settings, `tools/systemd/` the units,
@@ -246,7 +251,8 @@ nodes and a router.
 glance:
 
 - **Core / queries**: RFC 1034/1035, 2181, 2308, 9077 (negative-response
-  NSEC/NSEC3 + SOA TTL = min(SOA.MINIMUM, SOA-TTL)), 4592 wildcards, 6303
+  NSEC/NSEC3 + SOA TTL = min(SOA.MINIMUM, SOA-TTL)), 4592 wildcards (any depth, CNAME included;
+  not for SOA, NS, DS, DNAME, ZONEMD or CSYNC), 6303
   locally-served zones, 8482 minimal-ANY, 9619 QDCOUNT enforcement.
 - **Record types**: A, AAAA, NS (multi-value, `"ttl|ns1|ns2|…"` — a delegation
   can carry more than one nameserver), CNAME, SOA, PTR, MX, TXT, SRV (2782),
@@ -259,7 +265,8 @@ glance:
   NAPTR rule into the reversed-digit `zone:<zone>:NAPTR:<revname>` key.
   The root can lie inside an existing zone, or be a signed zone of its own with its own
   keys: add it with `POST /zone/add`, set `config:enum_apex` to it, and give its DS to the
-  parent. Wildcards for ranges of numbers do not work: one record per number.
+  parent.
+  A wildcard covers a range of numbers (`*.5.5.5.1.<apex>`), for one NAPTR rule.
 - **Delegation / referrals** (RFC 9471): a qname at or below a configured NS
   delegation point gets a non-authoritative referral — AA=0, unsigned NS in
   Authority, in-bailiwick glue in Additional, TC=1 if the glue doesn't fit a

@@ -29,7 +29,8 @@
  *   4033-4035  DNSSEC – ZSK, DNSKEY, RRSIG, NSEC, Algorithm 13
  *   6781       DNSSEC operational practices – automated ZSK rollover (§4.1.1.1 Pre-Publish)
  *   4255/6594  SSHFP records
- *   4592       Wildcard records (*.label synthesis)
+ *   4592       Wildcard records: every type but SOA, NS, DS, DNAME, ZONEMD, CSYNC,
+ *              at any depth below the closest encloser, CNAME followed
  *   6303       Locally served DNS zones (RFC 6303)
  *   7344/8078  CDS/CDNSKEY – child signals for DNSSEC delegation
  *   5782       DNSxL – DNS blocklist/allowlist synthesis (A 127.0.0.x + TXT);

@@ -1,15 +1,15 @@
 # Wildcards (RFC 4592) and NAPTR (RFC 3403) — fixes, and several records per name
 
 Spec for `dnsd`, `libdnswire` and `apid`. Anchors are against `main` @ `fd8dfa8`.
-**Status: specced 2027-01-01, nothing merged.** Fixes 1–3 and Add 1 were built and tried
-in a scratch copy (see "What was tried"). Add 2 needs decision D1 and was not built.
+**Status: Fixes 1–3 and Add 1 built 2027-01-01** (`make check-wildcard`). Add 2 needs decision
+D1 and is not built.
 
 | Item | What | Component | Status |
 |-----:|------|-----------|--------|
-| Fix 1 | NAPTR with empty FLAGS or SERVICES, or a bad field | dnsd | Specced, prototyped |
-| Fix 2 | NAPTR canonical form (RRSIG does not validate) | libdnswire | Specced, prototyped |
-| Fix 3 | RRSIG label count at a wildcard owner | dnsd | Specced, prototyped |
-| Add 1 | Wildcards: every type, every depth, CNAME, NODATA | dnsd | Specced, prototyped |
+| Fix 1 | NAPTR with empty FLAGS or SERVICES, or a bad field | dnsd | Done |
+| Fix 2 | NAPTR canonical form (RRSIG does not validate) | libdnswire | Done |
+| Fix 3 | RRSIG label count at a wildcard owner | dnsd | Done |
+| Add 1 | Wildcards: every type, every depth, CNAME, NODATA | dnsd | Done |
 | Add 2 | Several SRV/NAPTR records at one name, written as text | apid, dashboard, dnsd UPDATE | **Needs D1** |
 
 Order: Fixes 1–3, Add 1, Add 2. The fixes do not depend on each other. Add 1 needs
@@ -298,8 +298,9 @@ dig @127.0.0.1 -p 5353 q.c.wild.test A         # the CNAME, then the A of sip
 dig @127.0.0.1 -p 5353 q.w.wild.test AAAA      # NOERROR, no answer
 ```
 
-Not covered yet, to add: a wildcard in the static zone; a wildcard in a view with a closer
-encloser in the public zone; `canon_rdata` for NAPTR in `tests/test_dnssec_verify.c`.
+Also: a view's wildcard and a closer name in the public zone (`make check-views`);
+`canon_rdata` for NAPTR, truncated input included (`make check-dnssec`). A wildcard in the
+static zone has no test, as the built-in zone has none; it was tried with a temporary entry.
 
 ### What was tried (prototype, 2027-01-01)
 
@@ -324,13 +325,13 @@ encloser in the public zone; `canon_rdata` for NAPTR in `tests/test_dnssec_verif
 
 ## Checklist
 
-- [ ] Fix 1 — NAPTR fields
-- [ ] Fix 2 — NAPTR canonical form
-- [ ] Fix 3 — RRSIG label count
-- [ ] Add 1 — wildcards, `make check-wildcard` in CI, release note
+- [x] Fix 1 — NAPTR fields
+- [x] Fix 2 — NAPTR canonical form
+- [x] Fix 3 — RRSIG label count
+- [x] Add 1 — wildcards, `make check-wildcard` in CI, release note
 - [ ] D1 decided
 - [ ] Add 2 — apid, dashboard, UPDATE
-- [ ] Documents
+- [x] Documents (for Fixes 1–3 and Add 1; no `SECURITY_AUDIT.md` IDs)
 
 ## Seen on the way, out of scope
 
