@@ -20,7 +20,8 @@ from dnssec_keys import A, check, until
 from test_sync_policy import ONE
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-TLS, PLAIN, FAKE, PW = 16440, 16441, 16442, "pw"
+# long: a handshake is random bytes, and some of them hold any two
+TLS, PLAIN, FAKE, PW = 16440, 16441, 16442, "pw-for-check-valkey-tls"
 EXE = shutil.which("valkey-server") or shutil.which("redis-server")
 
 
@@ -268,10 +269,10 @@ def main():
             ps[n].wait()
 
         print("  -- what must be refused")
-        pyc = "import valkey_client as c; print(c.ValkeyClient('127.0.0.1', %d, 'pw').get('x'))"
+        pyc = "import valkey_client as c; print(c.ValkeyClient('127.0.0.1', %d, '%s').get('x'))"
 
         def python(port, **e):
-            r = subprocess.run([sys.executable, "-c", pyc % port], cwd=ROOT + "/dashboard", env=env(port, **e),
+            r = subprocess.run([sys.executable, "-c", pyc % (port, PW)], cwd=ROOT + "/dashboard", env=env(port, **e),
                                capture_output=True, text=True, timeout=30)
             return r.returncode, r.stdout + r.stderr
         for kind, c_says, py_says in (
