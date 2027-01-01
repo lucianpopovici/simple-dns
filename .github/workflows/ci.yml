@@ -416,6 +416,13 @@ jobs:
           DNS_VALKEY_PORT: 6379
         run: make check-ent OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
+      - name: RFC 4592 wildcards and RFC 3403 NAPTR fields
+        if: ${{ !cancelled() }}
+        env:
+          DNS_VALKEY_HOST: 127.0.0.1
+          DNS_VALKEY_PORT: 6379
+        run: make check-wildcard OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
       - name: Plain TCP vs DoT per listener + stream connection bounds (CSA-PROTO-002, CSA-DOS-002)
         if: ${{ !cancelled() }}
         env:
@@ -581,6 +588,7 @@ jobs:
           /tmp/dashvenv/bin/pip install -q -r dashboard/requirements.txt
           make check-dashboard-csrf DASH_PY=/tmp/dashvenv/bin/python3
           make check-dashboard-throttle DASH_PY=/tmp/dashvenv/bin/python3
+          make check-dashboard-rdata DASH_PY=/tmp/dashvenv/bin/python3
           make check-dashboard-secrets DASH_PY=/tmp/dashvenv/bin/python3 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
       - name: resolverd same-name cache misses — ASan (use-after-free regression)
@@ -733,6 +741,10 @@ jobs:
       - name: Split-horizon views (CLAUDE-views.md)
         if: ${{ !cancelled() }}
         run: make check-views CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
+      - name: Sets of records through apid and UPDATE
+        if: ${{ !cancelled() }}
+        run: make check-rrset-write CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
       - name: ENUM in a zone of its own
         if: ${{ !cancelled() }}

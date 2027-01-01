@@ -8,7 +8,7 @@ Flask-based dashboard and configuration interface for **dns_server**'s Valkey ba
 |---|---|
 | **Dashboard** | Live metrics (auto-polls `/metrics` every 15s), Valkey status, zone summary |
 | **Live Metrics** | Full Prometheus text output from dns_server |
-| **Zone Records** | Browse, add, delete `zone:*` records with type/name/value/TTL |
+| **Zone Records** | Browse, add, delete `zone:*` records with type/name/value/TTL; records that are stored raw (`\#`) are shown as text; several of one name are typed one per line |
 | **DDNS Records** | Browse and manage `ddns:*` dynamic records |
 | **mDNS Records** | Browse and manage `mdns:*` multicast records |
 | **Server Config** | Tabbed editor for all `config:*` Valkey keys, grouped by function |

@@ -790,6 +790,37 @@ void vkc_batch_free(vkc_batch_t *b);
  * uses it for what the format of the type cannot express: a second MX, a TXT of several
  * short strings, an SvcParam that this version does not know (CSA-PROTO-007). */
 #define STORED_RAW "\\#|"
+#define STORED_DEFAULT_TTL 60         /* of a value without one, and of a ddns: lease */
+#define RDATA_MAX 4096                /* longest rdata of one record that is stored or sent */
+#define ZVAL_MAX (2 * RDATA_MAX + 64) /* a zone:* value: at most hex of that, and its TTL */
+
+/* One record of a zone. */
+typedef void (*rr_fn_t)(void *arg, const char *name, uint16_t type, uint32_t ttl, const uint8_t *rd,
+                        uint16_t rdlen);
+
+/* One record in the text form of its type (what follows "ttl|") to wire rdata. `pipe` is
+ * tokenised in place. The length, or -1. Not for A, AAAA, NS and DS. */
+int stored_rdata(uint16_t type, char *pipe, uint8_t *rd, int rdcap);
+/* Call `fn` for every record in a stored value, whatever its form: see dns_wire.c. */
+int stored_each(const char *ns, uint16_t type, const char *name, char *val, rr_fn_t fn, void *arg);
+
+/* The records of one RRset. */
+typedef struct {
+    uint32_t ttl;
+    int n, cap, failed;
+    struct {
+        uint8_t *rd;
+        uint16_t len;
+    } *r;
+} stored_set_t;
+void stored_set_add(stored_set_t *t, const uint8_t *rd, uint16_t len); /* once each */
+void stored_set_del(stored_set_t *t, const uint8_t *rd, uint16_t len);
+void stored_set_free(stored_set_t *t);
+/* For stored_each(): collect the records in a stored_set_t (arg), and the TTL. */
+void stored_set_cb(void *arg, const char *name, uint16_t type, uint32_t ttl, const uint8_t *rd,
+                   uint16_t rdlen);
+/* The value to store for the set, malloc'd, as text if that holds it, else raw. Or NULL. */
+char *stored_set_value(uint16_t type, const stored_set_t *t);
 
 /* store:id (CSA-KEY-002): random, written once by dnsd, the same for as long as the data
  * is the same. A Valkey that came back empty, or is another one, is recognised by it. */

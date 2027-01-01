@@ -50,11 +50,13 @@ PUBLIC = {
     "A:*.v": "192.0.2.4", "A:exact.v": "192.0.2.5", "NS:sub": "ns.sub." + A, "A:ns.sub": "192.0.2.6",
     "NS:gone": "ns.gone." + A, "CNAME:alias": "www." + A, "TXT:": "public", "MX:": "10:mx." + A,
     "CNAME:out": "pub." + A, "A:cut": "192.0.2.7",
+    "A:host.near.wc": "192.0.2.8",
 }
 VIEW = {
     "A:www": "10.0.0.1", "A:only": "10.0.0.2", "A:deep.under.ent": "10.0.0.3", "A:*.v": "10.0.0.4",
     "A:gone": "10.0.0.5", "CNAME:in": "www." + A, "TXT:": "private", "A:out": "10.0.0.6",
     "NS:cut": "ns.cut." + A, "A:ns.cut": "10.0.0.7", "NS:": "ns.evil." + A,
+    "A:*.wc": "10.0.0.8",
 }
 
 
@@ -155,6 +157,10 @@ def answers(s):
     check(got(IN, n("x.v")) == ["10.0.0.4"] and got(OUT, n("x.v")) == ["192.0.2.4"],
           "a wildcard in the view comes before a public one")
     check(got(IN, n("exact.v")) == ["192.0.2.5"], "but after an exact public name")
+    check(got(IN, n("q.wc")) == ["10.0.0.8"] and rc(ask(OUT, n("q.wc"), do=False)) == "NXDOMAIN",
+          "a view's wildcard is for its own clients")
+    check(rc(ask(IN, n("q.near.wc"), do=False)) == "NXDOMAIN",
+          "and stops at a closer name in the public zone")
     r = ask(IN, n("a.sub"))
     check(not r.answer and "192.0.2.6" in data(r, r.additional), "a public delegation, for both")
     check(got(IN, n("gone")) == ["10.0.0.5"], "a delegated name that the view replaces")

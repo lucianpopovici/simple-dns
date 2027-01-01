@@ -54,10 +54,15 @@ static void url_decode(char *s) {
  * strstr let "xkey=" or a value containing "key=" satisfy a lookup for "key"
  * (CSA-AUTH-004). */
 int qs_get(const char *qs, const char *key, char *out, int olen) {
+    return qs_get_nth(qs, key, 0, out, olen);
+}
+
+/* The value of the (n+1)th `key` in the string. */
+int qs_get_nth(const char *qs, const char *key, int n, char *out, int olen) {
     size_t kl = strlen(key);
     const char *p = qs;
     while (p && *p) {
-        if (strncmp(p, key, kl) == 0 && p[kl] == '=')
+        if (strncmp(p, key, kl) == 0 && p[kl] == '=' && n-- == 0)
             break;
         p = strchr(p, '&');
         if (p)
