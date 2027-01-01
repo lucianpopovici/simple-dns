@@ -316,7 +316,9 @@ def main():
         check(rc == 1 and "expired" in out, "--certs", out)
         check(until(lambda: "failed: its certificate: certificate has expired" in d.text(), 75), "dnsd says so")
         load.report("connections that are open go on")
-        check("OK" not in sh("tls-renew").splitlines()[HOSTS.index(prim.ip)], "a) does not work now")
+        out = sh("tls-renew")  # a host that is not reached has no line on stdout: count, do not index
+        check(out.splitlines().count("OK") == 2 and "Could not connect" in out and "%s:%d" % (prim.ip, T) in out,
+              "a) does not work now", out[-400:])
         oks("the block", "tls-expired", 1, LOCAL=prim.ip)
         check(certs()[0] == 0, "all is well again", certs()[1])
         check(until(lambda: "works again" in d.text(), 75), "  for dnsd too")
