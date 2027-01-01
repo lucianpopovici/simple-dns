@@ -134,11 +134,15 @@ class Load(threading.Thread):
 
 
 def main():
-    if not (shutil.which("valkey-server") or shutil.which("redis-server")) or not shutil.which("valkey-cli"):
-        print("  SKIP  no valkey-server and valkey-cli on PATH")
+    cli = shutil.which("valkey-cli") or shutil.which("redis-cli")
+    if not (shutil.which("valkey-server") or shutil.which("redis-server")) or not cli:
+        print("  SKIP  no valkey-server/redis-server and their cli on PATH")
         sys.exit(1 if os.environ.get("CHECK_STRICT") == "1" else 0)
     top = tempfile.mkdtemp(prefix="tlsswitch-")
     os.chmod(top, 0o755)
+    os.mkdir(top + "/bin")  # RUNBOOK.md and tools/vk-primary say valkey-cli; as in test_dr.py
+    os.symlink(cli, top + "/bin/valkey-cli")
+    os.environ["PATH"] = top + "/bin:" + os.environ["PATH"]
     tls, client = top + "/tls", top + "/client-ca.crt"
     os.mkdir(tls)
     make_ca(tls, "ca")
