@@ -34,6 +34,7 @@ from functools import wraps
 from flask import (Flask, render_template_string, request, redirect,
                    url_for, flash, jsonify, session, abort)
 from werkzeug.security import generate_password_hash, check_password_hash
+import stored_rdata
 import valkey_sentinel
 import valkey_tls
 from valkey_client import ValkeyClient, ValkeyError
@@ -511,6 +512,7 @@ def get_zone_records() -> list[dict]:
                 "type":  rtype,
                 "name":  name,
                 "value": v or "",
+                "decoded": stored_rdata.decode(rtype, v or ""),
                 "ttl":   t,
             })
         mark_replaced(records)
@@ -1619,7 +1621,13 @@ RECORDS_TMPL = r"""
           <td>{{ r.type|safe_badge }}</td>
           <td class="name">{{ r.name }}{% if r.replaced %}
             <span class="ttl-badge">replaced in view {{ r.replaced|join(", ") }}</span>{% endif %}</td>
+          {% if r.decoded is none %}
           <td class="val" title="{{ r.value }}">{{ r.value[:80] }}{% if r.value|length > 80 %}…{% endif %}</td>
+          {% else %}
+          <td class="val" title="{{ r.decoded|join("\n") }}">
+            {% for d in r.decoded %}<div>{{ d[:80] }}{% if d|length > 80 %}…{% endif %}</div>{% endfor %}
+            <span class="ttl-badge">{{ r.decoded|length }} stored raw, TTL {{ r.value.split("|")[0] }}</span></td>
+          {% endif %}
           <td>
             {% if r.ttl == -1 %}<span class="ttl-badge">∞</span>
             {% elif r.ttl == -2 %}<span class="ttl-badge" style="color:var(--red)">ERR</span>

@@ -1647,6 +1647,15 @@ check-dashboard-csrf:
 	 if [ $$rc = 77 ]; then echo "  SKIP  set DASH_PY to a python with dashboard/requirements.txt"; exit 0; fi; \
 	 exit $$rc
 
+# The raw form of a stored record (`ttl|\#|hex|hex`) is shown as text on the records
+# page (dashboard/stored_rdata.py). Same DASH_PY / skip rules as check-dashboard-csrf.
+.PHONY: check-dashboard-rdata
+check-dashboard-rdata:
+	@echo "  CHECK  dashboard decodes records in the raw form (Valkey + Flask)"
+	@$(DASH_PY) tests/dashboard_rdata.py; rc=$$?;                                      \
+	 if [ $$rc = 77 ]; then echo "  SKIP  set DASH_PY to a python with dashboard/requirements.txt"; exit 0; fi; \
+	 exit $$rc
+
 # RFC 9077: the NSEC/NSEC3 + authority SOA in a negative response carry TTL =
 # min(SOA.MINIMUM, the SOA's TTL), while a positive SOA answer carries the SOA's
 # own TTL. Drives both arms of the min(): soa_ttl above MINIMUM (negative capped

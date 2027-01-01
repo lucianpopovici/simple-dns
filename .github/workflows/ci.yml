@@ -588,6 +588,7 @@ jobs:
           /tmp/dashvenv/bin/pip install -q -r dashboard/requirements.txt
           make check-dashboard-csrf DASH_PY=/tmp/dashvenv/bin/python3
           make check-dashboard-throttle DASH_PY=/tmp/dashvenv/bin/python3
+          make check-dashboard-rdata DASH_PY=/tmp/dashvenv/bin/python3
           make check-dashboard-secrets DASH_PY=/tmp/dashvenv/bin/python3 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
       - name: resolverd same-name cache misses — ASan (use-after-free regression)
