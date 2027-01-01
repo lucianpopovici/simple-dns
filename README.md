@@ -234,11 +234,6 @@ their own addresses, but their loopback ports must differ.
 and `mdnsd` (Discovery Proxy, Push) listen on IPv6 as well as IPv4. On a host
 with IPv6, check the firewall before upgrading.
 
-**Release notes, wildcards (RFC 4592):** answers change for existing zones. A
-wildcard now answers for every type it holds and at any depth, so a zone with an
-apex `*` also covers `a.b.<zone>`, and a query that got NXDOMAIN may now get the
-records or an empty answer. Look at your `*` records before upgrading.
-
 **Anycast** (the same service address on several nodes, announced by BGP):
 `tools/anycastd` announces an address only while its daemon gives right answers,
 `tools/anycast/` has the BIRD and checker settings, `tools/systemd/` the units,
@@ -251,8 +246,7 @@ nodes and a router.
 glance:
 
 - **Core / queries**: RFC 1034/1035, 2181, 2308, 9077 (negative-response
-  NSEC/NSEC3 + SOA TTL = min(SOA.MINIMUM, SOA-TTL)), 4592 wildcards (any depth, CNAME included;
-  not for SOA, NS, DS, DNAME, ZONEMD or CSYNC), 6303
+  NSEC/NSEC3 + SOA TTL = min(SOA.MINIMUM, SOA-TTL)), 4592 wildcards (any depth; not NS, DS, DNAME), 6303
   locally-served zones, 8482 minimal-ANY, 9619 QDCOUNT enforcement.
 - **Record types**: A, AAAA, NS (multi-value, `"ttl|ns1|ns2|…"` — a delegation
   can carry more than one nameserver), CNAME, SOA, PTR, MX, TXT, SRV (2782),
@@ -265,8 +259,7 @@ glance:
   NAPTR rule into the reversed-digit `zone:<zone>:NAPTR:<revname>` key.
   The root can lie inside an existing zone, or be a signed zone of its own with its own
   keys: add it with `POST /zone/add`, set `config:enum_apex` to it, and give its DS to the
-  parent.
-  A wildcard covers a range of numbers (`*.5.5.5.1.<apex>`), for one NAPTR rule.
+  parent. A wildcard (`*.5.5.5.…`) serves a range of numbers.
 - **Delegation / referrals** (RFC 9471): a qname at or below a configured NS
   delegation point gets a non-authoritative referral — AA=0, unsigned NS in
   Authority, in-bailiwick glue in Additional, TC=1 if the glue doesn't fit a
@@ -702,6 +695,36 @@ update add _acme-challenge.www.example.local 60 TXT "challenge-token-here"
 send
 EOF
 ```
+
+`update add` for TXT, MX, SRV or NAPTR adds to the records that the name has, and
+`update delete` with a value removes that one. At most 32 per name and type.
+
+**Release note:** older releases replaced them with the last one added, and ignored a delete
+with a value. A client that relied on that must delete the set first (`update delete <name>
+TXT`). An UPDATE with a type that `dnsd` does not store this way (SSHFP, NS, …) is now REFUSED
+as a whole; it got "no error" and the record was lost. DHCID is still passed over, so leases from
+DHCP servers work, and so is PTR with `config:ddns_auto_ptr`. Without that setting, a DHCP
+server that sends PTR updates gets REFUSED: set it, or turn off the server's reverse updates.
+
+### Several SRV or NAPTR records at one name
+
+Give `value` once for each, with the fields in the order of the record. They replace all
+records of that type at the name (`api` as in "Different records for some clients", below):
+
+    api https://ns1:8443/zone -d 'name=_sip._udp.example.com&type=SRV' \
+        --data-urlencode 'value=10|5|5060|a.example.com' \
+        --data-urlencode 'value=20|5|5060|b.example.com'
+    api https://ns1:8443/zone -d 'name=example.com&type=NAPTR' \
+        --data-urlencode 'value=50|50|s|SIPS+D2T||_sips._tcp.example.com' \
+        --data-urlencode 'value=90|50|s|SIP+D2T||_sip._tcp.example.com'
+
+On the dashboard, type one record per line (also for MX, TXT, CAA and addresses). ✎ copies a
+set to the form. Several records are stored as `ttl|\#|<hex>|<hex>`, which `valkey-cli` shows
+as it is and the dashboard as text.
+
+**Release note (wildcards):** a `*` record now answers for every type and for names any number of
+labels below it, where no closer name exists. An `*.example.com` covers `a.b.example.com` too.
+Look for wildcards before upgrading: `valkey-cli --scan --pattern 'zone:*:\**'`.
 
 ### Pulling a zone transfer
 

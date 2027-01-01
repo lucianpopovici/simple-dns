@@ -33,6 +33,7 @@ from datetime import datetime, timedelta
 from functools import wraps
 from flask import (Flask, render_template_string, request, redirect,
                    url_for, flash, jsonify, session, abort)
+from markupsafe import Markup
 from werkzeug.security import generate_password_hash, check_password_hash
 import stored_rdata
 import valkey_sentinel
@@ -513,6 +514,10 @@ def get_zone_records() -> list[dict]:
                 "name":  name,
                 "value": v or "",
                 "decoded": stored_rdata.decode(rtype, v or ""),
+                "edit":  stored_rdata.editable(rtype, v or "")
+                         if ns == "zone" and rtype in RECORD_TYPES else None,
+                "edit_ttl": (v or "").partition("|")[0],
+                "view_zone": zone if view else "",
                 "ttl":   t,
             })
         mark_replaced(records)
@@ -1550,7 +1555,7 @@ RECORDS_TMPL = r"""
 <div class="panel">
   <div class="panel-header"><span class="panel-title">+ Add / Update Record</span></div>
   <div class="panel-body">
-    <form method="POST" action="{{ url_for('record_upsert') }}">
+    <form method="POST" id="rec-form" action="{{ url_for('record_upsert') }}">
       <div class="form-grid">
         <div class="form-field">
           <label>Namespace</label>
@@ -1571,8 +1576,10 @@ RECORDS_TMPL = r"""
         </div>
         <div class="form-field">
           <label>Value</label>
-          <input name="value" placeholder="192.168.1.10" required>
-          <span class="hint">A/AAAA: IP · MX: prio|host · SRV: prio|weight|port|target · TXT: text</span>
+          <textarea name="value" rows="2" placeholder="192.168.1.10" required></textarea>
+          <span class="hint">A/AAAA: IP · MX: prio|host · SRV: prio|weight|port|target · TXT: text ·
+            NAPTR: order|preference|flags|services|regexp|replacement. Several records of a name:
+            one per line. They replace all records of this type at the name.</span>
         </div>
         <div class="form-field">
           <label>TTL (seconds)</label>
@@ -1639,6 +1646,12 @@ RECORDS_TMPL = r"""
               <button type="submit" class="btn btn-danger btn-sm"
                 onclick="return confirm('Delete {{ r.key }}?')">✕</button>
             </form>
+            {% if r.edit is not none %}
+            <button type="button" class="btn btn-ghost btn-sm" title="Copy to the form"
+              data-ns="{{ r.ns }}" data-type="{{ r.type }}" data-name="{{ r.name }}"
+              data-view="{{ r.view_zone }}" data-value="{{ r.edit }}" data-ttl="{{ r.edit_ttl }}"
+              onclick="editRecord(this)">✎</button>
+            {% endif %}
           </td>
         </tr>
         {% endfor %}
@@ -1648,7 +1661,16 @@ RECORDS_TMPL = r"""
       </tbody>
     </table>
   </div>
-</div>"""
+</div>
+<script>
+function editRecord(b) {
+  const f = document.getElementById('rec-form'), d = b.dataset;
+  f.ns.value = d.ns; f.rtype.value = d.type; f.elements['name'].value = d.name;
+  f.value.value = d.value; f.value.rows = d.value.split('\n').length + 1; f.ttl.value = d.ttl;
+  if (f.view) f.view.value = d.view;
+  f.scrollIntoView();
+}
+</script>"""
 
 
 @app.route("/records")
@@ -1680,6 +1702,15 @@ def record_upsert():
     if not zone:
         flash(f"No authoritative zone configured for {name}.", "error")
         return redirect(request.referrer or url_for("records"))
+    lines = [x.strip() for x in value.splitlines() if x.strip()]
+    if len(lines) > 1:
+        try:
+            if ns != "zone":
+                raise ValueError("a dynamic record is one address")
+            value = stored_rdata.encode(rtype, lines)
+        except ValueError as e:
+            flash(f"{rtype} {name}: {e}. Nothing was stored.", "error")
+            return redirect(request.referrer or url_for("records"))
     target = request.form.get("view", "")
     if target:
         return view_upsert(target, zone, ns, rtype, name, value, ttl)
@@ -1699,6 +1730,8 @@ def serial_key(zone: str) -> str:
 
 def with_ttl(rtype: str, value: str, ttl: int) -> str:
     """The stored form, ttl|value. A TTL that is in the value already stays."""
+    if value.startswith(stored_rdata.RAW):
+        return f"{ttl if ttl > 0 else 300}|{value}"
     first, _, rest = value.partition("|")
     fields = {"A": 2, "AAAA": 2, "CNAME": 2, "NS": 2, "PTR": 2, "MX": 3, "SRV": 5}.get(rtype)
     if fields and rest and first.isdigit() and value.count("|") >= fields - 1:
@@ -2852,11 +2885,11 @@ def explorer_delete():
 # ── Template filter ───────────────────────────────────────────────────────
 # ══════════════════════════════════════════════════════════════════════════
 @app.template_filter("safe_badge")
-def safe_badge_filter(rtype: str) -> str:
+def safe_badge_filter(rtype: str) -> Markup:
     cls = (f"badge-{rtype}"
            if rtype in ("A","AAAA","CNAME","MX","TXT","SRV")
            else "badge-default")
-    return f'<span class="badge {cls}">{rtype}</span>'
+    return Markup('<span class="badge {}">{}</span>').format(cls, rtype)
 
 
 # ══════════════════════════════════════════════════════════════════════════

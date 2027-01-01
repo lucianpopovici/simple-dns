@@ -12,7 +12,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "dashboard"))
-from stored_rdata import decode  # noqa: E402
+from stored_rdata import decode, editable, encode  # noqa: E402
 
 fails = 0
 
@@ -74,6 +74,28 @@ for rtype, value, want, msg in [
 ]:
     check(decode(rtype, value), want, msg)
 
+NAPTRS = ["50|50|s|SIP+D2T||_sip._tcp.x.test", "100|10|u|E2U+sip|!^(a|b)$!sip:\\1@x!|."]
+for rtype, lines in [("SRV", SRV_TEXT), ("NAPTR", NAPTRS), ("MX", ["10|a.x.test", "0|."]),
+                     ("CAA", ["0|issue|a.test", "0|iodef|mailto:x@y"])]:
+    v = "300|" + encode(rtype, lines)
+    check((decode(rtype, v), editable(rtype, v)), (lines, "\n".join(lines)),
+          f"{rtype}: typed, stored, shown, and back to the form")
+check(decode("TXT", "1|" + encode("TXT", ["one", "x" * 300])),
+      ['"one"', '"' + "x" * 255 + '" "' + "x" * 45 + '"'], "a long TXT is split")
+check(encode("A", ["192.0.2.1", "192.0.2.2"]), "192.0.2.1|192.0.2.2", "addresses keep the text form")
+check(encode("SRV", SRV_TEXT + SRV_TEXT[:1]), encode("SRV", SRV_TEXT), "a record twice is one")
+check(editable("A", "300|192.0.2.1|192.0.2.2"), "192.0.2.1\n192.0.2.2", "addresses, to the form")
+check(editable("NAPTR", raw(u16(1, 2) + s(b"u", b"a", b"\1") + b"\0")), None,
+      "what cannot be typed is not offered for editing")
+for rtype, line in [("SRV", "1|2|3"), ("SRV", "1|2|70000|a.b"), ("SRV", "-1|2|3|a.b"),
+                    ("SRV", "1|2|3|a..b"), ("SRV", "1|2|3|a b"), ("NAPTR", "1|2|s|x|."),
+                    ("NAPTR", "1|2|u|x|!a!b!|c.test"), ("NAPTR", "1|2|u|x|" + "x" * 256 + "|."),
+                    ("MX", "mx.test"), ("CNAME", "a.test")]:
+    try:
+        check(encode(rtype, [line, line + "x"]), "an error", f"{rtype} {line[:30]} is refused")
+    except ValueError:
+        check(True, True, f"{rtype} {line[:30]} is refused")
+
 try:
     import app as dash  # noqa: E402
     from valkey_client import ValkeyClient  # noqa: E402
@@ -105,9 +127,25 @@ try:
         check(f"<div>{t}</div>" in shown, True, f"the page shows {t}")
     check("2 stored raw, TTL 300" in shown, True, "the page says that it is stored raw")
     check(">300|1|2|3|plain.x.test<" in shown, True, "the text form is shown as before")
+    check('<span class="badge badge-SRV">SRV</span>' in page, True, "the type is a badge")
+    check(f'data-value="{SRV_TEXT[0]}\n{SRV_TEXT[1]}"' in shown, True, "a set can be edited")
+
+    def post(**form):
+        t = re.search(r'name="csrf_token" value="([^"]+)"', c.get("/records").get_data(as_text=True))
+        return c.post("/records/upsert", data=dict(dict(ns="zone", ttl="60", csrf_token=t.group(1)),
+                      **form), follow_redirects=True).get_data(as_text=True)
+    dash.vk.set("zone_table:rdata.test", "ns1.x|h.x|1|3600|900|604800|300||")
+    K = "zone:rdata.test:SRV:_sip._tcp.rdata.test"
+    post(rtype="SRV", name="_sip._tcp.rdata.test", value="\r\n".join(reversed(SRV_TEXT)))
+    check(decode("SRV", dash.vk.get(K)), SRV_TEXT[::-1], "two lines are stored as two records")
+    bad = post(rtype="SRV", name="_sip._tcp.rdata.test", value="1|2|3|a.test\n1|2|x|b.test")
+    check("Nothing was stored" in bad and decode("SRV", dash.vk.get(K)) == SRV_TEXT[::-1], True,
+          "one bad line: nothing is stored")
+    post(rtype="SRV", name="_sip._tcp.rdata.test", value="1|2|3|a.test")
+    check(dash.vk.get(K), "60|1|2|3|a.test", "one line is stored as before")
     check("<script>x</script>" in page, False, "a record cannot put HTML into the page")
 finally:
-    for k in KEYS:
+    for k in [*KEYS, "zone_table:rdata.test", "config:zone:rdata.test:serial"]:
         dash.vk.delete(k)
 print("  OK  records in the raw form are shown as text" if not fails else f"  {fails} failed")
 sys.exit(1 if fails else 0)

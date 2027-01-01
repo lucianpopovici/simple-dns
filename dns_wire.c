@@ -3746,3 +3746,496 @@ int dns_keyset_same(const dns_keyset_t *want, const dns_keyset_t *got) {
     }
     return 1;
 }
+
+/* ── Stored records: the values of zone:*, and ddns:* and srp:* ──────────── */
+
+/* Convert a stored record value (the part AFTER the optional "ttl|" prefix) to
+ * wire rdata for `type`. `pipe` is mutated (tokenised in place). Returns the
+ * rdata length, or -1 if `type` is not value-encoded here or on a conversion
+ * error. Shared by the live query path (build_query_resp) and AXFR
+ * (zone_each_rr) so the per-type encodings can never diverge. A/AAAA are
+ * NOT handled here — they are multi-address and parsed by their callers. */
+int stored_rdata(uint16_t type, char *pipe, uint8_t *rd, int rdcap) {
+    switch (type) {
+        case DNS_TYPE_CNAME:
+        case DNS_TYPE_PTR:
+        case DNS_TYPE_DNAME: {
+            int n = name_to_wire(pipe, rd, rdcap);
+            if (n < 0)
+                return -1;
+            return n;
+        }
+        case DNS_TYPE_MX: {
+            char *sp = strchr(pipe, '|');
+            uint16_t pref = 10;
+            if (sp) {
+                pref = (uint16_t) atoi(pipe);
+                pipe = sp + 1;
+            }
+            rd[0] = pref >> 8;
+            rd[1] = pref & 0xFF;
+            int n = name_to_wire(pipe, rd + 2, rdcap - 2);
+            if (n < 0)
+                return -1;
+            return 2 + n;
+        }
+        case DNS_TYPE_TXT: {
+            int tl = txt_encode(pipe, rd, rdcap);
+            if (tl < 0)
+                return -1;
+            return tl;
+        }
+        case DNS_TYPE_SRV: { /* prio|weight|port|target */
+            uint16_t prio = 0, weight = 0, port = 0;
+            char target[256] = "";
+            char *sp14 = NULL;
+            char *tok = strtok_r(pipe, "|", &sp14);
+            if (tok)
+                prio = (uint16_t) atoi(tok);
+            tok = strtok_r(NULL, "|", &sp14);
+            if (tok)
+                weight = (uint16_t) atoi(tok);
+            tok = strtok_r(NULL, "|", &sp14);
+            if (tok)
+                port = (uint16_t) atoi(tok);
+            tok = strtok_r(NULL, "|", &sp14);
+            if (tok)
+                safe_strcpy(target, tok, sizeof(target));
+            rd[0] = prio >> 8;
+            rd[1] = prio & 0xFF;
+            rd[2] = weight >> 8;
+            rd[3] = weight & 0xFF;
+            rd[4] = port >> 8;
+            rd[5] = port & 0xFF;
+            int n = name_to_wire(target, rd + 6, rdcap - 6);
+            if (n < 0)
+                return -1;
+            return 6 + n;
+        }
+        case DNS_TYPE_CAA: { /* flags|tag|value */
+            uint8_t flags = 0;
+            char tag[64] = "", caaval[RDATA_MAX - 80] = "";
+            char *sp15 = NULL;
+            char *tok = strtok_r(pipe, "|", &sp15);
+            if (tok)
+                flags = (uint8_t) atoi(tok);
+            tok = strtok_r(NULL, "|", &sp15);
+            if (tok)
+                safe_strcpy(tag, tok, sizeof(tag));
+            tok = strtok_r(NULL, "|", &sp15);
+            if (tok)
+                safe_strcpy(caaval, tok, sizeof(caaval));
+            int tl = (int) strlen(tag);
+            if (2 + tl + (int) strlen(caaval) > rdcap)
+                return -1;
+            rd[0] = flags;
+            rd[1] = (uint8_t) tl;
+            memcpy(rd + 2, tag, tl);
+            memcpy(rd + 2 + tl, caaval, strlen(caaval));
+            return 2 + tl + (int) strlen(caaval);
+        }
+        case DNS_TYPE_SSHFP: { /* alg|fptype|fingerprint_hex */
+            uint8_t alg = 0, fptype = 0;
+            uint8_t fp[64] = {0};
+            int fplen = 0;
+            char *sp16 = NULL;
+            char *tok = strtok_r(pipe, "|", &sp16);
+            if (tok)
+                alg = (uint8_t) atoi(tok);
+            tok = strtok_r(NULL, "|", &sp16);
+            if (tok)
+                fptype = (uint8_t) atoi(tok);
+            tok = strtok_r(NULL, "|", &sp16);
+            if (tok)
+                fplen = hex_dec(tok, fp, sizeof(fp));
+            if (fplen < 0)
+                return -1;
+            rd[0] = alg;
+            rd[1] = fptype;
+            memcpy(rd + 2, fp, fplen);
+            return 2 + fplen;
+        }
+        case DNS_TYPE_TLSA: { /* usage|selector|mtype|data_hex */
+            uint8_t usage = 0, sel = 0, mtype = 0;
+            uint8_t data[RDATA_MAX - 3];
+            int dlen = 0;
+            char *sp17 = NULL;
+            char *tok = strtok_r(pipe, "|", &sp17);
+            if (tok)
+                usage = (uint8_t) atoi(tok);
+            tok = strtok_r(NULL, "|", &sp17);
+            if (tok)
+                sel = (uint8_t) atoi(tok);
+            tok = strtok_r(NULL, "|", &sp17);
+            if (tok)
+                mtype = (uint8_t) atoi(tok);
+            tok = strtok_r(NULL, "|", &sp17);
+            if (tok)
+                dlen = hex_dec(tok, data, sizeof(data));
+            if (dlen < 0 || 3 + dlen > rdcap)
+                return -1;
+            rd[0] = usage;
+            rd[1] = sel;
+            rd[2] = mtype;
+            memcpy(rd + 3, data, dlen);
+            return 3 + dlen;
+        }
+        case DNS_TYPE_LOC: { /* raw hex of wire rdata */
+            return hex_dec(pipe, rd, rdcap);
+        }
+        case DNS_TYPE_URI: { /* priority|weight|target */
+            uint16_t prio = 0, weight = 0;
+            char *sp18 = NULL;
+            char *tok = strtok_r(pipe, "|", &sp18);
+            if (tok)
+                prio = (uint16_t) atoi(tok);
+            tok = strtok_r(NULL, "|", &sp18);
+            if (tok)
+                weight = (uint16_t) atoi(tok);
+            tok = strtok_r(NULL, "|", &sp18);
+            if (!tok)
+                tok = "";
+            /* RFC 7553: priority(2)+weight(2)+target(variable, no length prefix) */
+            int tlen = (int) strlen(tok);
+            if (4 + tlen > rdcap)
+                return -1;
+            rd[0] = prio >> 8;
+            rd[1] = prio & 0xFF;
+            rd[2] = weight >> 8;
+            rd[3] = weight & 0xFF;
+            memcpy(rd + 4, tok, tlen);
+            return 4 + tlen;
+        }
+        case DNS_TYPE_NAPTR: { /* order|pref|flags|service|regexp|replacement
+                                * ENUM regexps (RFC 6116) may contain '|' as alternation;
+                                * split only the first four stable fields on '|' then split
+                                * regexp|replacement at the LAST '|' so the regexp is intact. */
+            /* Not strtok_r: FLAGS and SERVICES can be empty (RFC 3403 4.1). */
+            char *f[4], *p2 = pipe;
+            for (int i = 0; i < 4; i++) {
+                char *bar = strchr(p2, '|');
+                if (!bar)
+                    return -1;
+                *bar = 0;
+                f[i] = p2;
+                p2 = bar + 1;
+            }
+            uint16_t order2 = (uint16_t) atoi(f[0]), pref2 = (uint16_t) atoi(f[1]);
+            const char *flags2 = f[2], *svc2 = f[3], *re2 = p2, *repl2 = "";
+            char *last_bar = strrchr(p2, '|');
+            if (last_bar) {
+                *last_bar = 0;
+                repl2 = last_bar + 1;
+            }
+            if (strlen(flags2) > 255 || strlen(svc2) > 255 || strlen(re2) > 255 ||
+                7 + strlen(flags2) + strlen(svc2) + strlen(re2) >= (size_t) rdcap)
+                return -1; /* never cut a field short */
+            int rp2 = 0;
+            rd[rp2++] = order2 >> 8;
+            rd[rp2++] = order2 & 0xFF;
+            rd[rp2++] = pref2 >> 8;
+            rd[rp2++] = pref2 & 0xFF;
+            int fl = (int) strlen(flags2);
+            rd[rp2++] = (uint8_t) fl;
+            memcpy(rd + rp2, flags2, fl);
+            rp2 += fl;
+            int sl2 = (int) strlen(svc2);
+            rd[rp2++] = (uint8_t) sl2;
+            memcpy(rd + rp2, svc2, sl2);
+            rp2 += sl2;
+            int rl = (int) strlen(re2);
+            rd[rp2++] = (uint8_t) rl;
+            memcpy(rd + rp2, re2, rl);
+            rp2 += rl;
+            int nn2 = name_to_wire(repl2[0] ? repl2 : ".", rd + rp2, rdcap - rp2);
+            if (nn2 <= 0)
+                return -1;
+            return rp2 + nn2;
+        }
+        case DNS_TYPE_SVCB:
+        case DNS_TYPE_HTTPS: {
+            /* Stored value is hex(TLV) — the ADR-003 structured SvcParams
+             * encoding. Decode to the TLV blob, then emit RFC 9460 wire. */
+            uint8_t tlv[RDATA_MAX];
+            int tl = hex_dec(pipe, tlv, sizeof(tlv));
+            if (tl < 0)
+                return -1;
+            return svcb_tlv_to_wire(tlv, tl, rd, rdcap);
+        }
+        case DNS_TYPE_ZONEMD: {
+            /* Stored value is hex(TLV) — the ADR-003 structured ZONEMD encoding
+             * (server-generated, see zonemd_update). Decode, then emit RFC 8976
+             * Serial|Scheme|HashAlg|Digest wire. */
+            uint8_t tlv[256];
+            int tl = hex_dec(pipe, tlv, sizeof(tlv));
+            if (tl < 0)
+                return -1;
+            return zonemd_tlv_to_wire(tlv, tl, rd, rdcap);
+        }
+        case DNS_TYPE_CSYNC: { /* serial|flags|NS,A,AAAA (comma-separated type list) */
+            uint32_t serial = 0;
+            uint16_t flags = 0;
+            char types[256] = "";
+            char *sp20 = NULL;
+            char *tok = strtok_r(pipe, "|", &sp20);
+            if (tok)
+                serial = (uint32_t) strtoul(tok, NULL, 10);
+            tok = strtok_r(NULL, "|", &sp20);
+            if (tok)
+                flags = (uint16_t) atoi(tok);
+            tok = strtok_r(NULL, "|", &sp20);
+            if (tok)
+                safe_strcpy(types, tok, sizeof(types));
+            return csync_encode_rdata(serial, flags, types, rd, rdcap);
+        }
+        default:
+            return -1;
+    }
+}
+
+static int ds_rdata(const char *ent, uint8_t *rd, int rdcap) {
+    int keytag = 0, alg = 0, digtype = 0;
+    char hex[257];
+    if (sscanf(ent, "%d,%d,%d,%256[0-9a-fA-F]", &keytag, &alg, &digtype, hex) != 4 || keytag < 0 ||
+        keytag > 0xFFFF || alg < 0 || alg > 0xFF || digtype < 0 || digtype > 0xFF)
+        return -1;
+    int dl = hex_dec(hex, rd + 4, rdcap - 4);
+    if (dl <= 0)
+        return -1;
+    put16(rd, 0, (uint16_t) keytag);
+    rd[2] = (uint8_t) alg;
+    rd[3] = (uint8_t) digtype;
+    return 4 + dl;
+}
+
+/* Call `fn` for every record in the value `val` of <ns>:<zone>:<type>:<name>, where ns
+ * is "zone", "ddns" or "srp"; a lease gets DDNS_ZONE_TTL. The one place that knows how
+ * many records a value holds, for answers, transfers and ZONEMD alike. `val` is
+ * tokenised in place. Returns the number of records. */
+int stored_each(const char *ns, uint16_t type, const char *name, char *val, rr_fn_t fn, void *arg) {
+    uint8_t rd[RDATA_MAX];
+    int n = 0, rl;
+    int lease = !strcmp(ns, "ddns");
+    uint32_t ttl = STORED_DEFAULT_TTL;
+    char *v = val, *bar = lease ? NULL : strchr(val, '|');
+    if (bar) {
+        ttl = (uint32_t) strtoul(val, NULL, 10);
+        v = bar + 1;
+    }
+    int raw = strncmp(v, STORED_RAW, sizeof(STORED_RAW) - 1) == 0;
+    int many = raw || type == DNS_TYPE_A || type == DNS_TYPE_AAAA || type == DNS_TYPE_NS ||
+               type == DNS_TYPE_DS;
+    if (raw)
+        v += sizeof(STORED_RAW) - 1;
+    char *sp = NULL;
+    for (char *e = many ? strtok_r(v, "|", &sp) : v; e;
+         e = many ? strtok_r(NULL, "|", &sp) : NULL) {
+        if (raw || (type == DNS_TYPE_TXT && !strcmp(ns, "srp")))
+            rl = hex_dec(e, rd, sizeof(rd));
+        else if (type == DNS_TYPE_A)
+            rl = inet_pton(AF_INET, e, rd) == 1 ? 4 : -1;
+        else if (type == DNS_TYPE_AAAA)
+            rl = inet_pton(AF_INET6, e, rd) == 1 ? 16 : -1;
+        else if (type == DNS_TYPE_NS)
+            rl = name_to_wire(e, rd, sizeof(rd));
+        else if (type == DNS_TYPE_DS)
+            rl = ds_rdata(e, rd, sizeof(rd));
+        else
+            rl = stored_rdata(type, e, rd, sizeof(rd));
+        if (rl <= 0)
+            continue;
+        fn(arg, name, type, ttl, rd, (uint16_t) rl);
+        n++;
+    }
+    return n;
+}
+
+static int stored_set_find(const stored_set_t *t, const uint8_t *rd, uint16_t len) {
+    for (int i = 0; i < t->n; i++)
+        if (t->r[i].len == len && memcmp(t->r[i].rd, rd, len) == 0)
+            return i;
+    return -1;
+}
+void stored_set_add(stored_set_t *t, const uint8_t *rd, uint16_t len) {
+    if (stored_set_find(t, rd, len) >= 0)
+        return;
+    if (!t->r || t->n == t->cap) {
+        int nc = t->cap ? t->cap * 2 : 4;
+        void *p = realloc(t->r, (size_t) nc * sizeof(*t->r));
+        if (!p) {
+            t->failed = 1;
+            return;
+        }
+        t->r = p;
+        t->cap = nc;
+    }
+    uint8_t *c = malloc(len ? len : 1);
+    if (!c) {
+        t->failed = 1;
+        return;
+    }
+    memcpy(c, rd, len);
+    t->r[t->n].rd = c;
+    t->r[t->n++].len = len;
+}
+void stored_set_del(stored_set_t *t, const uint8_t *rd, uint16_t len) {
+    int i = stored_set_find(t, rd, len);
+    if (i < 0 || !t->r)
+        return;
+    free(t->r[i].rd);
+    t->n--;
+    memmove(&t->r[i], &t->r[i + 1], (size_t) (t->n - i) * sizeof(*t->r));
+}
+void stored_set_free(stored_set_t *t) {
+    for (int i = 0; i < t->n; i++)
+        free(t->r[i].rd);
+    free(t->r);
+    memset(t, 0, sizeof(*t));
+}
+/* stored_each(): add what a stored value holds, in canonical form (canon_rdata). */
+void stored_set_cb(void *arg, const char *name, uint16_t type, uint32_t ttl, const uint8_t *rd,
+                   uint16_t rdlen) {
+    (void) name;
+    stored_set_t *t = arg;
+    uint8_t c[RDATA_MAX];
+    int cl = canon_rdata(rd, rdlen, 0, rdlen, type, c, sizeof(c));
+    t->ttl = ttl;
+    if (cl >= 0)
+        stored_set_add(t, c, (uint16_t) cl);
+}
+
+/* One record in the text form of its type (see stored_rdata), or -1. It may come out
+ * wrong for odd values: the caller reads it back. */
+static int stored_text(uint16_t type, const uint8_t *rd, int len, char *out, size_t cap) {
+    char nm[256];
+    int n = -1;
+    switch (type) {
+        case DNS_TYPE_A:
+        case DNS_TYPE_AAAA:
+            if (len == (type == DNS_TYPE_A ? 4 : 16) &&
+                inet_ntop(type == DNS_TYPE_A ? AF_INET : AF_INET6, rd, out, (socklen_t) cap))
+                n = (int) strlen(out);
+            break;
+        case DNS_TYPE_NS:
+        case DNS_TYPE_CNAME:
+        case DNS_TYPE_DNAME:
+        case DNS_TYPE_PTR:
+            if (name_from_wire(rd, len, 0, nm, sizeof(nm)) >= 0)
+                n = snprintf(out, cap, "%s", nm);
+            break;
+        case DNS_TYPE_MX:
+            if (len > 2 && name_from_wire(rd, len, 2, nm, sizeof(nm)) >= 0)
+                n = snprintf(out, cap, "%u|%s", get16(rd, 0), nm);
+            break;
+        case DNS_TYPE_SRV:
+            if (len > 6 && name_from_wire(rd, len, 6, nm, sizeof(nm)) >= 0)
+                n = snprintf(out, cap, "%u|%u|%u|%s", get16(rd, 0), get16(rd, 2), get16(rd, 4), nm);
+            break;
+        case DNS_TYPE_TXT: {
+            size_t o = 0;
+            for (int p = 0; p < len; p += 1 + rd[p]) {
+                if (p + 1 + rd[p] > len || o + rd[p] >= cap)
+                    return -1;
+                memcpy(out + o, rd + p + 1, rd[p]);
+                o += rd[p];
+            }
+            out[o] = 0;
+            n = (int) o;
+            break;
+        }
+        case DNS_TYPE_CAA:
+            if (len >= 2 && 2 + rd[1] <= len)
+                n = snprintf(out, cap, "%u|%.*s|%.*s", rd[0], rd[1], (const char *) rd + 2,
+                             len - 2 - rd[1], (const char *) rd + 2 + rd[1]);
+            break;
+        case DNS_TYPE_URI:
+            if (len >= 4)
+                n = snprintf(out, cap, "%u|%u|%.*s", get16(rd, 0), get16(rd, 2), len - 4,
+                             (const char *) rd + 4);
+            break;
+        case DNS_TYPE_SSHFP:
+        case DNS_TYPE_TLSA:
+        case DNS_TYPE_DS:
+        case DNS_TYPE_LOC: {
+            int fix = type == DNS_TYPE_LOC     ? 0
+                      : type == DNS_TYPE_SSHFP ? 2
+                      : type == DNS_TYPE_DS    ? 4
+                                               : 3;
+            if (len < fix)
+                break;
+            n = type == DNS_TYPE_SSHFP  ? snprintf(out, cap, "%u|%u|", rd[0], rd[1])
+                : type == DNS_TYPE_TLSA ? snprintf(out, cap, "%u|%u|%u|", rd[0], rd[1], rd[2])
+                : type == DNS_TYPE_DS ? snprintf(out, cap, "%u,%u,%u,", get16(rd, 0), rd[2], rd[3])
+                                      : 0;
+            if ((size_t) n + 2 * (size_t) (len - fix) >= cap)
+                return -1;
+            hex_enc(rd + fix, len - fix, out + n);
+            n += 2 * (len - fix);
+            break;
+        }
+        case DNS_TYPE_NAPTR: {
+            const char *f[3];
+            int l[3], p = 4;
+            for (int i = 0; i < 3; i++) {
+                if (p >= len || p + 1 + rd[p] > len)
+                    return -1;
+                l[i] = rd[p];
+                f[i] = (const char *) rd + p + 1;
+                p += 1 + rd[p];
+            }
+            if (name_from_wire(rd, len, p, nm, sizeof(nm)) >= 0)
+                n = snprintf(out, cap, "%u|%u|%.*s|%.*s|%.*s|%s", get16(rd, 0), get16(rd, 2), l[0],
+                             f[0], l[1], f[1], l[2], f[2], nm[0] ? nm : ".");
+            break;
+        }
+        default: /* SVCB, HTTPS, CSYNC: raw */
+            break;
+    }
+    return n >= 0 && (size_t) n < cap ? n : -1;
+}
+
+/* The value to store for an RRset, malloc'd: the text form if exactly these records can
+ * be read back from it, else the raw one. NULL if it is too long (or out of memory). */
+char *stored_set_value(uint16_t type, const stored_set_t *t) {
+    char *v = malloc(ZVAL_MAX), *copy = NULL;
+    if (!v)
+        return NULL;
+    int many =
+        type == DNS_TYPE_A || type == DNS_TYPE_AAAA || type == DNS_TYPE_NS || type == DNS_TYPE_DS;
+    int o = snprintf(v, ZVAL_MAX, "%u", t->ttl), ok = many || t->n == 1;
+    for (int i = 0; ok && i < t->n; i++) {
+        if (o + 2 >= ZVAL_MAX) {
+            ok = 0;
+            break;
+        }
+        v[o++] = '|';
+        int n = stored_text(type, t->r[i].rd, t->r[i].len, v + o, (size_t) (ZVAL_MAX - o));
+        ok = n >= 0;
+        o += n;
+    }
+    if (ok) {
+        stored_set_t back = {0};
+        copy = strdup(v);
+        if (copy)
+            stored_each("zone", type, "", copy, stored_set_cb, &back);
+        ok = copy && !back.failed && back.n == t->n && back.ttl == t->ttl;
+        for (int i = 0; ok && i < t->n; i++)
+            ok = stored_set_find(&back, t->r[i].rd, t->r[i].len) >= 0;
+        free(copy);
+        stored_set_free(&back);
+    }
+    if (ok)
+        return v;
+    o = snprintf(v, ZVAL_MAX, "%u|" STORED_RAW, t->ttl);
+    for (int i = 0; i < t->n; i++) {
+        if (o + 2 * t->r[i].len + 2 >= ZVAL_MAX) {
+            free(v);
+            return NULL;
+        }
+        if (i)
+            v[o++] = '|';
+        hex_enc(t->r[i].rd, t->r[i].len, v + o);
+        o += 2 * t->r[i].len;
+    }
+    return v;
+}

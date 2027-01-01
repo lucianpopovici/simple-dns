@@ -553,6 +553,76 @@ static int api_value_ok(const char *v) {
     return 1;
 }
 
+static int api_digits_ok(const char *v);
+
+#define API_RRS_MAX 32 /* records of one SRV or NAPTR set: as many as dnsd signs together */
+
+/* Is `v` a well-formed SRV "priority|weight|port|target" or NAPTR
+ * "order|preference|flags|services|regexp|replacement"? NULL, or what is wrong. The
+ * regexp may contain '|' (as in stored_rdata). */
+static const char *api_rr_error(uint16_t type, const char *v) {
+    char b[1200], *f[6], *p = b;
+    int naptr = type == DNS_TYPE_NAPTR, nf = naptr ? 6 : 4;
+    for (const unsigned char *c = (const unsigned char *) v; *c; c++)
+        if (*c < 0x20 || *c == 0x7f)
+            return "control characters are not allowed";
+    if (strlen(v) >= sizeof(b))
+        return "too long";
+    safe_strcpy(b, v, sizeof(b));
+    for (int i = 0; i < nf; i++) {
+        f[i] = p;
+        char *bar = naptr && i == 4 ? strrchr(p, '|') : strchr(p, '|');
+        if (i == nf - 1 ? bar != NULL : bar == NULL)
+            return naptr ? "want order|preference|flags|services|regexp|replacement"
+                         : "want priority|weight|port|target";
+        if (bar) {
+            *bar = 0;
+            p = bar + 1;
+        }
+    }
+    for (int i = 0; i < (naptr ? 2 : 3); i++)
+        if (!f[i][0] || !api_digits_ok(f[i]) || strlen(f[i]) > 5 || atoi(f[i]) > 65535)
+            return "a number must be 0 to 65535";
+    char *name = f[nf - 1];
+    strlower(name);
+    if (strcmp(name, ".") != 0 && !api_name_ok(name, 0))
+        return "bad target or replacement name";
+    if (naptr) {
+        for (const char *c = f[2]; *c; c++)
+            if (!isalnum((unsigned char) *c))
+                return "flags are letters and digits";
+        if (strlen(f[2]) > 255 || strlen(f[3]) > 255 || strlen(f[4]) > 255)
+            return "flags, services or regexp is longer than 255";
+        if (f[4][0] && strcmp(name, ".") != 0)
+            return "a regexp and a replacement exclude each other (RFC 3403 4.1)";
+    }
+    return NULL;
+}
+
+/* The value to store for all `value`s of the request, malloc'd; or NULL and *err. */
+static char *api_rrset(uint16_t type, uint32_t ttl, const char *params, const char **err) {
+    char one[4096]; /* cut off only if the text is too long for api_rr_error() anyway */
+    stored_set_t t = {.ttl = ttl};
+    char *val = NULL;
+    *err = NULL;
+    for (int i = 0; !*err && qs_get_nth(params, "value", i, one, sizeof(one)); i++) {
+        uint8_t rd[RDATA_MAX], c[RDATA_MAX];
+        *err = i >= API_RRS_MAX ? "too many records" : api_rr_error(type, one);
+        if (*err)
+            break;
+        int n = stored_rdata(type, one, rd, sizeof(rd));
+        int cl = n > 0 ? canon_rdata(rd, n, 0, n, type, c, sizeof(c)) : -1;
+        if (cl <= 0)
+            *err = "a record cannot be encoded";
+        else
+            stored_set_add(&t, c, (uint16_t) cl);
+    }
+    if (!*err && (t.failed || !t.n || !(val = stored_set_value(type, &t))))
+        *err = "the records do not fit";
+    stored_set_free(&t);
+    return val;
+}
+
 static int api_digits_ok(const char *v) {
     if (!v[0])
         return 1; /* optional field, caller applies the default */
@@ -1149,17 +1219,25 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
             api_send(rs, 400, "bad name\n");
             return;
         }
-        if (!api_value_ok(value) || !api_value_ok(pref) || !api_digits_ok(ttls) ||
+        uint16_t rt = str2type(type);
+        /* SRV and NAPTR have '|' between their fields, and are checked field by field */
+        int set = rt == DNS_TYPE_SRV || rt == DNS_TYPE_NAPTR;
+        if ((!set && !api_value_ok(value)) || !api_value_ok(pref) || !api_digits_ok(ttls) ||
             !api_digits_ok(pref)) {
             api_send(rs, 400, "bad value/ttl/pref ('|' and control characters are not allowed)\n");
             return;
         }
-        uint16_t rt = str2type(type);
         if (!rt) {
             api_send(rs, 400, "unknown type\n");
             return;
         }
         uint32_t ttl = ttls[0] ? (uint32_t) atoi(ttls) : 300;
+        const char *params = qs_get_nth(bdy, "value", 0, value, sizeof(value)) ? bdy : qs;
+        if (!set && qs_get_nth(params, "value", 1, value, sizeof(value))) {
+            api_send(rs, 400, "only SRV and NAPTR take more than one value\n");
+            return;
+        }
+        qs_get_nth(params, "value", 0, value, sizeof(value));
         char zn[256];
         resolve_zone(name, zn, sizeof(zn));
         if (!zn[0]) {
@@ -1170,9 +1248,20 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
         }
         if (view[0] && !view_for_record(rs, view, name, rt, zn, sizeof(zn)))
             return;
-        char vkey[600], vval[1024];
+        char vkey[600], vval[ZVAL_MAX];
         snprintf(vkey, sizeof(vkey), "zone:%s:%s:%s", zn, type2str(rt), name);
-        if (rt == 15)
+        if (set) { /* the request replaces the whole set */
+            const char *err;
+            char *val = api_rrset(rt, ttl, params, &err);
+            if (!val) {
+                char eb[160];
+                snprintf(eb, sizeof(eb), "bad %s: %s\n", type2str(rt), err);
+                api_send(rs, 400, eb);
+                return;
+            }
+            safe_strcpy(vval, val, sizeof(vval));
+            free(val);
+        } else if (rt == 15)
             snprintf(vval, sizeof(vval), "%u|%s|%s", ttl, pref[0] ? pref : "10", value);
         else
             snprintf(vval, sizeof(vval), "%u|%s", ttl, value);

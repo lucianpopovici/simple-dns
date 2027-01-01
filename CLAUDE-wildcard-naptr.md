@@ -1,16 +1,15 @@
 # Wildcards (RFC 4592) and NAPTR (RFC 3403) — fixes, and several records per name
 
 Spec for `dnsd`, `libdnswire` and `apid`. Anchors are against `main` @ `fd8dfa8`.
-**Status: Fixes 1–3 and Add 1 built 2027-01-01** (`make check-wildcard`). D1 was decided
-2027-01-01; of Add 2, only the decoding in the dashboard is built.
+**Status: all built 2027-01-01.** The anchors are those of the code before the change.
 
 | Item | What | Component | Status |
 |-----:|------|-----------|--------|
-| Fix 1 | NAPTR with empty FLAGS or SERVICES, or a bad field | dnsd | Done |
-| Fix 2 | NAPTR canonical form (RRSIG does not validate) | libdnswire | Done |
-| Fix 3 | RRSIG label count at a wildcard owner | dnsd | Done |
-| Add 1 | Wildcards: every type, every depth, CNAME, NODATA | dnsd | Done |
-| Add 2 | Several SRV/NAPTR records at one name, written as text | apid, dashboard, dnsd UPDATE | Specced; decoding in the dashboard done |
+| Fix 1 | NAPTR with empty FLAGS or SERVICES, or a bad field | dnsd | **Done** |
+| Fix 2 | NAPTR canonical form (RRSIG does not validate) | libdnswire | **Done** |
+| Fix 3 | RRSIG label count at a wildcard owner | dnsd | **Done** |
+| Add 1 | Wildcards: every type, every depth, CNAME, NODATA | dnsd | **Done** |
+| Add 2 | Several SRV/NAPTR records at one name, written as text | apid, dashboard, dnsd UPDATE | **Done** |
 
 Order: Fixes 1–3, Add 1, Add 2. The fixes do not depend on each other. Add 1 needs
 Fixes 1 and 2 for NAPTR, as it serves NAPTR from wildcards.
@@ -257,35 +256,37 @@ concerned in either case.
 
 ### How
 
-1. **libdnswire:** move `stored_rdata()`, `xfr_rdata_text()` and the choice text/raw of
-   `xfr_set_value()` (`dns_server.c:12158`) there, so that `apid` and `dnsd` share them. The
-   ENUM warning stays in `dnsd`, as it reads `g_enum_apex`.
-2. **apid:** for SRV and NAPTR, accept `value` more than once, each as the text after the
-   TTL (`10|5|5060|sip.example.com`). One request **replaces the whole set**: one SET and one
-   serial step (ADR-004), no read-modify-write. Check each by encoding it; 400 if that fails.
-   One record is stored as text, several as raw.
-3. **dashboard:** decoding for display is written (`dashboard/stored_rdata.py`,
-   `make check-dashboard-rdata`). Open: one record per line in the form, sent as in step 2. Until
-   then, "Add / Update" on such a name replaces all its records with one.
-4. **UPDATE** (`dns_server.c:11144`–`:11235`): an add joins the set (RFC 2136 §3.4.2.2) for MX,
-   SRV, TXT and NAPTR, through `xfr_set_*` and `xfr_set_value()`. Until then, answer an add of a
-   type that is not stored with REFUSED **before** anything is applied. Today the client
-   gets NOERROR and the record is lost.
+1. **libdnswire** has `stored_rdata()`, `stored_each()` and `stored_set_*` (were in `dnsd`, the
+   last as `xfr_set_*`), so `apid` and `dnsd` write the same. The ENUM warning stays in `dnsd`
+   (`emit_stored_cb`).
+2. **apid:** `value` can be given more than once for SRV and NAPTR, checked field by field
+   (`api_rr_error`). A request **replaces the whole set**: one SET, one serial step (ADR-004).
+   One record is stored as text, several as raw. At most 32, as `dnsd` signs no more as one
+   set (`RRSET_SIGN_MAX`). Other types: 400 for a second value, where it was ignored.
+3. **dashboard:** shows the raw form as text, takes one record per line (also MX, TXT, CAA, and
+   addresses, which stay text), and ✎ copies a set to the form. It encodes on its own
+   (`stored_rdata.encode`), as it writes to Valkey directly.
+4. **UPDATE:** for MX, TXT, SRV and NAPTR an add joins the set and a delete with a value (class
+   NONE) removes one (`upd_set_change`). `g_upd_mutex` is held from the first read of a set to
+   the commit, so that two messages at once do not lose a record. Another writer (`apid`,
+   the dashboard) at the same moment can still win: last one in.
+   Also: all strings of a TXT are kept, not the first; a delete with a value works for A, AAAA
+   and CNAME; a name that ends outside its record is FORMERR.
+   Types that UPDATE does not store: REFUSED, nothing applied, **except DHCID**: Kea and
+   ISC dhcpd send one with every lease, and a refusal would stop all of them. PTR is passed over
+   if `config:ddns_auto_ptr` is on, as `dnsd` then makes them.
 
 ### Guardrails
 
 - **Do NOT** relax `api_value_ok` for other types: `|` adds a field (CSA-AUTH-004).
-- **Do NOT** write hex by hand in `apid`: only through the shared function, which reads its own
-  result back.
+- **Do NOT** write hex by hand in `apid`: only with `stored_set_value()`, which reads its text back.
 - **Do NOT** journal these types for IXFR. A gap in the serials makes secondaries fall back to
   AXFR, as now.
 
 ### Acceptance
 
-- Two SRVs and three NAPTRs through `POST /zone`: served, signed, and the same after AXFR.
-- `|` in a TXT value is still refused.
-- UPDATE: two SRVs in one message are both served; a type that is not stored gets
-  REFUSED, and no other record of that message is stored.
+`make check-rrset-write`: 38 checks through `apid` and UPDATE, signatures and AXFR included.
+`make check-dashboard-rdata` for the dashboard.
 
 ---
 
@@ -307,37 +308,18 @@ Also: a view's wildcard and a closer name in the public zone (`make check-views`
 `canon_rdata` for NAPTR, truncated input included (`make check-dnssec`). A wildcard in the
 static zone has no test, as the built-in zone has none; it was tried with a temporary entry.
 
-### What was tried (prototype, 2027-01-01)
+### What was run (2027-01-01)
 
-- `check-wildcard`: 31 of 31 with the prototype; 8 of 31 on `fd8dfa8`.
-- Still pass with it: `check-ent`, `check-enum`, `check-rr-rotate`, `check-views`,
-  `check-enum-zone`, `check-enum-provision`, `check-dnssec-validate`,
-  `check-negttl`, `check-2317`, `check-lb`, `check-policy-dnsd`, `check-record-cache` and
-  `check-zonemd`.
-- `check-xfr-types` passed without its BIND part (no `named` there). Not run: the rest of CI,
-  the fuzzers, and load tests.
+`check-wildcard` (31 checks; 8 pass on `fd8dfa8`), `check-rrset-write`, and the targets for
+transfers, UPDATE, SRP, views, ENUM, DNSSEC, `apid` and the dashboard; `check-xfr-types` with
+BIND 9; `fuzz-dnsd` for 60 s. Not run: the whole of CI, load tests, a real DHCP server.
 
 ---
 
-## Documents to change with the code
+## Open
 
-- `dns_server.c:32`, `README.md:249`: say what the wildcards cover.
-- `README.md:262`, `CLAUDE-ENUM.md:138` and `:157`, `CLAUDE-index.md:32`, `CLAUDE-roadmap.md:48`:
-  wildcards for number ranges work now.
-- `CLAUDE-views.md:102`: the order, as above.
-- `CLAUDE-index.md`: a row for this file. `SECURITY_AUDIT.md`: IDs for Fixes 1–3 if they
-  are to be in the ledger.
-
-## Checklist
-
-- [x] Fix 1 — NAPTR fields
-- [x] Fix 2 — NAPTR canonical form
-- [x] Fix 3 — RRSIG label count
-- [x] Add 1 — wildcards, `make check-wildcard` in CI, release note
-- [x] D1 — raw form, 2027-01-01
-- [x] Add 2 — dashboard display (`make check-dashboard-rdata`)
-- [ ] Add 2 — apid, dashboard form, UPDATE
-- [x] Documents (for Fixes 1–3, Add 1 and the display; no `SECURITY_AUDIT.md` IDs)
+- `SECURITY_AUDIT.md`: IDs for Fixes 1–3, if they are to be in the ledger.
+- `POST /enum/provision` still writes one rule per number; for several, use `POST /zone`.
 
 ## Seen on the way, out of scope
 

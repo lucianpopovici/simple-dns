@@ -135,9 +135,8 @@ one thing in code: `dnsd` and `apid` listen on all addresses.
 own parent zone. For the public `e164.arpa` you must hold the delegation; without it, only
 resolvers that you point at this server find the zone (`resolverd`: `domain_route:<suffix>`).
 
-**Ranges of numbers.** A wildcard NAPTR such as `*.5.5.5.…` covers every number below it
-that has no name of its own, at any depth (`CLAUDE-wildcard-naptr.md`). One name holds one
-NAPTR rule through `apid`; several are that spec's Add 2.
+**Ranges of numbers:** a NAPTR at `*.5.5.5.…` answers for every number below it that has no
+record of its own (RFC 4592; `make check-wildcard`).
 
 ---
 
@@ -154,7 +153,7 @@ NAPTR rule through `apid`; several are that spec's Add 2.
   - [x] Acceptance: reversed-digit NAPTR query returns ordered rules; DNSSEC `ad` — covered by `make check-enum`
 - [x] **Provisioning** — `+E.164` → reversed-name NAPTR key writer (dashboard/API) — done 2026-07-06: `POST /enum/provision` in `apid.c` (mgmt-only, mTLS-gated), one rule per call matching `/zone`'s convention; strips to digits, reverses under `config:enum_apex`, defaults order/pref/flags/ttl/replacement, rejects a `|` in `replacement` (the field the parser's LAST-`|` split can't tolerate), advisory-warns non-`E2U+` services. `make check-enum-provision` (drives the real HTTPS mTLS listener with curl, not a direct Valkey write) in CI.
 - [x] **Test/CI** — ENUM zone beside a normal one; signed denial at empty names
-- [x] **Wildcards** for NAPTR and more than one label — `CLAUDE-wildcard-naptr.md`, Add 1 (`make check-wildcard`)
+- [x] **Wildcards** for NAPTR and more than one label — `CLAUDE-wildcard-naptr.md` Add 1
 - [ ] **Roadmap** — number portability (Option C trigger; RFC 4769)
 - [ ] **Roadmap** — EPP federation for ENUM provisioning (RFC 4114/5076 via `eppd`)
 - [x] **Doc** — add RFC 6116/6117/6118 + 3402/3403 to the header comment — done (`dns_server.c` header, `3403` corrected from the old "9250" mislabel; `3402` itself — the client-side DDDS algorithm — isn't separately listed since it's not something the server implements)

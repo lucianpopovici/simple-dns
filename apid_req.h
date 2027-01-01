@@ -50,6 +50,7 @@ void api_send(api_resp_t *rs, int code, const char *body);
 /* Find `key` in an application/x-www-form-urlencoded string and decode its
  * value into out. 0 if absent. */
 int qs_get(const char *qs, const char *key, char *out, int olen);
+int qs_get_nth(const char *qs, const char *key, int n, char *out, int olen);
 
 /* 1 for /dns-query and /dns-query/<token>. */
 int api_doh_path(const char *path);

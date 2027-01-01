@@ -99,9 +99,8 @@ names: 1–32 of `a-z 0-9 -`. A view whose base zone is not served is ignored, a
    view's name). Any → answer from the view: `zone:` records only, no `ddns:` or `srp:`.
    None → the public zone.
 5. Negative answers: the name exists if it exists in either, or a name below it does.
-6. Wildcards: the names of the view and of the public zone form one tree for these clients
-   (`CLAUDE-wildcard-naptr.md`). An exact name comes first, view before public; then the
-   one wildcard below the closest encloser, view before public.
+6. Wildcards: an exact name first, in the view or in public. Then the wildcard below the
+   closest existing name, where the names of both count; if both have it, the view's.
 7. Delegations: look for the cut in the view first. A name that the view replaces and that
    has no NS there is not a cut for these clients.
 8. EDNS Client Subnet: if the subnet would change the view, do not use the subnet. The
