@@ -2351,6 +2351,8 @@ int cert_current_split(const char *blob, char *cert_out, size_t cert_sz, char *k
  * dns_server.c's copies respectively) so this one version covers every
  * existing use. See dns_wire.h for why the vkc_ prefix. */
 
+static int vkc_await(vkc_conn_t *c);
+
 int vkc_fill(vkc_conn_t *c) {
     if (c->rpos > 0 && c->rlen > c->rpos) {
         memmove(c->rbuf, c->rbuf + c->rpos, c->rlen - c->rpos);
@@ -2361,6 +2363,8 @@ int vkc_fill(vkc_conn_t *c) {
     }
     int room = VKC_BUF - c->rlen - 1;
     if (room <= 0)
+        return -1;
+    if (c->watch && !(c->ssl && SSL_pending(c->ssl) > 0) && vkc_await(c) < 0)
         return -1;
     int n = c->ssl ? SSL_read(c->ssl, c->rbuf + c->rlen, room)
                    : (int) recv(c->fd, c->rbuf + c->rlen, room, 0);
@@ -3169,6 +3173,53 @@ int vkc_primary_changed(const vkc_conn_t *c) {
     return !c->direct && vkc_sentinel_on() && c->primary != atomic_load(&g_sen.primary);
 }
 
+/* Does a Sentinel now name another server than the one at the other end? */
+static int sentinel_moved(const vkc_conn_t *c) {
+    vkc_conn_t *s = calloc(1, sizeof(*s));
+    vkc_reply_t *r = malloc(sizeof(*r));
+    vkc_hostport_t at;
+    int moved = 0;
+    if (s && r) {
+        s->fd = -1;
+        struct sockaddr_storage ss = {0};
+        socklen_t len = sizeof(ss);
+        if (sentinel_primary(s, r, &at) == 1 &&
+            getpeername(c->fd, (struct sockaddr *) &ss, &len) == 0) {
+            const struct sockaddr_in *s4 = (const struct sockaddr_in *) &ss;
+            const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *) &ss;
+            int v6 = ss.ss_family == AF_INET6;
+            struct in6_addr a; /* Sentinel gives an address, not a name */
+            moved = inet_pton(ss.ss_family, at.host, &a) != 1 ||
+                    memcmp(&a, v6 ? (const void *) &s6->sin6_addr : (const void *) &s4->sin_addr,
+                           v6 ? 16 : 4) != 0 ||
+                    ntohs(v6 ? s6->sin6_port : s4->sin_port) != at.port;
+        }
+    }
+    free(s);
+    free(r);
+    return moved;
+}
+
+/* Wait for a reply from the primary, up to the socket's receive time-out. A primary that hangs
+ * sends nothing, and after a failover nothing else would end the wait sooner, so ask Sentinel
+ * after each second of silence. 0 = read now, -1 = give up. */
+static int vkc_await(vkc_conn_t *c) {
+    struct timeval tv = {0};
+    socklen_t len = sizeof(tv);
+    getsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, &len);
+    long long limit = tv.tv_sec * 1000LL + tv.tv_usec / 1000, end = vkc_now_ms() + limit;
+    struct pollfd p = {.fd = c->fd, .events = POLLIN};
+    for (;;) {
+        long long left = limit ? end - vkc_now_ms() : 1000; /* 0 = no time-out */
+        if (left <= 0)
+            return -1;
+        if (poll(&p, 1, left < 1000 ? (int) left : 1000) != 0)
+            return 0; /* data, the end, or an error that recv() reports */
+        if (vkc_primary_changed(c) || sentinel_moved(c))
+            return -1;
+    }
+}
+
 int vkc_wait_event(const vkc_conn_t *c) {
     struct pollfd p = {.fd = c->fd, .events = POLLIN};
     /* what OpenSSL has read already does not show in poll() */
@@ -3289,6 +3340,10 @@ static int vkc_connect_once(vkc_conn_t *c, const char *host, int port, const cha
     if (vkc_open(c, host, port, VKC_CONNECT_TIMEOUT_MS) < 0)
         return -1;
     c->opened_ms = vkc_now_ms();
+    if (sentinel) { /* AUTH to a server that hangs waits too */
+        c->watch = 1;
+        c->primary = atomic_load(&g_sen.primary);
+    }
     if (pass && pass[0]) {
         if (vkc_cmd(c, &r, 2, "AUTH", pass) < 0 || r.type == 1) {
             vkc_drop(c);
@@ -3328,6 +3383,7 @@ void vkc_drop(vkc_conn_t *c) {
     if (c->fd >= 0)
         close(c->fd);
     c->fd = -1;
+    c->watch = 0;
     c->rlen = c->rpos = 0;
 }
 

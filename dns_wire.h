@@ -685,6 +685,7 @@ typedef struct {
     int fd;
     SSL *ssl;          /* NULL without TLS. Close with vkc_drop(), never with close(). */
     SSL_CTX *peer_ctx; /* with `direct`: TLS to that server, or NULL for none */
+    int watch;         /* to the primary Sentinel names: a silent one is asked about */
     char rbuf[VKC_BUF];
     int rlen, rpos;
     long long retry_after_ms; /* after a failed connect: no new attempt before this
