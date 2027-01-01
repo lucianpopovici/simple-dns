@@ -127,6 +127,14 @@ try:
         check(f"<div>{t}</div>" in shown, True, f"the page shows {t}")
     check("2 stored raw, TTL 300" in shown, True, "the page says that it is stored raw")
     check(">300|1|2|3|plain.x.test<" in shown, True, "the text form is shown as before")
+    for path in sorted(r.rule for r in dash.app.url_map.iter_rules()
+                       if "GET" in r.methods and not r.arguments):
+        if path.startswith(("/login", "/logout", "/api/")):
+            continue
+        t = c.get(path).get_data(as_text=True)
+        main = t.partition('<main class="content">')[2].partition("</main>")[0]
+        check("page-header" in main and t.rstrip().endswith("</html>") and t.count("<main") == 1, True,
+              f"{path}: the page is next to the sidebar")
     check('<span class="badge badge-SRV">SRV</span>' in page, True, "the type is a badge")
     check(f'data-value="{SRV_TEXT[0]}\n{SRV_TEXT[1]}"' in shown, True, "a set can be edited")
 

@@ -773,7 +773,8 @@ BASE = r"""<!DOCTYPE html>
 
     .content {
       flex: 1;
-      overflow-x: hidden;
+      min-width: 0;
+      overflow-x: auto;
       padding: 28px 32px;
     }
 
@@ -1099,6 +1100,39 @@ BASE = r"""<!DOCTYPE html>
   </style>
 </head>
 <body>
+<!-- before the content: scripts in a page use these functions -->
+<script>
+// ── Record filter ─────────────────────────────────────────────────────────
+function filterTable(inputId, tableId) {
+  const q = document.getElementById(inputId).value.toLowerCase();
+  document.querySelectorAll('#' + tableId + ' tbody tr').forEach(tr => {
+    tr.style.display = tr.textContent.toLowerCase().includes(q) ? '' : 'none';
+  });
+}
+
+// ── Tab switching ─────────────────────────────────────────────────────────
+function showTab(group) {
+  document.querySelectorAll('.config-section').forEach(s => s.style.display = 'none');
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  const sec = document.getElementById('sec-' + group);
+  if (sec) sec.style.display = '';
+  const btn = document.getElementById('tab-' + group);
+  if (btn) btn.classList.add('active');
+  history.replaceState(null, '', '?group=' + group);
+}
+
+// ── Live metric refresh ───────────────────────────────────────────────────
+function refreshMetrics() {
+  fetch('/api/metrics').then(r => r.json()).then(data => {
+    if (!data.ok) return;
+    Object.entries(data.metrics).forEach(([k, v]) => {
+      const el = document.getElementById('m-' + k.replace(/[{}="]/g,'_'));
+      if (el) el.textContent = Number(v).toLocaleString();
+    });
+  }).catch(() => {});
+}
+</script>
+
 <div class="shell">
   <!-- ── Sidebar ─────────────────────────────────────────────────── -->
   <nav class="sidebar">
@@ -1198,37 +1232,6 @@ BASE = r"""<!DOCTYPE html>
   </main>
 </div>
 
-<script>
-// ── Record filter ─────────────────────────────────────────────────────────
-function filterTable(inputId, tableId) {
-  const q = document.getElementById(inputId).value.toLowerCase();
-  document.querySelectorAll('#' + tableId + ' tbody tr').forEach(tr => {
-    tr.style.display = tr.textContent.toLowerCase().includes(q) ? '' : 'none';
-  });
-}
-
-// ── Tab switching ─────────────────────────────────────────────────────────
-function showTab(group) {
-  document.querySelectorAll('.config-section').forEach(s => s.style.display = 'none');
-  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-  const sec = document.getElementById('sec-' + group);
-  if (sec) sec.style.display = '';
-  const btn = document.getElementById('tab-' + group);
-  if (btn) btn.classList.add('active');
-  history.replaceState(null, '', '?group=' + group);
-}
-
-// ── Live metric refresh ───────────────────────────────────────────────────
-function refreshMetrics() {
-  fetch('/api/metrics').then(r => r.json()).then(data => {
-    if (!data.ok) return;
-    Object.entries(data.metrics).forEach(([k, v]) => {
-      const el = document.getElementById('m-' + k.replace(/[{}="]/g,'_'));
-      if (el) el.textContent = Number(v).toLocaleString();
-    });
-  }).catch(() => {});
-}
-</script>
 </body>
 </html>"""
 
@@ -1236,10 +1239,14 @@ function refreshMetrics() {
 # ══════════════════════════════════════════════════════════════════════════
 # Route helpers
 # ══════════════════════════════════════════════════════════════════════════
+_CONTENT = "{% block content %}{% endblock %}"
+
+
 def render(template_str: str, **kwargs):
+    """A page: BASE with the template in its <main>, next to the sidebar."""
     vk_ok = vk.ping()
     page_title = kwargs.pop("page_title", "DNS Dashboard")
-    return render_template_string(with_csrf(BASE + template_str), vk_ok=vk_ok, page_title=page_title,
+    return render_template_string(with_csrf(BASE.replace(_CONTENT, template_str)), vk_ok=vk_ok, page_title=page_title,
                                   current_user=session.get("user"), **kwargs)
 
 
