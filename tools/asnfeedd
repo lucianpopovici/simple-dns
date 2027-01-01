@@ -38,6 +38,7 @@ for _dir in (HERE, os.path.join(HERE, "..", "dashboard")):
     if os.path.exists(os.path.join(_dir, "valkey_client.py")):
         sys.path.insert(0, _dir)
         break
+import valkey_tls  # noqa: E402
 from valkey_client import ValkeyClient, ValkeyError  # noqa: E402
 
 BUILDER = os.path.join(HERE, "bgp-asn-build")
@@ -531,6 +532,10 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if os.geteuid() == 0 and not args.allow_root:
         ap.error("not as root: it reads untrusted data and needs no privilege")
+    try:
+        valkey_tls.context()
+    except OSError as e:
+        sys.exit("asnfeedd: %s" % e)
     password = os.environ.get("DNS_VALKEY_PASSWORD", "")
     os.makedirs(args.work_dir, exist_ok=True)
     vk = ValkeyClient(args.valkey_host, args.valkey_port, password)

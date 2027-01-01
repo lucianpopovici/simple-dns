@@ -73,6 +73,7 @@ fixed; for local work rely on the Makefile's `pkg-config` derivation.)
 
 Relevant env vars: `DNS_VALKEY_HOST`, `DNS_VALKEY_PORT`, `DNS_VALKEY_PASSWORD`,
 `DNS_VALKEY_SENTINELS` / `DNS_VALKEY_PRIMARY` / `DNS_VALKEY_SENTINEL_PASSWORD` (all but `simple_dns`),
+`DNS_VALKEY_TLS_CA` (TLS to Valkey and Sentinel; all but `simple_dns`),
 `DNS_STORE_ID` (dnsd, eppd, apid, certd), `CONFIG_PORT` (first-boot portal), `LISTEN_PORT`. On first boot with Valkey
 unreachable the server opens a config portal on `CONFIG_PORT` (default 8080).
 

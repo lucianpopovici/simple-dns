@@ -9,6 +9,7 @@
 #include <netinet/in.h>
 #include <resolv.h>
 #include <stdarg.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1130,7 +1131,7 @@ static int peer_to_hsm(vkc_conn_t *c) {
     return SCHEMA_MAJOR_HSM;
 }
 
-static int copy_to(const char *arg, const names_t *zones, int plain) {
+static int copy_to(const char *arg, const names_t *zones, int plain, SSL_CTX *peer_tls) {
     char vhost[256], dhost[256], ip[INET6_ADDRSTRLEN], v[128], mine[128];
     char peer[300];
     int vport = 6379, dport = 53, loop = 0, bad = 0, served = 0;
@@ -1143,9 +1144,8 @@ static int copy_to(const char *arg, const names_t *zones, int plain) {
     if (dns)
         host_port(dns, dhost, sizeof(dhost), &dport);
     const char *pw = getenv("DNS_VALKEY_PEER_PASSWORD");
-    static vkc_conn_t c;
-    c.fd = -1;
-    c.direct = 1;
+    static vkc_conn_t c = {.fd = -1, .direct = 1};
+    c.peer_ctx = peer_tls;
     if (numeric(vhost, ip, &loop) < 0 || vkc_connect_to(&c, vhost, vport, pw ? pw : g.pass) < 0) {
         fprintf(stderr, "dns-secret: %s: cannot connect to its Valkey\n", peer);
         return 1;
@@ -1179,9 +1179,9 @@ static int copy_to(const char *arg, const names_t *zones, int plain) {
             no =
                 "encryption is on there, but the keys are in plaintext here: run dns-secret enable "
                 "here";
-        else if (!sealed && !loop && !plain)
+        else if (!sealed && !loop && !plain && !peer_tls)
             no = "the private keys would cross the network in plaintext: run dns-secret enable on "
-                 "both sides, or allow it with --plain (inside a VPN)";
+                 "both sides, use TLS (DNS_VALKEY_TLS_CA), or allow it with --plain (inside a VPN)";
         else if (hsm && major < SCHEMA_MAJOR_HSM && !(major = peer_to_hsm(&c)))
             no = "a zone has its KSK in an HSM, and the dnsd there cannot cope: upgrade it, and "
                  "give it the ksksign key of the key file here";
@@ -1224,6 +1224,17 @@ static names_t keyed_zones(void) {
 static int copy(int n, char **peer, int plain) {
     char v[64];
     int bad = 0, minor;
+    /* Like our own Valkey, or DNS_VALKEY_PEER_TLS_CA: another file, or "none" */
+    const char *ca = getenv("DNS_VALKEY_PEER_TLS_CA");
+    char err[300];
+    SSL_CTX *tls = vkc_tls_ctx();
+    if (ca && *ca) {
+        tls = strcmp(ca, "none") == 0 ? NULL : vkc_tls_ctx_new(ca, err, sizeof(err));
+        if (!tls && strcmp(ca, "none") != 0) {
+            fprintf(stderr, "dns-secret: DNS_VALKEY_PEER_TLS_CA: %s\n", err);
+            return 1;
+        }
+    }
     schema(&minor);
     if (peer_get(&g.c, "store:id", v, sizeof(v)) != 1)
         die("this Valkey has no store:id: it is empty, or has lost its data. Nothing copied");
@@ -1233,7 +1244,7 @@ static int copy(int n, char **peer, int plain) {
     if (!zones.n)
         die("no zone has keys here");
     for (int i = 0; i < n; i++) {
-        bad += copy_to(peer[i], &zones, plain);
+        bad += copy_to(peer[i], &zones, plain, tls);
         fflush(stdout);
     }
     free_names(&zones);
@@ -1531,8 +1542,11 @@ int main(int argc, char **argv) {
 
     char err[256];
     int keys = sec_load_env(err, sizeof(err));
+    signal(SIGPIPE, SIG_IGN); /* SSL_write() raises it */
     if (keys < 0)
         die(err);
+    if (vkc_tls_init() < 0)
+        return 1;
     if (keys == 0 && (is_enable || is_reseal || is_disable))
         die("DNS_SECRETS_FILE is not set");
     const char *port = getenv("DNS_VALKEY_PORT");

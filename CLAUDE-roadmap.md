@@ -637,6 +637,20 @@ Specs: `CLAUDE-views.md`, `CLAUDE-ksk-hsm.md`. Behind the security-sensitive cha
 
 ---
 
+## Phase 7 — TLS to Valkey (specced 2026-12-31)
+
+Spec: `CLAUDE-valkey-tls.md`. Behind the security-sensitive change gate. T1–T6 accepted
+2026-12-31.
+
+| Step | Work | Spec | Needs |
+|-----:|------|------|-------|
+| 1 | **Done** — TLS in the shared client | Add 1 | — |
+| 2 | **Done** — The Python client and the tools | Add 2 | 1 |
+| 3 | **Done** — Warning before a certificate expires | Add 3 | 1, 2 |
+| 4 | **Done** — Setup, switch-over, renewal, drill | Add 4 | 1–3 |
+
+---
+
 ## Out-of-band (not part of the sequence)
 
 - **Skill edits:** apply `c-security-audit-improvements.md` and

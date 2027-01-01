@@ -165,10 +165,17 @@ def main():
         extra = {"dnssec:z%03d.test:ksk" % i: "filler-%d-" % i + "x" * 200 for i in range(3000)}
         for k, x in extra.items():
             v("SET", k, x)
-        p = t.popen("enable", stdin=subprocess.DEVNULL)
-        until(lambda: (v("GET", "dnssec:z300.test:ksk") or "").startswith("enc:"), 20, 0.005)
-        p.send_signal(signal.SIGKILL)
-        p.communicate()
+        # enable refuses a client it does not know, so a poll that connects anew can stop it
+        with socket.create_connection(("127.0.0.1", VK), 5) as s, s.makefile("rwb") as f:
+            def ask(*args):
+                f.write(b"*%d\r\n" % len(args) + b"".join(b"$%d\r\n%s\r\n" % (len(x), x.encode()) for x in args))
+                f.flush()
+                return v.reply(f)
+            ask("CLIENT", "SETNAME", "simple-dns.sec1")  # VKC_CLIENT_NAME
+            p = t.popen("enable", stdin=subprocess.DEVNULL)
+            until(lambda: (ask("GET", "dnssec:z300.test:ksk") or "").startswith("enc:"), 20, 0.005)
+            p.send_signal(signal.SIGKILL)
+            p.communicate()
         rc, st, out = t.status()
         half = sum(x[0] == "encrypted" for x in st.values())
         check(rc == 1 and 0 < half < len(plain) + len(extra) and "run enable again" in out and

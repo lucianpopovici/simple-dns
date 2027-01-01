@@ -2,7 +2,8 @@
 """Every daemon and tool follows the primary that Sentinel names (CLAUDE-ha-dr.md Add 5;
 make check-sentinel).
 
-  test_sentinel.py DIR     DIR holds the *_debug binaries
+  test_sentinel.py DIR [tls]   DIR holds the *_debug binaries; tls: everything over TLS, no
+                               plain port anywhere (CLAUDE-valkey-tls.md)
 
 Starts three Valkeys and three Sentinels of its own, with passwords. Daemons that were not
 built are left out, but dnsd and eppd are needed.
@@ -12,6 +13,7 @@ import re
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -33,6 +35,7 @@ DOWN_AFTER = 2  # seconds
 SENTINELS = ",".join("127.0.0.1:%d" % p for p in SEN)
 CONTACT = ("<contact:id>%s</contact:id><contact:name>N</contact:name>"
            "<contact:email>a@b.test</contact:email>")
+TLS = None  # the directory with the certificates
 LOGIN = ("<login><clID>r1</clID><pw>pw</pw><options><version>1.0</version><lang>en</lang></options>"
          "<svcs><objURI>urn:ietf:params:xml:ns:domain-1.0</objURI></svcs></login>")
 
@@ -47,7 +50,11 @@ class Node(K.Valkey):
         exe = shutil.which("valkey-server") or shutil.which("redis-server")
         file = os.path.join(self.dir, "conf")
         with open(file, "w") as f:
-            f.write("port %d\nbind 127.0.0.1\ndir %s\nrequirepass %s\n%s\n" % (port, self.dir, pw, conf))
+            f.write("port %d\nbind 127.0.0.1\ndir %s\nrequirepass %s\n%s\n" %
+                    (0 if TLS else port, self.dir, pw, conf))
+            if TLS:
+                f.write("tls-port %d\ntls-replication yes\ntls-auth-clients no\ntls-cert-file %s/srv.pem\n"
+                        "tls-key-file %s/srv.key\ntls-ca-cert-file %s/ca.pem\n" % (port, TLS, TLS, TLS))
         self.cmd = [exe, file] + ["--sentinel"] * sentinel
         self.start()
 
@@ -64,8 +71,15 @@ class Node(K.Valkey):
         except OSError:
             return False
 
+    def connect(self):
+        s = socket.create_connection(("127.0.0.1", self.port), 5)
+        if not TLS:
+            return s
+        ctx = ssl.create_default_context(cafile=TLS + "/ca.pem")
+        return ctx.wrap_socket(s, server_hostname="127.0.0.1")
+
     def __call__(self, *args):
-        with socket.create_connection(("127.0.0.1", self.port), 5) as s:
+        with self.connect() as s:
             f = s.makefile("rwb")
             for cmd in (("AUTH", self.pw), args):
                 f.write(b"*%d\r\n" % len(cmd) + b"".join(
@@ -250,7 +264,13 @@ def failover(c, d, names, certs, what, act, everyone):
     check(c.ready(), "both replicas follow")
 
 
+def cli():
+    exe = shutil.which("valkey-cli") or shutil.which("redis-cli")
+    return [exe] + (["--tls", "--cacert", TLS + "/ca.pem"] if TLS else [])
+
+
 def main():
+    global TLS
     bin_ = {n: os.path.abspath(os.path.join(sys.argv[1], n + "_debug"))
             for n in ("dns_server", "eppd", "apid", "certd", "mdnsd", "doqd", "doh3d", "resolverd")}
     bin_ = {n: p for n, p in bin_.items() if os.access(p, os.X_OK)}
@@ -263,6 +283,9 @@ def main():
     os.mkdir(lg)
     os.mkdir(certs)
     make_certs(certs, san="DNS:localhost,IP:127.0.0.1")
+    if sys.argv[2:] == ["tls"]:
+        TLS = certs
+        os.environ["DNS_VALKEY_TLS_CA"] = certs + "/ca.pem"
 
     def text(f):
         with open(f, errors="replace") as x:
@@ -330,7 +353,7 @@ def main():
             with open(shim + "/valkey-cli", "w") as f:
                 f.write('#!/bin/sh\ncase "$*" in *SENTINEL*) p=%s ;; *) p=%s ;; esac\n'
                         'REDISCLI_AUTH=$p VALKEYCLI_AUTH=$p exec %s "$@"\n' %
-                        (SPW, PW, shutil.which("valkey-cli") or shutil.which("redis-cli")))
+                        (SPW, PW, " ".join(cli())))
             os.chmod(shim + "/valkey-cli", 0o755)
             block = re.search(r"<!-- drill: planned-failover -->\n```bash\n(.*?)```",
                               text(ROOT + "/RUNBOOK.md"), re.S)[1]
@@ -420,7 +443,7 @@ def main():
 
         print("  -- without Sentinel")
         p = c.primary()
-        mon = subprocess.Popen([shutil.which("valkey-cli") or shutil.which("redis-cli"), "-p", str(p.port),
+        mon = subprocess.Popen(cli() + ["-p", str(p.port),
                                 "-a", PW, "MONITOR"], stdout=open(lg + "/monitor", "w"), stderr=subprocess.DEVNULL)
         K.running.append(mon)
         for n in alive.values():

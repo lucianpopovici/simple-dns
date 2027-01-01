@@ -2921,6 +2921,34 @@ static void store_durable_check(void) {
     safe_strcpy(said, why, sizeof(said));
 }
 
+/* The certificate of the primary Valkey (CLAUDE-valkey-tls.md Add 3). A connection shows the
+ * one it was made with, so this makes a new one each time. store_watch_thread only. The
+ * certificates of the replicas and Sentinels: tools/vk-primary --certs. */
+#define VK_CERT_WARN_DAYS 14
+static atomic_llong g_vk_cert_end = 0; /* 0 = no TLS */
+static void valkey_cert_check(void) {
+    static vkc_conn_t c = {.fd = -1};
+    static time_t said = 0;
+    char who[256] = "";
+    if (!vkc_tls_ctx() || valkey_connect(&c) < 0)
+        return; /* the log says why; the last known date still counts */
+    long long end = vkc_cert_end(&c, who, sizeof(who));
+    vkc_drop(&c);
+    atomic_store(&g_vk_cert_end, end);
+    time_t now = time(NULL);
+    int soon = end && end - now < VK_CERT_WARN_DAYS * 86400LL;
+    if (soon && (!said || now - said >= 86400)) {
+        dns_log(LOG_WARNING,
+                "[Valkey] the certificate %s expires in %lld days: then no new connection to "
+                "Valkey works. See RUNBOOK.md, section 11\n",
+                who, (end - now) / 86400);
+        said = now;
+    } else if (!soon && said) {
+        dns_log(LOG_NOTICE, "[Valkey] the certificate has been renewed\n");
+        said = 0;
+    }
+}
+
 /* At startup, before anything is read or written: 0, or -1 = do not start. */
 static int store_open(void) {
     const char *want = getenv("DNS_STORE_ID");
@@ -4375,6 +4403,8 @@ static void *store_watch_thread(void *arg) {
     for (unsigned n = 0;; n++) {
         if (n % 10 == 0)
             store_durable_check();
+        if (n % 60 == 0)
+            valkey_cert_check();
         sleep(1);
         serial_repair();
         int lost = atomic_load(&g_store_lost);
@@ -4391,8 +4421,8 @@ static void *store_watch_thread(void *arg) {
 static void *keyspace_watch_thread(void *arg) {
     (void) arg;
     static vkc_conn_t sub;
-    int backoff = 1;
-    for (;;) {
+    int backoff = 1, again = 0; /* Valkey was away */
+    for (;; again = 1) {
         memset(&sub, 0, sizeof(sub));
         sub.fd = -1;
         if (vkc_connect_to(&sub, g_valkey_host, g_valkey_port, g_valkey_pass) < 0) {
@@ -4428,8 +4458,7 @@ static void *keyspace_watch_thread(void *arg) {
             }
         }
         if (!subok) {
-            close(sub.fd);
-            sub.fd = -1;
+            vkc_drop(&sub);
             sleep(backoff);
             if (backoff < 30)
                 backoff *= 2;
@@ -4445,6 +4474,8 @@ static void *keyspace_watch_thread(void *arg) {
          * the catch-up is now also notified, so a stale read is re-applied. */
         /* Nothing is caught up from a store that is not ours: every zone, key and
          * setting is absent there. */
+        if (again)
+            vkc_wait_backoff();
         int have;
         while ((have = store_check()) == 0)
             sleep(1);
@@ -4496,8 +4527,7 @@ static void *keyspace_watch_thread(void *arg) {
         }
         keyspace_fd_set(-1);
         dns_log(LOG_WARNING, "[Reload] keyspace connection lost — reconnecting\n");
-        close(sub.fd);
-        sub.fd = -1;
+        vkc_drop(&sub);
         sleep(backoff);
         if (backoff < 30)
             backoff *= 2;
@@ -14864,6 +14894,17 @@ static void handle_metrics(int fd) {
         if (ln > 0 && (size_t) ln < sizeof(body) - used)
             used += (size_t) ln;
     }
+    long long cert_end = atomic_load(&g_vk_cert_end);
+    if (cert_end) {
+        ln = snprintf(body + used, sizeof(body) - used,
+                      "# HELP dns_valkey_cert_expires_seconds Until the TLS certificate of the "
+                      "primary Valkey, or its CA, expires\n"
+                      "# TYPE dns_valkey_cert_expires_seconds gauge\n"
+                      "dns_valkey_cert_expires_seconds %lld\n",
+                      cert_end - (long long) time(NULL));
+        if (ln > 0 && (size_t) ln < sizeof(body) - used)
+            used += (size_t) ln;
+    }
     long backup = atomic_load(&g_backup_last);
     if (backup > 0) {
         ln = snprintf(body + used, sizeof(body) - used,
@@ -15938,8 +15979,7 @@ int main(int argc, char **argv) {
 
     for (int i = 0; i < g_nlisteners; i++)
         close(g_listeners[i].fd);
-    if (vk.fd >= 0)
-        close(vk.fd);
+    vkc_drop(&vk);
     if (g_dot_ctx)
         SSL_CTX_free(g_dot_ctx);
     for (int zi = 0; zi < g_zone_count; zi++) {

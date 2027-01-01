@@ -1,12 +1,13 @@
 """
 valkey_client.py — Minimal synchronous RESP2 client for Valkey/Redis.
-No external dependencies; uses only stdlib socket.
+No external dependencies; uses only the standard library.
 Thread-safe via per-call connection pooling.
 """
 import os
-import socket
 import threading
 from typing import Any
+
+import valkey_tls
 
 _lock = threading.Lock()
 _pool: list = []
@@ -22,7 +23,7 @@ class _Conn:
         if os.environ.get("DNS_VALKEY_SENTINELS"):  # host and port are not used then
             import valkey_sentinel
             host, port = valkey_sentinel.primary(password)
-        self.sock = socket.create_connection((host, port), timeout=5)
+        self.sock = valkey_tls.connect((host, port), 5)
         self._buf = b""
         if password:
             self._cmd("AUTH", password)

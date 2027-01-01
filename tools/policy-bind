@@ -15,8 +15,9 @@ Give a hook its own user, limited to these keys:
   ACL SETUSER policy-hook on >PASSWORD resetkeys ~policy:bind:* \
       -@all +set +get +del +pttl +scan
 
-With Sentinel (DNS_VALKEY_SENTINELS): +role as well, and dashboard/valkey_sentinel.py has
-to be there, or next to this file.
+With Sentinel (DNS_VALKEY_SENTINELS): +role as well. For Sentinel, dashboard/valkey_sentinel.py
+and valkey_tls.py have to be there, or next to this file; for TLS (DNS_VALKEY_TLS_CA) the
+second one.
 """
 import argparse
 import ipaddress
@@ -35,15 +36,22 @@ class Valkey:
         user = os.getenv("DNS_VALKEY_USER", "")
         at = (os.getenv("DNS_VALKEY_HOST", "127.0.0.1"),
               int(os.getenv("DNS_VALKEY_PORT", "6379")))
+        here = os.path.dirname(os.path.realpath(__file__))
+        sys.path[:0] = [here, os.path.join(here, "..", "dashboard")]
         if os.getenv("DNS_VALKEY_SENTINELS"):
-            here = os.path.dirname(os.path.realpath(__file__))
-            sys.path[:0] = [here, os.path.join(here, "..", "dashboard")]
             import valkey_sentinel
             try:
                 at = valkey_sentinel.primary(password, user)
             except OSError as e:
                 sys.exit("policy-bind: %s" % e)
-        self.s = socket.create_connection(at, timeout=5)
+        if os.getenv("DNS_VALKEY_TLS_CA"):
+            import valkey_tls
+            try:
+                self.s = valkey_tls.connect(at, 5)
+            except OSError as e:
+                sys.exit("policy-bind: %s" % e)
+        else:
+            self.s = socket.create_connection(at, timeout=5)
         self.f = self.s.makefile("rb")
         if password:
             self.call("AUTH", user, password) if user else self.call("AUTH", password)

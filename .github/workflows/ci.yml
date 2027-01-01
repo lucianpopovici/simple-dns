@@ -742,6 +742,22 @@ jobs:
         if: ${{ !cancelled() }}
         run: make check-sentinel CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
+      - name: TLS to Valkey (CLAUDE-valkey-tls.md)
+        if: ${{ !cancelled() }}
+        run: make check-valkey-tls CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
+      - name: Switch to TLS, renewal, expiry (RUNBOOK.md section 11)
+        if: ${{ !cancelled() }}
+        run: make check-tls-switch CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
+      - name: Failover with Sentinel, over TLS
+        if: ${{ !cancelled() }}
+        run: make check-sentinel-tls CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
+      - name: Settings after an outage of Valkey (CSA-DATA-002)
+        if: ${{ !cancelled() }}
+        run: make check-reload-after-outage CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
       - name: dns-secret — encrypt, rotate, go back
         if: ${{ !cancelled() }}
         run: make check-dns-secret CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB

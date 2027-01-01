@@ -407,17 +407,49 @@ maxmemory-policy noeviction
   `ACL SETUSER default -flushall -flushdb`, and the same for each other user; then
   `CONFIG REWRITE` (or `ACL SAVE` if there is an `aclfile`).
 - Snapshots and log rewrites fork: set `vm.overcommit_memory=1` and leave memory free.
-- The connections are not encrypted. Between hosts, use a VPN. Sealing (below) protects
-  the keys that pass, not the records.
+- Unless TLS is set up (next), the connections are not encrypted: between hosts, use a VPN.
+  Sealing (below) protects the keys that pass, not the records.
 
 `dnsd` checks this every 10 seconds. It logs a warning if the log is off, the last write
 of the log or snapshot failed, or records can be evicted. `/metrics` has
 `dns_store_durable` (absent if an ACL refuses `INFO`), and the dashboard shows the reason.
 
+**TLS.** Optional. `DNS_VALKEY_TLS_CA=/path/ca.crt` makes a daemon or tool, the dashboard
+too, use TLS 1.3 for every connection to Valkey and Sentinel. The certificate of the server
+must be signed by a CA in that file and name the address that is connected to. There is no
+way back to plaintext: with a wrong file the program does not start, with a wrong
+certificate it does not connect, and the log says why.
+
+One CA for Valkey only, and one certificate for each host, with its address:
+
+```bash
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
+  -keyout ca.key -out ca.crt -subj "/CN=simple-dns valkey CA" \
+  -addext keyUsage=critical,keyCertSign,cRLSign
+
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 397 \
+  -CA ca.crt -CAkey ca.key -keyout valkey.key -out valkey.crt -subj /CN=10.0.0.1 \
+  -addext subjectAltName=IP:10.0.0.1,IP:127.0.0.1 \
+  -addext basicConstraints=critical,CA:FALSE -addext keyUsage=critical,digitalSignature \
+  -addext extendedKeyUsage=serverAuth,clientAuth
+```
+
+- `ca.key` stays off the Valkey hosts. Use this CA for nothing else, and no public one:
+  Valkey servers and `valkey-cli` check who signed a certificate, not the name in it.
+- **To turn it on, renew, or change the CA: `RUNBOOK.md`, section 11.** The order matters. An
+  expired certificate stops every new connection.
+- **Watch the dates.** `tools/vk-primary --certs` checks the CA, every Valkey and every
+  Sentinel, and fails below 14 days. Run it daily with `tools/systemd/valkey-certs.*`. `dnsd`
+  looks at the primary every minute: a warning in the log, `dns_valkey_cert_expires_seconds`
+  in `/metrics`. The dashboard shows the days too.
+- For `dns-secret copy` and `sync-policy.sh`, `DNS_VALKEY_PEER_TLS_CA` names another CA file
+  for the peers, or `none` if they have no TLS (an SSH tunnel).
+- `simple_dns` does not support it.
+
 **Failover (Sentinel).** Optional. If the primary Valkey fails, a replica takes over in
 seconds, and every daemon and tool follows without a restart. It keeps *changes* possible;
 to keep answering queries, run a secondary. It needs three hosts, each with a Valkey and a
-Sentinel, and a VPN between them.
+Sentinel, and TLS (above) or a VPN between them.
 
 1. On all three servers, besides the settings above, the same password twice, because each
    can become the primary, and a limit that stops a primary that is cut off from the others:
@@ -1160,7 +1192,7 @@ instance only (two that copy to each other can undo each other's changes):
 Errors and problems go to stderr, so cron mails only those. On a single
 instance, `tools/policy-test status` makes the same check of the daemons.
 
-Valkey connections are not encrypted: do not expose Valkey, use a VPN or an SSH
+Without TLS (`DNS_VALKEY_TLS_CA`) use a VPN or an SSH
 tunnel (`ssh -N -L 6381:127.0.0.1:6379 ns2`, then sync to `127.0.0.1:6381`).
 
 Only the policy version is copied. Set these up on each instance:

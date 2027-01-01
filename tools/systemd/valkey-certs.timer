@@ -1,0 +1,10 @@
+[Unit]
+Description=Check the TLS certificates of Valkey for simple-dns every day
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

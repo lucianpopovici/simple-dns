@@ -5,6 +5,12 @@ DNS_VALKEY_HOST and _PORT if DNS_VALKEY_SENTINELS is not set.
   set -- $(tools/vk-primary) && valkey-cli -h "$1" -p "$2" PING
 
 Exit status 1 = there is no primary now.
+
+  tools/vk-primary --certs
+
+With TLS (DNS_VALKEY_TLS_CA): the days that each certificate has left, of every Sentinel, the
+primary, every replica, and the CA. PROBLEM and exit status 1 below 14 days, or if one cannot
+be checked. tools/systemd/valkey-certs.timer runs it every day.
 """
 import os
 import sys
@@ -12,14 +18,49 @@ import sys
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path[:0] = [HERE, os.path.join(HERE, "..", "dashboard")]
 import valkey_sentinel  # noqa: E402
+import valkey_tls  # noqa: E402
 
-try:
-    if valkey_sentinel.enabled():
-        at = valkey_sentinel.primary(os.environ.get("DNS_VALKEY_PASSWORD", ""),
-                                     os.environ.get("DNS_VALKEY_USER", ""))
-    else:
-        at = (os.environ.get("DNS_VALKEY_HOST") or "127.0.0.1",
-              os.environ.get("DNS_VALKEY_PORT") or "6379")
-except OSError as e:
-    sys.exit("vk-primary: %s" % e)
-print(*at)
+WARN_DAYS = 14
+
+
+def fixed():
+    return (os.environ.get("DNS_VALKEY_HOST") or "127.0.0.1",
+            os.environ.get("DNS_VALKEY_PORT") or "6379")
+
+
+def primary():
+    try:
+        at = valkey_sentinel.primary(os.environ.get("DNS_VALKEY_PASSWORD", ""), os.environ.get(
+            "DNS_VALKEY_USER", "")) if valkey_sentinel.enabled() else fixed()
+    except OSError as e:
+        sys.exit("vk-primary: %s" % e)
+    print(*at)
+
+
+def certs():
+    try:
+        cas = valkey_tls.ca_days()
+        todo, bad = valkey_sentinel.servers() if valkey_sentinel.enabled() else ([("valkey", *fixed())], [])
+    except OSError as e:
+        sys.exit("PROBLEM  %s" % e)
+    if not cas:
+        sys.exit("PROBLEM  DNS_VALKEY_TLS_CA is not set: there is no TLS to check")
+    lines = [("CA", *c) for c in cas]
+    for what, host, port in todo:
+        where = "%s %s port %s" % (what, host, port)
+        try:
+            lines.append((where, *valkey_tls.server_days((host, port), 5)))
+        except OSError as e:
+            bad.append("%s: %s" % (what, e) if str(host) in str(e) else "%s: %s" % (where, e))
+    for where, name, days in lines:
+        print("%-8s %s: %s, %d days left" % ("PROBLEM" if days < WARN_DAYS else "ok", where, name, days))
+    for b in bad:
+        print("PROBLEM  " + b)
+    return 1 if bad or any(x[2] < WARN_DAYS for x in lines) else 0
+
+
+if sys.argv[1:] == ["--certs"]:
+    sys.exit(certs())
+if sys.argv[1:]:
+    sys.exit(__doc__)
+primary()
