@@ -387,19 +387,6 @@ int edns_append_opt(uint8_t *buf, int off, int blen, int is_tcp, int do_bit, uin
 int canon_rdata(const uint8_t *pkt, int plen, int rdoff, int rdlen, uint16_t rtype, uint8_t *out,
                 int outsz);
 
-/* Maximum byte size of one canonicalized RR:
- * owner (255) + type/class/ttl/rdlen (10) + SOA rdata (255+255+20) = 795 → 800 */
-#define CANON_RR_MAX 800
-
-typedef struct {
-    uint8_t buf[CANON_RR_MAX];
-    int len;
-} canon_rr_t;
-
-/* Canonical RRset order (RFC 4034 §6.3): compare canonical rdata as
- * left-justified octet sequences; shorter is less when a prefix matches. */
-int canon_rr_cmp(const canon_rr_t *a, const canon_rr_t *b);
-
 /* ── Versioned length-prefixed TLV codec (ADR-003 structured values) ──────────
  * The on-Valkey encoding for complex/extensible record values (SVCB SvcParams,
  * NAPTR, ZONEMD, ENUM rules, EPP objects) — everything ADR-003 keeps OUT of the
@@ -501,8 +488,7 @@ int zonemd_tlv_to_wire(const uint8_t *tlv, int tlvlen, uint8_t *out, int outcap)
 
 /* RFC 4034 §6.1 canonical DNS name ordering: compare two presentation names
  * label-by-label from the RIGHT (TLD first), each label octet-wise on the
- * lowercased form. Returns <0, 0, >0 like memcmp. (canon_rr_cmp is a bytewise
- * compare valid only WITHIN one RRset; whole-zone ordering needs this.) */
+ * lowercased form. Returns <0, 0, >0 like memcmp. */
 int canon_name_cmp(const char *a, const char *b);
 
 /* ── RFC 7477 CSYNC (child-to-parent synchronisation, type 62) ───────────────

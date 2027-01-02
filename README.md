@@ -267,8 +267,8 @@ glance:
   that makes `eppd` (below) able to publish a real delegation. A DS query
   exactly at the cut (RFC 5910/4035 §3.1.4) is the one exception: `dnsd`
   answers it authoritatively and DNSSEC-signed from `zone:<zone>:DS:<name>`
-  when `eppd` has published one, falling back to the ordinary unsigned
-  referral for an insecure delegation.
+  when there is one, and with a signed denial if not. A referral has the DS or
+  that denial too (see "Child zones and their DS").
 - **DNSSEC**: RFC 4033–4035, 9364. ZSK + KSK with algorithm 13 (ECDSA P-256)
   and algorithm 15 (Ed25519, RFC 8080). Authenticated denial is RFC 9824
   compact denial of existence (dnsd signs on the fly): one NSEC (4034) or
@@ -725,6 +725,102 @@ as it is and the dashboard as text.
 **Release note (wildcards):** a `*` record now answers for every type and for names any number of
 labels below it, where no closer name exists. An `*.example.com` covers `a.b.example.com` too.
 Look for wildcards before upgrading: `valkey-cli --scan --pattern 'zone:*:\**'`.
+
+### Moving a whole subtree (DNAME)
+
+    api https://ns1:8443/zone -d 'name=old.example.com&type=DNAME&value=new.example.com'
+
+Every name below `old.example.com` then answers as the same name below `new.example.com`:
+`dnsd` sends the DNAME, a CNAME made from it, and what it has at the new name.
+`old.example.com` itself is not redirected, and keeps its other records. A name that gets too
+long is answered with YXDOMAIN. Not allowed: a DNAME beside a CNAME, at a delegation (NS
+below the zone's own name), or at a `*`.
+
+**Release notes:**
+
+- Older releases served the DNAME record but did not redirect: names below it got NXDOMAIN.
+- **Records stored below a DNAME are no longer served.** `dnsd` logs them when it starts:
+  `... record(s) below the DNAME at ... are not served`. Look before upgrading:
+  `valkey-cli --scan --pattern 'zone:*:DNAME:*'`.
+- `resolverd` no longer answers from its cache with every record under the name asked, or
+  with a record twice. If a CNAME leads to a name that does not exist, it now says NXDOMAIN
+  (RFC 6604). CNAME entries that an older release left in Valkey are looked up again.
+
+### `resolverd` passes on every record type
+
+Older releases answered only A, AAAA, CNAME, DNAME, NS, PTR, MX and simple TXT. SRV, NAPTR, HTTPS,
+TLSA and the others came back empty.
+
+**Release notes:**
+
+- **Answers too long for UDP now have TC set**, and no records. The limit is the client's EDNS
+  size, at most 1232, or 512 without EDNS. Clients need TCP to `resolverd`: check the firewall.
+- Clients that set DO now get the RRSIGs, so their answers are longer.
+- A malformed answer from upstream gives SERVFAIL, where it gave an empty answer.
+- With `DNSSEC_TRUST_ANCHORS`: names that a wildcard makes are no longer denied from the cache.
+  More queries for names that do not exist go upstream. Signed sets of records of different
+  lengths are no longer SERVFAIL.
+- Cached records with compressed names that an older release left in Valkey are looked up again.
+
+### `resolverd` checks more when it validates
+
+This matters only with `DNSSEC_TRUST_ANCHORS`.
+
+**Release notes:**
+
+- **Expired signatures, and ones not valid yet, are SERVFAIL** (EDE 7 and 8). 5 minutes of clock
+  difference are allowed. Check before upgrading that the clocks of `resolverd` and of the signer are
+  right, and that the signatures of zones not signed by `dnsd` are renewed.
+- A signed denial that is not about the name and type asked is SERVFAIL (EDE 12).
+- Older releases cached refreshed records without validating them. Empty the cache once after the
+  upgrade: stop `resolverd`, run `resolverd --flush` with the same settings, and start it.
+
+### Zones that have to be signed
+
+With only a hash as the anchor, `resolverd` passes on answers that have no signature. **Give the zone
+too**, and it refuses them (SERVFAIL, EDE 10):
+
+    DNSSEC_TRUST_ANCHORS=example.com=<hash>,example.org=<hash>
+
+The hash is the SHA-256 of the KSK's DNSKEY. Get it on the signing server, or over a connection that
+you trust:
+
+    dig +short +tcp @127.0.0.1 example.com DNSKEY | python3 -c '
+    import base64, hashlib, struct, sys
+    for l in sys.stdin:
+        flags, proto, alg, *key = l.split()
+        if flags == "257":
+            rd = struct.pack("!HBB", int(flags), int(proto), int(alg)) + base64.b64decode("".join(key))
+            print(hashlib.sha256(rd).hexdigest())'
+
+Give one for each KSK. ZSKs are not needed. After adding the zone, run `resolverd --flush`, as records in the
+cache are not checked again. Keys have to be ECDSA P-256 or Ed25519.
+
+**Release notes:**
+
+- Upgrade `dnsd` first if it has child zones of a zone with an anchor: older releases do not prove what their
+  keys are, or that they are unsigned, and their names would be SERVFAIL.
+- Before a new KSK replaces the old one, add its hash. `resolverd` does not do that by itself.
+- With any anchor: a wildcard's answer without the proof that the name itself does not exist is SERVFAIL.
+- An anchor that cannot be read is now reported when `resolverd` starts: `trust anchor NOT used`.
+- `resolverd --flush` deletes all its records in Valkey, and not only 256. It does not empty the memory of a
+  running `resolverd`: stop that first.
+
+### Child zones and their DS
+
+`dnsd` can have a zone and a child of it, or delegate the child to other servers with an NS. In both cases it now
+answers a query for the child's DS as the parent, and proves it if there is none. Older releases did not,
+and validators refused the names in such zones.
+
+**Release notes:**
+
+- **A DS that is stored in the parent is now used for a child on the same server too. Before, it was ignored.**
+  If it is old, validators refuse the child. Look before upgrading:
+  `valkey-cli --scan --pattern 'zone:*:DS:*'`, and compare those of children on the same `dnsd` with
+  `dig CDS <child>`. Delete or correct what does not fit.
+- Without a stored DS, the one of a child on the same server is made from its KSK, and follows KSK rollovers.
+- Store an NS for the child in the parent if the parent has other servers, and the DS as well.
+- Referrals are longer: to clients that set DO they have the DS or a signed proof.
 
 ### Pulling a zone transfer
 

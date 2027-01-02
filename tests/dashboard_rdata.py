@@ -151,6 +151,17 @@ try:
           "one bad line: nothing is stored")
     post(rtype="SRV", name="_sip._tcp.rdata.test", value="1|2|3|a.test")
     check(dash.vk.get(K), "60|1|2|3|a.test", "one line is stored as before")
+    for rtype, nm, value, want in (
+            ("DNAME", "d", "300|new.x.test", "300|new.x.test"), ("CNAME", "d", "a.test", None),
+            ("NS", "d", "ns.a.test", None), ("DNAME", "*.w", "a.test", None), ("DNAME", "e", "a..b", None),
+            ("DNAME", "e", "a.test\nb.test", None), ("CNAME", "c", "a.test", "60|a.test"),
+            ("DNAME", "c", "a.test", None)):
+        k = f"zone:rdata.test:{rtype}:{nm}.rdata.test"
+        KEYS[k] = ""
+        post(rtype=rtype, name=f"{nm}.rdata.test", value=value)
+        got = dash.vk.get(k)
+        check(got if want is None else (got or "").rpartition("|")[2], want and want.rpartition("|")[2],
+              f"{rtype} {value!r} at {nm}: " + ("stored" if want else "refused"))
     check("<script>x</script>" in page, False, "a record cannot put HTML into the page")
 finally:
     for k in [*KEYS, "zone_table:rdata.test", "config:zone:rdata.test:serial"]:

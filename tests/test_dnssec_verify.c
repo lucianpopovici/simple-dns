@@ -52,8 +52,11 @@ static const uint8_t WIRE_MX_OWNER[] = {4,   'm', 'a', 'i', 'l', 7,   'e', 'x', 
 static const uint8_t WIRE_MX_MIXED[] = {4,   'M', 'a', 'i', 'l', 7,   'E', 'x', 'a',
                                         'm', 'p', 'l', 'e', 3,   'C', 'O', 'M', 0};
 
+static time_t g_t0;    /* the signatures are valid an hour before and after it */
 #define ORIG_TTL 3600u /* original TTL carried in the RRSIG */
-#define PKT_TTL 1234u  /* TTL in the packet — must NOT be what gets signed */
+#define SIG_TO ((uint32_t) g_t0 + 3600u)
+#define SIG_FROM ((uint32_t) g_t0 - 3600u)
+#define PKT_TTL 1234u /* TTL in the packet — must NOT be what gets signed */
 
 typedef struct {
     uint8_t pkt[1024];
@@ -179,10 +182,10 @@ static void build_packet(testpkt_t *t, uint8_t alg, const uint8_t *sig, const ui
     p[o++] = 3;   /* labels: www.example.com = 3 */
     put32(p, o, ORIG_TTL);
     o += 4; /* original TTL */
-    put32(p, o, 0xFFFFFFFFu);
-    o += 4; /* expiration (not checked) */
-    put32(p, o, 0);
-    o += 4; /* inception  (not checked) */
+    put32(p, o, SIG_TO);
+    o += 4; /* expiration */
+    put32(p, o, SIG_FROM);
+    o += 4; /* inception */
     put16(p, o, test_keytag(alg, pub, publen));
     o += 2; /* key tag: must name the DNSKEY below */
     memcpy(p + o, WIRE_SIGNER, sizeof(WIRE_SIGNER));
@@ -283,8 +286,8 @@ static int build_rrsig_hdr(uint8_t *hdr, uint16_t covered, uint8_t alg, uint8_t 
     hdr[2] = alg;
     hdr[3] = labels;
     put32(hdr, 4, ORIG_TTL);
-    put32(hdr, 8, 0xFFFFFFFFu);
-    put32(hdr, 12, 0);
+    put32(hdr, 8, SIG_TO);
+    put32(hdr, 12, SIG_FROM);
     put16(hdr, 16, 0);
     memcpy(hdr + 18, WIRE_SIGNER, sizeof(WIRE_SIGNER));
     return 18 + (int) sizeof(WIRE_SIGNER);
@@ -512,8 +515,8 @@ static void run_alg(uint8_t alg) {
     hdr[2] = alg;
     hdr[3] = 3; /* labels */
     put32(hdr, 4, ORIG_TTL);
-    put32(hdr, 8, 0xFFFFFFFFu);
-    put32(hdr, 12, 0);
+    put32(hdr, 8, SIG_TO);
+    put32(hdr, 12, SIG_FROM);
     put16(hdr, 16, ktag);
     memcpy(hdr + 18, WIRE_SIGNER, sizeof(WIRE_SIGNER));
 
@@ -560,16 +563,17 @@ static void run_alg(uint8_t alg) {
         g_trust_anchor_count = 0; /* reset between algorithms */
         dnssec_add_trust_anchor(hex);
 
-        dnssec_status_t st = dnssec_validate_response(t.pkt, t.plen, "www.example.com");
+        uint32_t cap = UINT32_MAX;
+        dnssec_status_t st = dnssec_validate_response(t.pkt, t.plen, &cap);
         CHECK(st == DNSSEC_SECURE, "validate_response: intact → SECURE");
 
         t.pkt[t.a1_rdata_off + 3] ^= 0x01;
-        st = dnssec_validate_response(t.pkt, t.plen, "www.example.com");
+        st = dnssec_validate_response(t.pkt, t.plen, &cap);
         CHECK(st == DNSSEC_BOGUS, "validate_response: tampered rdata → BOGUS");
         t.pkt[t.a1_rdata_off + 3] ^= 0x01;
 
         t.pkt[t.sig_off] ^= 0x01;
-        st = dnssec_validate_response(t.pkt, t.plen, "www.example.com");
+        st = dnssec_validate_response(t.pkt, t.plen, &cap);
         CHECK(st == DNSSEC_BOGUS, "validate_response: tampered signature → BOGUS");
         t.pkt[t.sig_off] ^= 0x01;
     }
@@ -606,6 +610,7 @@ static void run_canon_naptr(void) {
 }
 
 int main(void) {
+    g_t0 = time(NULL);
     run_alg(15); /* Ed25519 */
     run_alg(13); /* ECDSA P-256 */
     run_canon_mx(15);

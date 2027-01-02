@@ -699,6 +699,63 @@ check-wildcard: $(BIN_DEBUG) tests/test_wildcard.py
 	 test $$rc -eq 0 || exit 1;                                                        \
 	 echo "  OK  wildcards for every type and depth; NAPTR fields; signatures validate"
 
+# RFC 6672: DNAME in dnsd (answers, signatures, views), apid and UPDATE, and resolverd
+# (validation, cache) behind a relay that changes answers (CLAUDE-dname.md). Own Valkey;
+# needs python3-dnspython, cryptography and h2.
+.PHONY: check-dname
+check-dname: $(BIN_DEBUG) apid_debug resolverd_debug tools/policy-test tests/test_dname.py tests/test_write_failure.py tests/dnssec_keys.py
+	@echo "  CHECK  DNAME: dnsd, apid, resolverd (own Valkey + dnspython + h2)"
+	@python3 -c 'import dns.dnssec, cryptography, h2' 2>/dev/null || {               \
+	   echo "  SKIP  python3 dnspython/cryptography/h2 not installed"; test "$(CHECK_STRICT)" != 1; exit $$?; }; \
+	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_dname.py .
+
+# resolverd: records of every type, whole, signed, from the cache and after a restart; cached
+# denials and wildcards (CLAUDE-resolver-types.md). Own Valkey; needs python3-dnspython and
+# cryptography, and BIND 9 for the wildcards.
+.PHONY: check-resolver-types
+check-resolver-types: $(BIN_DEBUG) resolverd_debug tests/test_resolver_types.py tests/test_dname.py tests/dnssec_keys.py
+	@echo "  CHECK  resolverd: every record type, sizes, wildcards (own Valkey + dnspython + BIND 9)"
+	@python3 -c 'import dns.dnssec, cryptography, h2' 2>/dev/null || {               \
+	   echo "  SKIP  python3 dnspython/cryptography/h2 not installed"; test "$(CHECK_STRICT)" != 1; exit $$?; }; \
+	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_resolver_types.py .
+
+# resolverd as a validator: the time in signatures, and every denial of zones signed by BIND,
+# replayed for other questions (CLAUDE-resolver-validate.md). Needs python3-dnspython,
+# cryptography and BIND 9.
+tests/validate_denial: tests/validate_denial.c resolverd.c $(POLICY_SRC) $(POLICY_HDR) $(WIRE_SRC) $(SANDBOX_SRC) $(WIRE_HDR) sandbox.h | ossl-sanity
+	@echo "  CC [TEST]  tests/validate_denial"
+	$(CC) $(CSTD) $(WARN) -Wno-misleading-indentation -Wno-unused-function \
+	      $(DEBUG_FLAGS) \
+	      $(INCLUDES) -I. -o $@ \
+	      tests/validate_denial.c $(POLICY_SRC) $(WIRE_SRC) $(SANDBOX_SRC) $(LIBS)
+
+.PHONY: check-resolver-validate
+check-resolver-validate: resolverd_debug tests/validate_denial tests/test_resolver_validate.py tests/dnssec_keys.py
+	@echo "  CHECK  resolverd: signature times, replayed denials (dnspython + BIND 9)"
+	@python3 -c 'import dns.dnssec, cryptography' 2>/dev/null || {                  \
+	   echo "  SKIP  python3 dnspython/cryptography not installed"; test "$(CHECK_STRICT)" != 1; exit $$?; }; \
+	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_resolver_validate.py .
+
+# resolverd with "<zone>=<hash>" anchors: unsigned answers refused, unsigned child zones proven,
+# and --flush (CLAUDE-resolver-anchors.md). Needs python3-dnspython, cryptography, BIND 9 and
+# Valkey or Redis.
+.PHONY: check-resolver-anchors
+check-resolver-anchors: resolverd_debug tests/test_resolver_anchors.py tests/dnssec_keys.py
+	@echo "  CHECK  resolverd: zones that have to be signed, --flush (dnspython + BIND 9 + Valkey)"
+	@python3 -c 'import dns.dnssec, cryptography' 2>/dev/null || {                  \
+	   echo "  SKIP  python3 dnspython/cryptography not installed"; test "$(CHECK_STRICT)" != 1; exit $$?; }; \
+	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_resolver_anchors.py .
+
+# dnsd: the DS of a child zone comes from its parent, a delegation without one is proven, checked
+# with resolverd and delv too (CLAUDE-ds-parent.md). Own Valkey; needs python3-dnspython,
+# cryptography and delv.
+.PHONY: check-ds-parent
+check-ds-parent: $(BIN_DEBUG) resolverd_debug tests/test_ds_parent.py tests/dnssec_keys.py
+	@echo "  CHECK  DS from the parent, unsigned delegations (own Valkey + dnspython + delv)"
+	@python3 -c 'import dns.dnssec, cryptography' 2>/dev/null || {                  \
+	   echo "  SKIP  python3 dnspython/cryptography not installed"; test "$(CHECK_STRICT)" != 1; exit $$?; }; \
+	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_ds_parent.py .
+
 # Several SRV, NAPTR, MX or TXT records at one name, written through apid and UPDATE:
 # served, signed, transferred (CLAUDE-wildcard-naptr.md Add 2). Own Valkey; needs
 # python3-dnspython, cryptography and h2.
@@ -4489,7 +4546,7 @@ clean:
 	      $(SIG_GPG) $(SIG_OSSL) \
 	      tests/test_dnssec_verify tests/test_rollover tests/test_name_from_wire \
 	      tests/test_zonemd tests/test_csync tests/test_aggressive_nsec tests/test_ede \
-	      tests/test_dns64 \
+	      tests/test_dns64 tests/validate_denial \
 	      fuzz/fuzz_name_from_wire
 	@echo "  done"
 
@@ -4580,6 +4637,11 @@ help:
 	@echo "  make check-serve-stale resolverd RFC 8767 serve-stale + RFC 9520 SERVFAIL cache (needs dig + python3)"
 	@echo "  make check-dnssec-validate  Independent DNSSEC validation (dnspython): KSK tags, NODATA, RFC 9824 compact denial"
 	@echo "  make check-wildcard  RFC 4592 wildcards (every type and depth), RFC 3403 NAPTR fields"
+	@echo "  make check-dname     RFC 6672 DNAME: dnsd, apid, resolverd"
+	@echo "  make check-resolver-types  resolverd: every record type, sizes, cached denials and wildcards"
+	@echo "  make check-resolver-validate  resolverd: signature times, denials replayed for other names"
+	@echo "  make check-resolver-anchors  resolverd: zones that have to be signed, --flush"
+	@echo "  make check-ds-parent  dnsd: the DS of child zones, proofs for delegations without one"
 	@echo "  make check-rrset-write  Several SRV/NAPTR/MX/TXT at one name through apid and UPDATE"
 	@echo "  make check-ent       Empty non-terminals: zidx index, NODATA not NXDOMAIN, signed ENT denial"
 	@echo "  make check-dashboard-rdata  dashboard shows records stored raw as text (needs Valkey + Flask)"
