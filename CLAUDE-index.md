@@ -58,7 +58,8 @@ reference-only RFCs. Keep this in sync when adding or promoting items.
 | `CLAUDE-valkey-tls.md` | libdnswire, dnsd, dashboard, tools | TLS to Valkey and Sentinel, Adds 1–4 **done** 2026-12-31 (`make check-valkey-tls`, `check-sentinel-tls`, `check-tls-switch`) |
 | `CLAUDE-resolver-types.md` | resolverd, libdnswire | Records of every type, UDP sizes, RFC 8198 wildcard proof — **built** 2027-01-02 (`make check-resolver-types`). |
 | `CLAUDE-resolver-validate.md` | resolverd | Signature times, denials that fit the question, validated refresh — **built** 2027-01-02 (`make check-resolver-validate`) |
-| `CLAUDE-resolver-anchors.md` | resolverd | Anchors with a zone: unsigned answers refused, DS chain, wildcard proof, `--flush` — **built** 2027-01-02 (`make check-resolver-anchors`). **Open in dnsd: DS from the parent, proofs for unsigned delegations** |
+| `CLAUDE-resolver-anchors.md` | resolverd | Anchors with a zone: unsigned answers refused, DS chain, wildcard proof, `--flush` — **built** 2027-01-02 (`make check-resolver-anchors`) |
+| `CLAUDE-ds-parent.md` | dnsd | DS of child zones from the parent, proofs for delegations without a DS — **built** 2027-01-02 (`make check-ds-parent`) |
 | `CLAUDE-dname.md` | dnsd, apid, dashboard, resolverd | RFC 6672 DNAME: redirection, input checks, validation, owner names in the resolver cache — **built** 2027-01-02 (`make check-dname`) |
 | `CLAUDE-wildcard-naptr.md` | dnsd, libdnswire, apid, dashboard | RFC 4592 wildcards, RFC 3403 NAPTR fields, several SRV/NAPTR at one name — **built** 2027-01-01 (`make check-wildcard`, `check-rrset-write`, `check-dashboard-rdata`) |
 | `CLAUDE-anycast.md` | dnsd, resolverd, doqd, doh3d, apid, eppd, mdnsd, certd, tools | Listen addresses and anycast, Adds 1–8 — **specced and built 2026-12-31**; the internet announcement waits for address space (D11). D6, D9, D10 are proposals |

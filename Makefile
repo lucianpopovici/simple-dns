@@ -746,6 +746,16 @@ check-resolver-anchors: resolverd_debug tests/test_resolver_anchors.py tests/dns
 	   echo "  SKIP  python3 dnspython/cryptography not installed"; test "$(CHECK_STRICT)" != 1; exit $$?; }; \
 	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_resolver_anchors.py .
 
+# dnsd: the DS of a child zone comes from its parent, a delegation without one is proven, checked
+# with resolverd and delv too (CLAUDE-ds-parent.md). Own Valkey; needs python3-dnspython,
+# cryptography and delv.
+.PHONY: check-ds-parent
+check-ds-parent: $(BIN_DEBUG) resolverd_debug tests/test_ds_parent.py tests/dnssec_keys.py
+	@echo "  CHECK  DS from the parent, unsigned delegations (own Valkey + dnspython + delv)"
+	@python3 -c 'import dns.dnssec, cryptography' 2>/dev/null || {                  \
+	   echo "  SKIP  python3 dnspython/cryptography not installed"; test "$(CHECK_STRICT)" != 1; exit $$?; }; \
+	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_ds_parent.py .
+
 # Several SRV, NAPTR, MX or TXT records at one name, written through apid and UPDATE:
 # served, signed, transferred (CLAUDE-wildcard-naptr.md Add 2). Own Valkey; needs
 # python3-dnspython, cryptography and h2.
@@ -4631,6 +4641,7 @@ help:
 	@echo "  make check-resolver-types  resolverd: every record type, sizes, cached denials and wildcards"
 	@echo "  make check-resolver-validate  resolverd: signature times, denials replayed for other names"
 	@echo "  make check-resolver-anchors  resolverd: zones that have to be signed, --flush"
+	@echo "  make check-ds-parent  dnsd: the DS of child zones, proofs for delegations without one"
 	@echo "  make check-rrset-write  Several SRV/NAPTR/MX/TXT at one name through apid and UPDATE"
 	@echo "  make check-ent       Empty non-terminals: zidx index, NODATA not NXDOMAIN, signed ENT denial"
 	@echo "  make check-dashboard-rdata  dashboard shows records stored raw as text (needs Valkey + Flask)"

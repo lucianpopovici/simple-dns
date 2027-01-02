@@ -90,9 +90,10 @@
  *              query exactly at a delegation cut is answered authoritatively
  *              and DNSSEC-signed from zone:<zone>:DS:<name> (RFC 4035
  *              §3.1.4), the one RRset the parent is authoritative for at a
- *              name it otherwise delegates away. No DS published for that
- *              child falls through to the ordinary unsigned referral above
- *              (insecure delegation). Written only by `eppd` (its own DS
+ *              name it otherwise delegates away. The same for a child zone
+ *              of this server: without a stored DS it is made from the
+ *              child's KSKs. Otherwise a signed denial, which a referral has
+ *              too (CLAUDE-ds-parent.md). Written by `eppd` (its own DS
  *              mapping via the secDNS-1.1 EPP extension, not in this binary).
  *   9619       QDCOUNT=1 enforcement for QUERY
  *   5452       Forwarder upstream-reply validation (source addr/port + ID +
@@ -739,6 +740,22 @@ static zone_entry_t *zone_for_qname(const char *qname) {
     }
     pthread_mutex_unlock(&g_zones_mutex);
     return best;
+}
+
+/* Is another zone here at or below `name`, which is in `in`? Then the name exists there, also
+ * if `in` has no NS for that zone. */
+static int zone_hosted_below(const char *name, const zone_entry_t *in) {
+    int hit = 0;
+    size_t nl = strlen(name);
+    pthread_mutex_lock(&g_zones_mutex);
+    for (int i = 0; i < g_zone_count && !hit; i++) {
+        const zone_entry_t *z = &g_zones[i];
+        size_t zl = strlen(z->name);
+        hit = z != in && z->active && !z->is_view && zl >= nl &&
+              (zl == nl || z->name[zl - nl - 1] == '.') && strcasecmp(z->name + zl - nl, name) == 0;
+    }
+    pthread_mutex_unlock(&g_zones_mutex);
+    return hit;
 }
 
 /* The view with this zone name, or NULL. */
@@ -4685,6 +4702,25 @@ static int emit_ds_like(uint8_t *resp, int off, int resp_len, const char *qname,
     return emit_rr(resp, off, resp_len, qname, rrtype, 3600, dsrd, 4 + 32, dnssec_ok, answers);
 }
 
+/* The DS or CDS set of a zone, from its KSKs. In a KSK rollover that is the old one until the
+ * phase RETIRE, and the new one from the start. */
+static int emit_zone_ds(uint8_t *resp, int off, int resp_len, const char *zone, uint16_t rrtype,
+                        const zone_keys_t *k, int dnssec_ok, int *answers) {
+    if (k->ksk_roll_phase != KROLL_RETIRE) {
+        off = emit_ds_like(resp, off, resp_len, zone, rrtype, k->ksk, DNS_ALG_ECDSAP256SHA256,
+                           k->ksk_tag, dnssec_ok, answers);
+        off = emit_ds_like(resp, off, resp_len, zone, rrtype, k->ksk_ed, DNS_ALG_ED25519,
+                           k->ksk_ed_tag, dnssec_ok, answers);
+    }
+    if (k->ksk_roll_phase != KROLL_NONE) {
+        off = emit_ds_like(resp, off, resp_len, zone, rrtype, k->ksk_next, DNS_ALG_ECDSAP256SHA256,
+                           k->ksk_next_tag, dnssec_ok, answers);
+        off = emit_ds_like(resp, off, resp_len, zone, rrtype, k->ksk_ed_next, DNS_ALG_ED25519,
+                           k->ksk_ed_next_tag, dnssec_ok, answers);
+    }
+    return off;
+}
+
 /* Emit a CDNSKEY record (KSK DNSKEY rdata) for one KSK. No-op when ksk is NULL. */
 static int emit_cdnskey(uint8_t *resp, int off, int resp_len, const char *qname, EVP_PKEY *ksk,
                         int alg, int dnssec_ok, int *answers) {
@@ -6845,7 +6881,7 @@ static int nsec3_compact_rdata(const char *qname, const uint16_t *types, int nty
     } else {
         for (int i = 0; i < ntypes && nb < 62; i++)
             bt[nb++] = types[i];
-        if (nb > 0)
+        if (nb > 1 || (nb == 1 && bt[0] != DNS_TYPE_NS)) /* NS alone: a delegation, not signed */
             bt[nb++] = DNS_TYPE_RRSIG;
     }
     int bl = type_bitmap_encode(bt, nb, out + op, outlen - op);
@@ -8428,7 +8464,7 @@ static int name_types_present(const char *name, uint16_t *types, int max, int *e
             (!apex || !(own & (1u << i)) || view_owns(name, k_served_types[i].type) ||
              (mask & (1u << i))))
             types_add(types, &n, max, k_served_types[i].type);
-    if (ent && (below || vbelow))
+    if (ent && (below || vbelow || (t_zone && !apex && zone_hosted_below(name, t_zone))))
         *ent = 1;
     return n;
 }
@@ -9125,6 +9161,7 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
         off = dnsd_edns_opt(resp, off, resp_len, is_tcp, 0, 0, &ei, cip, -1, NULL);
         return off;
     }
+    zone_entry_t *ds_child = NULL; /* asked for the DS of this zone, and t_zone is its parent */
     /* RFC 1035 §4.3.1: return REFUSED for names outside our zone.
      * This prevents systemd-resolved (and other validators) from
      * caching false NXDOMAIN when they accidentally route public
@@ -9146,7 +9183,17 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
                 return dnsd_policy_reply(query, off, qname, qtype, resp, resp_len, is_tcp, &ei,
                                          cip);
         }
-        if (in_zone && t_pol.view)
+        /* RFC 4035 §3.1.4.1: the DS of a zone is in its parent. If that is here too, it
+         * answers, and not the zone itself. */
+        const char *up = strchr(qname, '.');
+        if (qtype == DNS_TYPE_DS && in_zone && up && streq_ci(qname, t_zone->name)) {
+            zone_entry_t *parent = zone_for_qname(up + 1);
+            if (parent) {
+                ds_child = t_zone;
+                zone_select(parent);
+            }
+        }
+        if (in_zone && t_pol.view && !ds_child) /* a view never has the DS */
             view_select(view_zone(t_zone, t_pol.view));
         if (!in_zone && !is_local_zone(qname)) {
             /* Out-of-zone forwarding (CLAUDE-forwarder.md Gap 2). Only here for
@@ -9215,6 +9262,7 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
     if (qtype == DNS_TYPE_ANY)
         any_minimal = 1;
     int is_referral = 0; /* set below, after the zone's DNSSEC keys are in scope */
+    int no_ds = 0;       /* qname is a delegation, and it has no DS */
     /* RFC 6303: locally served zones — answer authoritatively with NXDOMAIN+SOA */
     if (is_local_zone(qname) && qtype != DNS_TYPE_SOA && qtype != DNS_TYPE_NS) {
         /* These zones are authoritative here: return SOA for them, NXDOMAIN for children */
@@ -9271,10 +9319,8 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
      * writer, Phase 2) rather than referred: DS is the one RRset a parent
      * zone is authoritative for at a name it otherwise delegates away, and
      * unlike NS/glue at the same cut it IS signed with the parent's ZSK. If
-     * no DS is published for this child (an insecure delegation, or one
-     * whose DS hasn't been submitted yet), fall through to the ordinary
-     * unsigned referral below rather than the zone's-own-KSK DS synth
-     * further down, which would be answering with the wrong key entirely. */
+     * the child is a zone of this server too and no DS is stored, it is made
+     * from the child's KSKs. Without any DS the answer is a signed denial. */
     if (t_zone) {
         /* PERF-003: fetch what the steps below may read in one round trip. */
         char pk[VK_PF_MAX][RCACHE_KEYLEN];
@@ -9308,7 +9354,8 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
         if (pn > 1 && !own_name) /* those are the zone's keys */
             vk_prefetch(pk, pn, absent_key, own);
         char cut[256], cutval[ZVAL_MAX];
-        if (dname_above(qname, cut, sizeof(cut))) { /* before what is stored below it */
+        if (!ds_child &&
+            dname_above(qname, cut, sizeof(cut))) { /* before what is stored below it */
             emit_ctx_t c = {resp, off, resp_len, dnssec_ok, &answers};
             chain_t ch = {.nn = 0};
             char next[256];
@@ -9320,18 +9367,27 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
             off = c.off;
             goto finish_answer;
         }
-        int at_cut = zone_delegation_cut(t_zone, qname, cut, sizeof(cut), cutval, sizeof(cutval));
-        if (at_cut && qtype == DNS_TYPE_DS && streq_ci(qname, cut)) {
+        int at_cut = !ds_child &&
+                     zone_delegation_cut(t_zone, qname, cut, sizeof(cut), cutval, sizeof(cutval));
+        if (ds_child || (at_cut && qtype == DNS_TYPE_DS && streq_ci(qname, cut))) {
             char dsval[900], dk[900];
-            zkey(dk, sizeof(dk), "DS", cut);
+            zkey(dk, sizeof(dk), "DS", qname);
+            found = 1;
+            rh->flags = htons(DNS_QR | DNS_AA | DNS_RCODE_NOERROR); /* parent-authoritative */
             if (vk_get(dk, dsval, sizeof(dsval))) {
-                found = 1;
-                rh->flags = htons(DNS_QR | DNS_AA | DNS_RCODE_NOERROR); /* parent-authoritative */
-                off = emit_ds_rrset(resp, off, resp_len, cut, dsval, dnssec_ok, &answers);
-                goto finish_answer;
+                off = emit_ds_rrset(resp, off, resp_len, qname, dsval, dnssec_ok, &answers);
+                t_vk_failed |= answers == 0; /* unreadable: SERVFAIL, not "there is none" */
+            } else if (ds_child && !t_vk_failed) {
+                /* none is stored, but the child's keys are here */
+                zone_keys_t *ck = zone_keys_get(ds_child);
+                t_vk_failed |= ck->bad;
+                if (!ck->bad)
+                    off = emit_zone_ds(resp, off, resp_len, qname, DNS_TYPE_DS, ck, dnssec_ok,
+                                       &answers);
+                zone_keys_put(ck);
             }
-            /* no DS for this child — fall through to the insecure-delegation
-             * referral below, same as any other qtype at this cut. */
+            no_ds = answers == 0;
+            goto finish_answer;
         }
         if (at_cut) {
             is_referral = 1;
@@ -9344,6 +9400,18 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
             safe_strcpy(ns_emit_buf, cutval, sizeof(ns_emit_buf));
             off = emit_ns_rrset(resp, off, resp_len, cut, ns_emit_buf, 0 /* unsigned at a cut */,
                                 &auth_count);
+            /* RFC 4035 §3.1.4: the DS, or the proof that there is none. Without it a
+             * validator takes what the child answers for false. */
+            if (dnssec_ok && g_zsk) {
+                char dsval[900], dk[900];
+                const uint16_t only_ns = DNS_TYPE_NS;
+                zkey(dk, sizeof(dk), "DS", cut);
+                if (vk_get(dk, dsval, sizeof(dsval)))
+                    off = emit_ds_rrset(resp, off, resp_len, cut, dsval, 1, &auth_count);
+                else if (!t_vk_failed)
+                    off = add_compact_denial(resp, off, resp_len, cut, &only_ns, 1, 0, 1,
+                                             &auth_count);
+            }
             off = rrset_flush(resp, off, resp_len);
             rh->nscount = htons((uint16_t) auth_count);
             /* In-bailiwick glue (RFC 9471): A/AAAA for any NS target this zone
@@ -9450,18 +9518,7 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
      * parent's DS swap (cds_old / cds_new computed above). */
     if (at_apex && (qtype == DNS_TYPE_CDS || qtype == DNS_TYPE_ANY)) {
         int before = off;
-        if (cds_old) {
-            off = emit_ds_like(resp, off, resp_len, qname, DNS_TYPE_CDS, g_ksk,
-                               DNS_ALG_ECDSAP256SHA256, g_ksk_tag, dnssec_ok, &answers);
-            off = emit_ds_like(resp, off, resp_len, qname, DNS_TYPE_CDS, g_ksk_ed, DNS_ALG_ED25519,
-                               g_ksk_ed_tag, dnssec_ok, &answers);
-        }
-        if (cds_new) {
-            off = emit_ds_like(resp, off, resp_len, qname, DNS_TYPE_CDS, g_ksk_next,
-                               DNS_ALG_ECDSAP256SHA256, g_ksk_next_tag, dnssec_ok, &answers);
-            off = emit_ds_like(resp, off, resp_len, qname, DNS_TYPE_CDS, g_ksk_ed_next,
-                               DNS_ALG_ED25519, g_ksk_ed_next_tag, dnssec_ok, &answers);
-        }
+        off = emit_zone_ds(resp, off, resp_len, qname, DNS_TYPE_CDS, t_keys, dnssec_ok, &answers);
         if (off > before)
             found = 1;
     }
@@ -9484,22 +9541,12 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
         if (off > before)
             found = 1;
     }
-    /* RFC 4034 §5: DS — Delegation Signer over the zone's KSK(s). Kept identical
+    /* Only if the parent zone is not here, or it has answered above.
+     * RFC 4034 §5: DS — Delegation Signer over the zone's KSK(s). Kept identical
      * to CDS (same emit_ds_like + old/new phase logic) so CDS == DS always. */
     if (at_apex && (qtype == DNS_TYPE_DS || qtype == DNS_TYPE_ANY)) {
         int before = off;
-        if (cds_old) {
-            off = emit_ds_like(resp, off, resp_len, qname, DNS_TYPE_DS, g_ksk,
-                               DNS_ALG_ECDSAP256SHA256, g_ksk_tag, dnssec_ok, &answers);
-            off = emit_ds_like(resp, off, resp_len, qname, DNS_TYPE_DS, g_ksk_ed, DNS_ALG_ED25519,
-                               g_ksk_ed_tag, dnssec_ok, &answers);
-        }
-        if (cds_new) {
-            off = emit_ds_like(resp, off, resp_len, qname, DNS_TYPE_DS, g_ksk_next,
-                               DNS_ALG_ECDSAP256SHA256, g_ksk_next_tag, dnssec_ok, &answers);
-            off = emit_ds_like(resp, off, resp_len, qname, DNS_TYPE_DS, g_ksk_ed_next,
-                               DNS_ALG_ED25519, g_ksk_ed_next_tag, dnssec_ok, &answers);
-        }
+        off = emit_zone_ds(resp, off, resp_len, qname, DNS_TYPE_DS, t_keys, dnssec_ok, &answers);
         if (off > before)
             found = 1;
     }
@@ -9915,6 +9962,10 @@ finish_answer:
                         ptypes[kept++] = t;
                 }
                 np = kept;
+            }
+            if (no_ds) { /* glue at the same name is not the parent's (RFC 4035 §2.3) */
+                ptypes[0] = DNS_TYPE_NS;
+                np = 1;
             }
             int signed_denial = dnssec_ok && t_zone && t_keys->zsk;
             uint16_t rcode = DNS_RCODE_NOERROR;

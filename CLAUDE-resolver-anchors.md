@@ -46,19 +46,9 @@ a zone, or a false record could hide behind others.
 - **Do NOT** take "no answer" to a DS query as "no DS". Whoever removes signatures can do that too.
 - **Do NOT** skip a name on the way down: a zone can start at any label.
 
-## Open: `dnsd` and child zones
+## Open
 
-Tried with `dnsd` as the upstream. **Neither is new, and every validator refuses these answers:**
-
-- **Parent and child on the same `dnsd`:** it answers the query for the child's DS from the child, signed by the
-  child. It has to come from the parent (RFC 4035 3.1.4.1).
-- **A delegation without a DS:** the referral has no NSEC or NSEC3 that proves it (3.1.4), and a query for the DS
-  gets a referral too.
-
-Until that is fixed: **give each signed child zone its own anchor.** Then no DS is asked for (tried, all
-names are SECURE). Names in an unsigned child of a `dnsd` zone that has an anchor are SERVFAIL.
-
-Smaller: `resolverd` does not follow changes of a KSK by itself (RFC 5011) and does not set AD.
+`resolverd` does not follow changes of a KSK by itself (RFC 5011) and does not set AD.
 
 ## Acceptance
 
@@ -71,4 +61,4 @@ behind 80 others, another type or class, wildcards. All are refused.
 
 - [x] Fix 1 to Fix 4
 - [x] in CI, release notes in the README
-- [ ] `dnsd`: DS from the parent, proofs for unsigned delegations
+- [x] `dnsd` as the upstream: DS from the parent, proofs for unsigned delegations (`CLAUDE-ds-parent.md`)

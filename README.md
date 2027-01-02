@@ -267,8 +267,8 @@ glance:
   that makes `eppd` (below) able to publish a real delegation. A DS query
   exactly at the cut (RFC 5910/4035 §3.1.4) is the one exception: `dnsd`
   answers it authoritatively and DNSSEC-signed from `zone:<zone>:DS:<name>`
-  when `eppd` has published one, falling back to the ordinary unsigned
-  referral for an insecure delegation.
+  when there is one, and with a signed denial if not. A referral has the DS or
+  that denial too (see "Child zones and their DS").
 - **DNSSEC**: RFC 4033–4035, 9364. ZSK + KSK with algorithm 13 (ECDSA P-256)
   and algorithm 15 (Ed25519, RFC 8080). Authenticated denial is RFC 9824
   compact denial of existence (dnsd signs on the fly): one NSEC (4034) or
@@ -798,14 +798,29 @@ cache are not checked again. Keys have to be ECDSA P-256 or Ed25519.
 
 **Release notes:**
 
-- **Child zones on `dnsd`:** give each signed child zone its own anchor as well. Do not use an anchor for a
-  `dnsd` zone that has *unsigned* child zones yet: their names would be SERVFAIL (`dnsd` does not prove that
-  they are unsigned, see `CLAUDE-resolver-anchors.md`).
+- Upgrade `dnsd` first if it has child zones of a zone with an anchor: older releases do not prove what their
+  keys are, or that they are unsigned, and their names would be SERVFAIL.
 - Before a new KSK replaces the old one, add its hash. `resolverd` does not do that by itself.
 - With any anchor: a wildcard's answer without the proof that the name itself does not exist is SERVFAIL.
 - An anchor that cannot be read is now reported when `resolverd` starts: `trust anchor NOT used`.
 - `resolverd --flush` deletes all its records in Valkey, and not only 256. It does not empty the memory of a
   running `resolverd`: stop that first.
+
+### Child zones and their DS
+
+`dnsd` can have a zone and a child of it, or delegate the child to other servers with an NS. In both cases it now
+answers a query for the child's DS as the parent, and proves it if there is none. Older releases did not,
+and validators refused the names in such zones.
+
+**Release notes:**
+
+- **A DS that is stored in the parent is now used for a child on the same server too. Before, it was ignored.**
+  If it is old, validators refuse the child. Look before upgrading:
+  `valkey-cli --scan --pattern 'zone:*:DS:*'`, and compare those of children on the same `dnsd` with
+  `dig CDS <child>`. Delete or correct what does not fit.
+- Without a stored DS, the one of a child on the same server is made from its KSK, and follows KSK rollovers.
+- Store an NS for the child in the parent if the parent has other servers, and the DS as well.
+- Referrals are longer: to clients that set DO they have the DS or a signed proof.
 
 ### Pulling a zone transfer
 
