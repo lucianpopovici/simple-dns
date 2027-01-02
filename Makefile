@@ -709,6 +709,16 @@ check-dname: $(BIN_DEBUG) apid_debug resolverd_debug tools/policy-test tests/tes
 	   echo "  SKIP  python3 dnspython/cryptography/h2 not installed"; test "$(CHECK_STRICT)" != 1; exit $$?; }; \
 	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_dname.py .
 
+# resolverd: records of every type, whole, signed, from the cache and after a restart; cached
+# denials and wildcards (CLAUDE-resolver-types.md). Own Valkey; needs python3-dnspython and
+# cryptography, and BIND 9 for the wildcards.
+.PHONY: check-resolver-types
+check-resolver-types: $(BIN_DEBUG) resolverd_debug tests/test_resolver_types.py tests/test_dname.py tests/dnssec_keys.py
+	@echo "  CHECK  resolverd: every record type, sizes, wildcards (own Valkey + dnspython + BIND 9)"
+	@python3 -c 'import dns.dnssec, cryptography, h2' 2>/dev/null || {               \
+	   echo "  SKIP  python3 dnspython/cryptography/h2 not installed"; test "$(CHECK_STRICT)" != 1; exit $$?; }; \
+	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_resolver_types.py .
+
 # Several SRV, NAPTR, MX or TXT records at one name, written through apid and UPDATE:
 # served, signed, transferred (CLAUDE-wildcard-naptr.md Add 2). Own Valkey; needs
 # python3-dnspython, cryptography and h2.
@@ -4591,6 +4601,7 @@ help:
 	@echo "  make check-dnssec-validate  Independent DNSSEC validation (dnspython): KSK tags, NODATA, RFC 9824 compact denial"
 	@echo "  make check-wildcard  RFC 4592 wildcards (every type and depth), RFC 3403 NAPTR fields"
 	@echo "  make check-dname     RFC 6672 DNAME: dnsd, apid, resolverd"
+	@echo "  make check-resolver-types  resolverd: every record type, sizes, cached denials and wildcards"
 	@echo "  make check-rrset-write  Several SRV/NAPTR/MX/TXT at one name through apid and UPDATE"
 	@echo "  make check-ent       Empty non-terminals: zidx index, NODATA not NXDOMAIN, signed ENT denial"
 	@echo "  make check-dashboard-rdata  dashboard shows records stored raw as text (needs Valkey + Flask)"

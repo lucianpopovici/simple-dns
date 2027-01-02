@@ -746,6 +746,12 @@ jobs:
         if: ${{ !cancelled() }}
         run: make check-dname CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
+      - name: resolverd, every record type and wildcards (CLAUDE-resolver-types.md)
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get install -y bind9
+          make check-resolver-types CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
       - name: Sets of records through apid and UPDATE
         if: ${{ !cancelled() }}
         run: make check-rrset-write CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB

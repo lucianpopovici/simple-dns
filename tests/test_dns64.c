@@ -64,6 +64,17 @@ static void test_excluded(void) {
     CHECK(dns64_excluded("anything.test") == 0, "empty exclude list excludes nothing");
 }
 
+static void add_a(resolve_result_t *r, const char *name, const char *addr, uint32_t ttl) {
+    uint8_t a[4];
+    inet_pton(AF_INET, addr, a);
+    result_add(r, name, DNS_TYPE_A, ttl, a, 4);
+}
+
+static int is_text(const resolve_result_t *r, int i, const char *want) {
+    char buf[512];
+    return strcmp(result_text(r, i, buf, sizeof(buf)), want) == 0;
+}
+
 static void test_synthesize_from_a(void) {
     printf("== dns64_synthesize_from_a: pure synthesis loop ==\n");
     uint8_t prefix[16];
@@ -73,60 +84,43 @@ static void test_synthesize_from_a(void) {
     resolve_result_t a_result, result;
     memset(&a_result, 0, sizeof(a_result));
     memset(&result, 0, sizeof(result));
-    a_result.ancount = 2;
-    a_result.answer_types[0] = DNS_TYPE_A;
-    safe_strcpy(a_result.answer_names[0], "v4only.test", sizeof(a_result.answer_names[0]));
-    safe_strcpy(a_result.answers[0], "203.0.113.90", sizeof(a_result.answers[0]));
-    a_result.answer_ttls[0] = 60;
-    a_result.answer_types[1] = DNS_TYPE_A;
-    safe_strcpy(a_result.answer_names[1], "v4only.test", sizeof(a_result.answer_names[1]));
-    safe_strcpy(a_result.answers[1], "203.0.113.91", sizeof(a_result.answers[1]));
-    a_result.answer_ttls[1] = 60;
+    add_a(&a_result, "v4only.test", "203.0.113.90", 60);
+    add_a(&a_result, "v4only.test", "203.0.113.91", 60);
 
     dns64_synthesize_from_a(&a_result, &result);
     CHECK(result.ancount == 2, "two A records -> two synthesized AAAA records");
     CHECK(result.answer_types[0] == DNS_TYPE_AAAA && result.answer_types[1] == DNS_TYPE_AAAA,
           "synthesized records are type AAAA");
-    CHECK(strcmp(result.answers[0], "64:ff9b::cb00:715a") == 0,
-          "first record synthesized correctly");
-    CHECK(strcmp(result.answers[1], "64:ff9b::cb00:715b") == 0,
-          "second record synthesized correctly");
+    CHECK(is_text(&result, 0, "64:ff9b::cb00:715a"), "first record synthesized correctly");
+    CHECK(is_text(&result, 1, "64:ff9b::cb00:715b"), "second record synthesized correctly");
     CHECK(result.answer_ttls[0] == 60, "TTL carried over from the A record");
-    CHECK(strcmp(result.answer_names[0], "v4only.test") == 0, "owner name carried over");
+    CHECK(strcmp(result_name(&result, 0), "v4only.test") == 0, "owner name carried over");
 
     /* CNAME chain: a CNAME hop followed by the A record must both survive,
      * with the AAAA's owner name matching the CNAME target, not the
      * original query name. */
     memset(&a_result, 0, sizeof(a_result));
     memset(&result, 0, sizeof(result));
-    a_result.ancount = 2;
-    a_result.answer_types[0] = DNS_TYPE_CNAME;
-    safe_strcpy(a_result.answer_names[0], "alias.test", sizeof(a_result.answer_names[0]));
-    safe_strcpy(a_result.answers[0], "target.test", sizeof(a_result.answers[0]));
-    a_result.answer_ttls[0] = 120;
-    a_result.answer_types[1] = DNS_TYPE_A;
-    safe_strcpy(a_result.answer_names[1], "target.test", sizeof(a_result.answer_names[1]));
-    safe_strcpy(a_result.answers[1], "192.0.2.1", sizeof(a_result.answers[1]));
-    a_result.answer_ttls[1] = 60;
+    uint8_t target[32];
+    int tl = name_to_wire("target.test", target, sizeof(target));
+    result_add(&a_result, "alias.test", DNS_TYPE_CNAME, 120, target, tl);
+    add_a(&a_result, "target.test", "192.0.2.1", 60);
 
     dns64_synthesize_from_a(&a_result, &result);
     CHECK(result.ancount == 2, "CNAME + A -> CNAME + synthesized AAAA (chain preserved)");
     CHECK(result.answer_types[0] == DNS_TYPE_CNAME && result.answer_types[1] == DNS_TYPE_AAAA,
           "CNAME record kept as-is, second record synthesized");
-    CHECK(strcmp(result.answer_names[1], "target.test") == 0,
+    CHECK(strcmp(result_name(&result, 1), "target.test") == 0,
           "synthesized AAAA's owner is the CNAME target, not the original qname");
-    CHECK(strcmp(result.answers[1], "64:ff9b::c000:201") == 0, "CNAME-chain synthesis is correct");
+    CHECK(is_text(&result, 1, "64:ff9b::c000:201"), "CNAME-chain synthesis is correct");
 
-    /* Negative: a malformed A rdata string must be skipped, not crash or
+    /* Negative: malformed A rdata must be skipped, not crash or
      * synthesize garbage. */
     memset(&a_result, 0, sizeof(a_result));
     memset(&result, 0, sizeof(result));
-    a_result.ancount = 1;
-    a_result.answer_types[0] = DNS_TYPE_A;
-    safe_strcpy(a_result.answer_names[0], "bad.test", sizeof(a_result.answer_names[0]));
-    safe_strcpy(a_result.answers[0], "not-an-ip", sizeof(a_result.answers[0]));
+    result_add(&a_result, "bad.test", DNS_TYPE_A, 60, target, 3);
     dns64_synthesize_from_a(&a_result, &result);
-    CHECK(result.ancount == 0, "unparseable A rdata is skipped, not synthesized");
+    CHECK(result.ancount == 0, "A rdata of a wrong length is skipped, not synthesized");
 }
 
 static void test_maybe_synthesize_guards(void) {
@@ -153,11 +147,10 @@ static void test_maybe_synthesize_guards(void) {
     /* Guard 3: not a genuine NODATA — a real AAAA answer already present. */
     memset(&result, 0, sizeof(result));
     result.rcode = 0;
-    result.ancount = 1;
-    result.answer_types[0] = DNS_TYPE_AAAA;
-    safe_strcpy(result.answers[0], "::1234", sizeof(result.answers[0]));
+    uint8_t a6[16] = {[14] = 0x12, [15] = 0x34};
+    result_add(&result, "dual.test", DNS_TYPE_AAAA, 60, a6, sizeof(a6));
     dns64_maybe_synthesize("dual.test", DNS_TYPE_AAAA, &result, 0);
-    CHECK(result.ancount == 1 && strcmp(result.answers[0], "::1234") == 0,
+    CHECK(result.ancount == 1 && is_text(&result, 0, "::1234"),
           "a real AAAA answer is never overwritten");
 
     /* Guard 3b: NXDOMAIN is not NODATA — must not synthesize either. */

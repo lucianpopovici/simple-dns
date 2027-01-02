@@ -746,6 +746,22 @@ below the zone's own name), or at a `*`.
   with a record twice. If a CNAME leads to a name that does not exist, it now says NXDOMAIN
   (RFC 6604). CNAME entries that an older release left in Valkey are looked up again.
 
+### `resolverd` passes on every record type
+
+Older releases answered only A, AAAA, CNAME, DNAME, NS, PTR, MX and simple TXT. SRV, NAPTR, HTTPS,
+TLSA and the others came back empty.
+
+**Release notes:**
+
+- **Answers too long for UDP now have TC set**, and no records. The limit is the client's EDNS
+  size, at most 1232, or 512 without EDNS. Clients need TCP to `resolverd`: check the firewall.
+- Clients that set DO now get the RRSIGs, so their answers are longer.
+- A malformed answer from upstream gives SERVFAIL, where it gave an empty answer.
+- With `DNSSEC_TRUST_ANCHORS`: names that a wildcard makes are no longer denied from the cache.
+  More queries for names that do not exist go upstream. Signed sets of records of different
+  lengths are no longer SERVFAIL.
+- Cached records with compressed names that an older release left in Valkey are looked up again.
+
 ### Pulling a zone transfer
 
 ```bash

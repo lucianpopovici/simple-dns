@@ -2194,9 +2194,17 @@ int canon_rdata(const uint8_t *pkt, int plen, int rdoff, int rdlen, uint16_t rty
     }
 }
 
+/* RFC 4034 6.3: the order of the rdata alone. The records are of one RRset, so what is before it
+ * (owner, type, class, TTL) is the same, but not the rdata length. */
 int canon_rr_cmp(const canon_rr_t *a, const canon_rr_t *b) {
-    int min = a->len < b->len ? a->len : b->len;
-    int c = memcmp(a->buf, b->buf, min);
+    int off = 0;
+    while (off < a->len && a->buf[off])
+        off += a->buf[off] + 1;
+    off += 1 + 10;
+    if (off > a->len || off > b->len)
+        return a->len - b->len;
+    int min = (a->len < b->len ? a->len : b->len) - off;
+    int c = memcmp(a->buf + off, b->buf + off, (size_t) min);
     if (c)
         return c;
     return a->len - b->len;

@@ -111,11 +111,8 @@ server behind `resolverd`.
 
 ## Open
 
-- **`resolverd` answers only A, AAAA, CNAME, DNAME, NS, PTR, MX and TXT.** For SRV, NAPTR, HTTPS and the
-  others the client gets NOERROR without a record (tried: SRV, NAPTR), and of a TXT only what
-  fits one string. Not new.
-- **The aggressive cache does not look for a wildcard** (from the code, not tried): a name in a
-  gap is NXDOMAIN although `*.<parent>` may exist. RFC 8198 5.3 and 5.4 ask for that proof.
+- ~~`resolverd` answers only some types, and its denial cache does not look for a wildcard~~:
+  built, `CLAUDE-resolver-types.md`.
 - Adding a DNAME does not warn about records that it hides until `dnsd` starts again.
 
 ## Checklist

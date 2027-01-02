@@ -133,6 +133,78 @@ static void reset_agg_store(void) {
     g_agg_nsec_next = 0;
 }
 
+static void add_nsec(const char *owner, const char *next) {
+    nsec_proof_t n;
+    memset(&n, 0, sizeof(n));
+    safe_strcpy(n.zone, "example.com", sizeof(n.zone));
+    safe_strcpy(n.owner, owner, sizeof(n.owner));
+    safe_strcpy(n.next, next, sizeof(n.next));
+    aggressive_nsec_insert(&n, 300);
+}
+
+/* RFC 8198 5.3, 5.4: a gap is NXDOMAIN only if no wildcard makes the name */
+static void test_aggressive_wildcard(void) {
+    printf("== aggressive_nsec_answer: wildcards and empty non-terminals ==\n");
+    agg_nsec_result_t r;
+    reset_agg_store();
+    add_nsec("b.t.example.com", "y.t.example.com");
+    CHECK(aggressive_nsec_answer("c.t.example.com", DNS_TYPE_A, &r) == 0,
+          "NSEC: nothing is known of *.t: ask upstream");
+    CHECK(aggressive_nsec_answer("c.b.t.example.com", DNS_TYPE_A, &r) == 1 && r.is_nxdomain,
+          "NSEC: below b.t the same gap covers *.b.t: NXDOMAIN");
+    add_nsec("*.t.example.com", "b.t.example.com");
+    CHECK(aggressive_nsec_answer("c.t.example.com", DNS_TYPE_A, &r) == 0,
+          "NSEC: *.t exists: ask upstream");
+    reset_agg_store();
+    add_nsec("b.t.example.com", "y.t.example.com");
+    add_nsec("t.example.com", "b.t.example.com");
+    CHECK(aggressive_nsec_answer("c.t.example.com", DNS_TYPE_A, &r) == 1 && r.is_nxdomain,
+          "NSEC: another gap covers *.t: NXDOMAIN");
+    CHECK(aggressive_nsec_answer("x.c.t.example.com", DNS_TYPE_A, &r) == 1 && r.is_nxdomain,
+          "NSEC: also two labels below");
+    reset_agg_store();
+    add_nsec("a.example.com", "x.ent.example.com");
+    add_nsec("example.com", "a.example.com");
+    CHECK(aggressive_nsec_answer("ent.example.com", DNS_TYPE_A, &r) == 0,
+          "NSEC: an empty non-terminal is not NXDOMAIN");
+    CHECK(aggressive_nsec_answer("b.example.com", DNS_TYPE_A, &r) == 1 && r.is_nxdomain,
+          "NSEC: but the name before it is");
+
+    /* NSEC3: the parent, and a gap around the name only */
+    reset_agg_store();
+    nsec_proof_t p;
+    memset(&p, 0, sizeof(p));
+    safe_strcpy(p.zone, "example.com", sizeof(p.zone));
+    p.is_nsec3 = 1;
+    nsec3_hash_raw("example.com", p.nsec3_salt, 0, 0, p.owner_hash);
+    memcpy(p.next_hash, p.owner_hash, 20);
+    p.exact_only = 1;
+    aggressive_nsec_insert(&p, 300);
+    p.exact_only = 0;
+    uint8_t w[20];
+    nsec3_hash_raw("*.example.com", p.nsec3_salt, 0, 0, w);
+    nsec3_hash_raw("q.example.com", p.nsec3_salt, 0, 0, p.owner_hash);
+    memcpy(p.next_hash, p.owner_hash, 20);
+    p.owner_hash[19]--;
+    p.next_hash[19]++;
+    aggressive_nsec_insert(&p, 300);
+    CHECK(aggressive_nsec_answer("q.example.com", DNS_TYPE_A, &r) == 0,
+          "NSEC3: nothing is known of the wildcard: ask upstream");
+    memcpy(p.owner_hash, w, 20);
+    memcpy(p.next_hash, w, 20);
+    p.owner_hash[19]--;
+    p.next_hash[19]++;
+    p.optout = 1;
+    aggressive_nsec_insert(&p, 300);
+    CHECK(aggressive_nsec_answer("q.example.com", DNS_TYPE_A, &r) == 0,
+          "NSEC3: an opt-out gap does not count for the wildcard");
+    p.optout = 0;
+    aggressive_nsec_insert(&p, 300);
+    CHECK(aggressive_nsec_answer("q.example.com", DNS_TYPE_A, &r) == 1 && r.is_nxdomain,
+          "NSEC3: a gap around the wildcard: NXDOMAIN");
+    reset_agg_store();
+}
+
 static void test_aggressive_answer_nsec(void) {
     printf("== aggressive_nsec_answer: NSEC gap covering ==\n");
     g_cfg.aggressive_nsec_enabled = 1;
@@ -148,6 +220,7 @@ static void test_aggressive_answer_nsec(void) {
     p.bitmap[2] = 0x40; /* type A exists at a.example.com */
     p.bitmap_len = 3;
     aggressive_nsec_insert(&p, 300);
+    add_nsec("example.com", "a.example.com"); /* no *.example.com */
 
     agg_nsec_result_t r;
     CHECK(aggressive_nsec_answer("g.example.com", DNS_TYPE_TXT, &r) == 1 && r.is_nxdomain,
@@ -167,6 +240,7 @@ static void test_aggressive_answer_nsec(void) {
     safe_strcpy(p.next, "example.com", sizeof(p.next));
     p.bitmap_len = 0;
     aggressive_nsec_insert(&p, 300);
+    add_nsec("example.com", "a.example.com");
     CHECK(aggressive_nsec_answer("zz.example.com", DNS_TYPE_A, &r) == 1 && r.is_nxdomain,
           "wraparound: a name after the last owner is still covered");
     CHECK(aggressive_nsec_answer("m.example.com", DNS_TYPE_A, &r) == 0,
@@ -241,6 +315,7 @@ static void test_aggressive_answer_nsec3(void) {
     static const uint8_t old_bits[] = {0, 5, 0, 0, 0, 0, 0x01}; /* DNAME */
     memcpy(n.bitmap, old_bits, n.bitmap_len = sizeof(old_bits));
     aggressive_nsec_insert(&n, 300);
+    add_nsec("example.com", "old.example.com");
     CHECK(aggressive_nsec_answer("www.old.example.com", DNS_TYPE_A, &r) == 0,
           "NSEC: never below a DNAME");
     CHECK(aggressive_nsec_answer("pet.example.com", DNS_TYPE_A, &r) == 1 && r.is_nxdomain,
@@ -595,6 +670,7 @@ int main(void) {
     test_nsec_parse_nsec();
     test_compact_denial_spans();
     test_nsec_parse_nsec3();
+    test_aggressive_wildcard();
     test_aggressive_answer_nsec();
     test_aggressive_answer_nsec3();
     test_validate_negative();
