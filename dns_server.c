@@ -155,10 +155,12 @@
  *   config:lb_health_enabled   "1" to probe load-balanced A/AAAA addresses
  *                              and drop down ones from answers (fail-open when
  *                              all are down). Local serving policy only.
- *   config:lb_health_targets   "name[:port][/tcp|/sctp|/icmp],..." — names whose
- *                              A/AAAA addresses are probed. tcp is the default
- *                              (port default 80); sctp needs a port; icmp takes
- *                              none.
+ *   config:lb_health_targets   "name[:port][/check],..." — names whose A/AAAA
+ *                              addresses are probed. Checks: tcp (the default),
+ *                              sctp, icmp, and over UDP dns[=zone], sip, ntp,
+ *                              gtp[=v1], pfcp, radius, quic. lb_probes[] has the
+ *                              default ports; sctp needs one, icmp takes none.
+ *   config:lb_radius_secret    Shared secret of the /radius checks.
  *   config:lb_health_interval  Seconds between probe rounds (default 10).
  *   config:lb_health_timeout_ms  Per-probe timeout (default 1000).
  *   config:dnsxl_zones           Comma-separated DNSxL zone suffixes to host
@@ -420,6 +422,7 @@
 #include <openssl/x509v3.h>
 #include <openssl/pem.h>
 #include <openssl/rand.h>
+#include <openssl/hmac.h>
 #include <openssl/bn.h>
 #include <openssl/bio.h>
 #include "dns_wire.h"
@@ -1069,7 +1072,19 @@ static int g_lb_health_interval = 10;       /* config:lb_health_interval (s) */
 static int g_lb_health_timeout_ms = 1000;   /* config:lb_health_timeout_ms */
 #define LB_HEALTH_DEFAULT_PORT 80
 #define LB_HEALTH_MAX 256 /* cap probed (name, address, check) entries */
-typedef enum { LB_PROBE_TCP = 0, LB_PROBE_SCTP, LB_PROBE_ICMP } lb_probe_t;
+typedef enum {
+    LB_PROBE_TCP = 0,
+    LB_PROBE_SCTP,
+    LB_PROBE_ICMP,
+    LB_PROBE_DNS,
+    LB_PROBE_SIP,
+    LB_PROBE_NTP,
+    LB_PROBE_GTP,
+    LB_PROBE_PFCP,
+    LB_PROBE_RADIUS,
+    LB_PROBE_QUIC,
+    LB_PROBE_COUNT
+} lb_probe_t;
 /* LB_UNKNOWN: this host could not run the check (no SCTP in the kernel, no right
  * to open a ping socket). It says nothing about the address, which stays served. */
 enum { LB_UNKNOWN = -1, LB_DOWN = 0, LB_UP = 1 };
@@ -1078,7 +1093,9 @@ typedef struct {
     char ip[INET6_ADDRSTRLEN];
     int port;
     lb_probe_t proto;
-    int up; /* LB_UP / LB_DOWN / LB_UNKNOWN */
+    char arg[256]; /* dns: the zone to ask for; gtp: "v1" */
+    long when;     /* lb_now_ms() of the probe */
+    int up;        /* LB_UP / LB_DOWN / LB_UNKNOWN */
 } lb_health_entry_t;
 /* Current health table, rebuilt each probe round and swapped under the mutex.
  * The query path reads it only when health checking is enabled. */
@@ -8099,7 +8116,7 @@ static int lb_target_covers(const char *target, const char *name) {
  * explicitly probed down, 1 otherwise (unknown = fail-open).
  * A name that is a target goes by its own checks, and all of them must pass. Any
  * other name that shares the address goes by the TCP and ICMP checks, and is only
- * refused it when none passes; an SCTP service says nothing about other names.
+ * refused it when none passes; an SCTP or UDP service says nothing about other names.
  * Caller must hold g_lb_health_mutex. */
 static int lb_ip_is_up(const char *name, const char *ip) {
     int own = 0, shared_down = 0, shared_ok = 0;
@@ -8111,7 +8128,7 @@ static int lb_ip_is_up(const char *name, const char *ip) {
             if (e->up == LB_DOWN)
                 return 0;
             own = 1;
-        } else if (e->proto != LB_PROBE_SCTP) {
+        } else if (e->proto == LB_PROBE_TCP || e->proto == LB_PROBE_ICMP) {
             if (e->up == LB_DOWN)
                 shared_down = 1;
             else
@@ -13905,15 +13922,35 @@ static void ddns_replay_expiry(const ddns_lease_t *l, char *zname_out, size_t zc
 /* ==========================================================================
  * Load-balancing health checks (CLAUDE-loadbalance.md Gap 2)
  *
- * Background thread that probes (TCP, SCTP or ICMP) the A/AAAA addresses behind the names in
+ * Background thread that probes (lb_probes[]) the A/AAAA addresses behind the names in
  * config:lb_health_targets and publishes an up/down table the query path
  * consults (emit_addr_rrset). Local serving policy only — it filters emission
  * and never writes the zone, so it is safe on a public secondary (CLAUDE.md
  * Gap 7) and may differ per instance.
  * ======================================================================= */
 
+#define LB_PORT_NONE 0
+#define LB_PORT_NEEDED (-1)
+/* A check that passed is not repeated before min_gap seconds, whatever the interval:
+ * 3GPP TS 29.274 and 29.281 allow one GTP Echo Request a minute on a path, and NTP
+ * servers limit clients that ask more often than every 16 s (RFC 5905 MINPOLL). */
+static const struct {
+    const char *name;
+    int port, min_gap;
+} lb_probes[LB_PROBE_COUNT] = {
+    [LB_PROBE_TCP] = {"tcp", LB_HEALTH_DEFAULT_PORT, 0},
+    [LB_PROBE_SCTP] = {"sctp", LB_PORT_NEEDED, 0},
+    [LB_PROBE_ICMP] = {"icmp", LB_PORT_NONE, 0},
+    [LB_PROBE_DNS] = {"dns", 53, 0},
+    [LB_PROBE_SIP] = {"sip", 5060, 0},
+    [LB_PROBE_NTP] = {"ntp", 123, 16},
+    [LB_PROBE_GTP] = {"gtp", 2123, 60},
+    [LB_PROBE_PFCP] = {"pfcp", 8805, 0},
+    [LB_PROBE_RADIUS] = {"radius", 1812, 0},
+    [LB_PROBE_QUIC] = {"quic", 443, 0},
+};
 static const char *lb_proto_name(lb_probe_t p) {
-    return p == LB_PROBE_SCTP ? "sctp" : p == LB_PROBE_ICMP ? "icmp" : "tcp";
+    return lb_probes[p].name;
 }
 
 /* `ip` as a socket address; 0 if it is not one. */
@@ -13934,7 +13971,7 @@ static socklen_t lb_sockaddr(const char *ip, int port, struct sockaddr_storage *
 /* A probe socket, or -1. Failing to get one is this host's problem, not the
  * address's: say so once per protocol and family. Probe thread only. */
 static int lb_probe_socket(int af, int type, int proto, lb_probe_t p) {
-    static uint8_t warned[3][2];
+    static uint8_t warned[LB_PROBE_COUNT][2];
     uint8_t *w = &warned[p][af == AF_INET6];
     int fd = socket(af, type | SOCK_NONBLOCK | SOCK_CLOEXEC, proto);
     if (fd >= 0) {
@@ -14045,52 +14082,314 @@ static int lb_connect_probe(const char *ip, int port, lb_probe_t proto, int time
     return up;
 }
 
-/* ICMP echo over an unprivileged ping socket: dnsd keeps no CAP_NET_RAW. The kernel
- * fills in the id and the checksum, and hands over only replies to this socket's id.
- * A second request goes out halfway, so that one lost packet is not an outage. */
-static int lb_icmp_probe(const char *ip, int timeout_ms) {
+/* ── Checks that send a request and wait for the reply ─────────────────────── *
+ * UDP has no handshake: only an answer to something the server understands shows
+ * that it is there. Each check builds one request and judges what comes back. */
+enum { LB_NOT_OURS = 2 }; /* not a reply to this request: keep waiting */
+#define LB_REQ_MAX 1200
+typedef struct {
+    uint8_t req[LB_REQ_MAX];
+    int len;
+    const char *ip;
+    int port, fd;
+    const char *arg;
+    const char *secret; /* radius */
+} lb_req_t;
+
+static void lb_put16(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t) (v >> 8);
+    p[1] = (uint8_t) v;
+}
+static void lb_put32(uint8_t *p, uint32_t v) {
+    lb_put16(p, v >> 16);
+    lb_put16(p + 2, v);
+}
+
+/* ICMP echo. The kernel fills in the id and the checksum, and hands over only replies
+ * to this socket's id. Type, code, checksum, id, sequence: the same in both families. */
+static int lb_icmp_build(lb_req_t *q) {
+    q->req[0] = strchr(q->ip, ':') ? ICMP6_ECHO_REQUEST : ICMP_ECHO;
+    q->req[7] = 1;
+    q->len = 8 + 16;
+    return RAND_bytes(q->req + 8, 16) == 1;
+}
+static int lb_icmp_judge(const lb_req_t *q, const uint8_t *r, int n) {
+    int want = q->req[0] == ICMP6_ECHO_REQUEST ? ICMP6_ECHO_REPLY : ICMP_ECHOREPLY;
+    return n == q->len && r[0] == want && memcmp(r + 8, q->req + 8, 16) == 0 ? LB_UP : LB_NOT_OURS;
+}
+
+/* DNS: the SOA of the zone, which has to come back. RD is set so that a resolver can
+ * be checked as well. */
+static int lb_dns_build(lb_req_t *q) {
+    if (RAND_bytes(q->req, 2) != 1)
+        return 0;
+    q->req[2] = 0x01; /* RD */
+    q->req[5] = 1;    /* QDCOUNT */
+    int off = name_to_wire(q->arg, q->req + 12, 256);
+    if (off <= 0)
+        return 0;
+    off += 12;
+    lb_put16(q->req + off, DNS_TYPE_SOA);
+    lb_put16(q->req + off + 2, 1);
+    q->len = off + 4;
+    return 1;
+}
+static int lb_dns_judge(const lb_req_t *q, const uint8_t *r, int n) {
+    if (n < 12 || memcmp(r, q->req, 2) != 0 || !(r[2] & 0x80))
+        return LB_NOT_OURS;
+    if (r[3] & 0x0f)
+        return LB_DOWN; /* SERVFAIL, REFUSED, ...: it does not serve this zone */
+    if (n < q->len || r[4] != 0 || r[5] != 1)
+        return LB_NOT_OURS;
+    for (int i = 12; i < q->len; i++)
+        if (tolower(r[i]) != tolower(q->req[i]))
+            return LB_NOT_OURS;
+    /* no answer: a referral, from a server that does not have the zone */
+    return r[6] || r[7] || (r[2] & 0x02) ? LB_UP : LB_DOWN;
+}
+
+/* SIP OPTIONS. Max-Forwards 0: the server itself has to answer, if only with 483. */
+#define LB_SIP_ID 16 /* octets, in hex on the wire */
+static int lb_sip_build(lb_req_t *q) {
+    struct sockaddr_storage me;
+    socklen_t ml = sizeof(me);
+    char host[NI_MAXHOST], serv[NI_MAXSERV], id[2 * LB_SIP_ID + 1];
+    uint8_t rnd[LB_SIP_ID];
+    if (getsockname(q->fd, (struct sockaddr *) &me, &ml) != 0 ||
+        getnameinfo((struct sockaddr *) &me, ml, host, sizeof(host), serv, sizeof(serv),
+                    NI_NUMERICHOST | NI_NUMERICSERV) != 0 ||
+        RAND_bytes(rnd, sizeof(rnd)) != 1)
+        return 0;
+    for (size_t i = 0; i < sizeof(rnd); i++)
+        snprintf(id + 2 * i, 3, "%02x", rnd[i]);
+    host[strcspn(host, "%")] = 0; /* no IPv6 scope */
+    const char *o = strchr(q->ip, ':') ? "[" : "", *c = *o ? "]" : "";
+    q->len = snprintf((char *) q->req, sizeof(q->req),
+                      "OPTIONS sip:%s%s%s:%d SIP/2.0\r\n"
+                      "Via: SIP/2.0/UDP %s%s%s:%s;rport;branch=z9hG4bK%.16s\r\n"
+                      "Max-Forwards: 0\r\n"
+                      "From: <sip:dnsd@%s%s%s>;tag=%.8s\r\n"
+                      "To: <sip:%s%s%s:%d>\r\n"
+                      "Call-ID: %s\r\n"
+                      "CSeq: 1 OPTIONS\r\n"
+                      "Contact: <sip:dnsd@%s%s%s:%s>\r\n"
+                      "Accept: application/sdp\r\n"
+                      "Content-Length: 0\r\n\r\n",
+                      o, q->ip, c, q->port, o, host, c, serv, id, o, host, c, id + 16, o, q->ip, c,
+                      q->port, id, o, host, c, serv);
+    return q->len > 0 && q->len < (int) sizeof(q->req);
+}
+static int lb_sip_judge(const lb_req_t *q, const uint8_t *r, int n) {
+    const uint8_t *id = memmem(q->req, (size_t) q->len, "Call-ID: ", 9);
+    if (!id || n < 12 || memcmp(r, "SIP/2.0 ", 8) != 0 ||
+        !memmem(r, (size_t) n, id + 9, 2 * LB_SIP_ID))
+        return LB_NOT_OURS;
+    if (r[8] == '1')
+        return LB_NOT_OURS; /* provisional: the answer is still to come */
+    return memcmp(r + 8, "503", 3) == 0 ? LB_DOWN : LB_UP;
+}
+
+/* NTP client request. The random transmit timestamp comes back as the origin. */
+static int lb_ntp_build(lb_req_t *q) {
+    q->req[0] = 4 << 3 | 3; /* version 4, client */
+    q->len = 48;
+    return RAND_bytes(q->req + 40, 8) == 1;
+}
+static int lb_ntp_judge(const lb_req_t *q, const uint8_t *r, int n) {
+    if (n < 48 || (r[0] & 7) != 4 || memcmp(r + 24, q->req + 40, 8) != 0)
+        return LB_NOT_OURS;
+    if (r[1] == 0) /* kiss-o'-death: these say that it does not want us, not that it is ill */
+        return memcmp(r + 12, "RATE", 4) == 0 || memcmp(r + 12, "DENY", 4) == 0 ||
+                       memcmp(r + 12, "RSTR", 4) == 0
+                   ? LB_UP
+                   : LB_DOWN;
+    return r[1] < 16 && r[0] >> 6 != 3 ? LB_UP : LB_DOWN; /* else: not synchronised */
+}
+
+/* GTP Echo Request: GTP-U (TS 29.281) on its own port, elsewhere GTPv2-C (TS 29.274) or,
+ * if asked for, GTPv1-C (TS 29.060). Version 1 has one format for both planes. */
+#define LB_GTPU_PORT 2152
+static int lb_gtp_v1(const lb_req_t *q) {
+    return q->port == LB_GTPU_PORT || q->arg[0];
+}
+static int lb_gtp_build(lb_req_t *q) {
+    uint8_t *p = q->req;
+    p[1] = 1; /* Echo Request */
+    if (lb_gtp_v1(q)) {
+        p[0] = 0x32; /* version 1, GTP, sequence number present; TEID 0 */
+        lb_put16(p + 2, 4);
+        q->len = 12;
+        return RAND_bytes(p + 8, 2) == 1;
+    }
+    p[0] = 0x40; /* version 2, no TEID */
+    lb_put16(p + 2, 9);
+    p[8] = 3; /* Recovery, length 1, restart counter 0 */
+    lb_put16(p + 9, 1);
+    q->len = 13;
+    return RAND_bytes(p + 4, 3) == 1;
+}
+static int lb_gtp_judge(const lb_req_t *q, const uint8_t *r, int n) {
+    if (n < 8)
+        return LB_NOT_OURS;
+    if (lb_gtp_v1(q))
+        return n >= 12 && r[0] >> 5 == 1 && r[1] == 2 && memcmp(r + 8, q->req + 8, 2) == 0
+                   ? LB_UP
+                   : LB_NOT_OURS;
+    /* A GTPv1-C node may answer Version Not Supported, in its own version's format: it is
+     * there, and that is the question. Others say nothing, hence gtp=v1. */
+    if (r[1] == 3)
+        return LB_UP;
+    return r[0] >> 5 == 2 && r[1] == 2 && memcmp(r + 4, q->req + 4, 3) == 0 ? LB_UP : LB_NOT_OURS;
+}
+
+/* PFCP Heartbeat Request (TS 29.244). The Recovery Time Stamp must not change while
+ * dnsd runs: a new one means a restart. Probe thread only. */
+static int lb_pfcp_build(lb_req_t *q) {
+    static uint32_t started;
+    if (!started)
+        started = (uint32_t) ((uint64_t) time(NULL) + 2208988800u); /* since 1900 */
+    uint8_t *p = q->req;
+    p[0] = 0x20; /* version 1, no SEID */
+    p[1] = 1;    /* Heartbeat Request */
+    lb_put16(p + 2, 12);
+    lb_put16(p + 8, 96); /* Recovery Time Stamp */
+    lb_put16(p + 10, 4);
+    lb_put32(p + 12, started);
+    q->len = 16;
+    return RAND_bytes(p + 4, 3) == 1;
+}
+static int lb_pfcp_judge(const lb_req_t *q, const uint8_t *r, int n) {
+    if (n < 8 || r[0] >> 5 != 1 || memcmp(r + 4, q->req + 4, 3) != 0)
+        return LB_NOT_OURS;
+    return r[1] == 2 || r[1] == 11 /* Version Not Supported */ ? LB_UP : LB_NOT_OURS;
+}
+
+/* RADIUS Status-Server (RFC 5997), signed with a Message-Authenticator. */
+static int lb_radius_build(lb_req_t *q) {
+    static const char nas[] = "dnsd";
+    uint8_t *p = q->req;
+    int off = 20;
+    p[0] = 12; /* Status-Server */
+    if (RAND_bytes(p + 1, 1) != 1 || RAND_bytes(p + 4, 16) != 1)
+        return 0;
+    p[off] = 80; /* Message-Authenticator, zero while it is computed */
+    p[off + 1] = 18;
+    const int mac = off + 2;
+    off += 18;
+    p[off] = 32; /* NAS-Identifier */
+    p[off + 1] = 2 + sizeof(nas) - 1;
+    memcpy(p + off + 2, nas, sizeof(nas) - 1);
+    off += p[off + 1];
+    lb_put16(p + 2, (uint32_t) off);
+    q->len = off;
+    uint8_t md[EVP_MAX_MD_SIZE];
+    unsigned int ml = 0;
+    if (!HMAC(EVP_md5(), q->secret, (int) strlen(q->secret), p, (size_t) off, md, &ml) || ml != 16)
+        return 0;
+    memcpy(p + mac, md, 16);
+    return 1;
+}
+static int lb_radius_judge(const lb_req_t *q, const uint8_t *r, int n) {
+    int len = n >= 20 ? r[2] << 8 | r[3] : 0;
+    if (len < 20 || len > n || r[1] != q->req[1])
+        return LB_NOT_OURS;
+    /* Response Authenticator = MD5(code, id, length, request authenticator, attributes, secret) */
+    uint8_t md[EVP_MAX_MD_SIZE];
+    unsigned int ml = 0;
+    EVP_MD_CTX *c = EVP_MD_CTX_new();
+    int ok = c && EVP_DigestInit_ex(c, EVP_md5(), NULL) == 1 && EVP_DigestUpdate(c, r, 4) == 1 &&
+             EVP_DigestUpdate(c, q->req + 4, 16) == 1 &&
+             EVP_DigestUpdate(c, r + 20, (size_t) len - 20) == 1 &&
+             EVP_DigestUpdate(c, q->secret, strlen(q->secret)) == 1 &&
+             EVP_DigestFinal_ex(c, md, &ml) == 1 && ml == 16 && CRYPTO_memcmp(md, r + 4, 16) == 0;
+    EVP_MD_CTX_free(c);
+    if (!ok)
+        return LB_NOT_OURS;
+    /* Access-Accept from an authentication port, Accounting-Response from the other */
+    return r[0] == 2 || r[0] == 5 ? LB_UP : LB_DOWN;
+}
+
+/* QUIC: an Initial packet of a version nobody has. The server must offer its own in a
+ * Version Negotiation packet (RFC 9000 section 6), which costs it no connection. It need
+ * not look past the connection ids, but some do: the rest is laid out as in version 1. */
+static int lb_quic_build(lb_req_t *q) {
+    uint8_t *p = q->req;
+    q->len = LB_REQ_MAX; /* smaller ones are dropped */
+    if (RAND_bytes(p, q->len) != 1)
+        return 0;
+    p[0] = 0xc0;
+    lb_put32(p + 1, 0x1a2a3a4a); /* reserved to force version negotiation */
+    p[5] = 8;                    /* destination connection id */
+    p[14] = 8;                   /* source connection id */
+    p[23] = 0;                   /* no token */
+    lb_put16(p + 24, 0x4000 | (LB_REQ_MAX - 26));
+    return 1;
+}
+static int lb_quic_judge(const lb_req_t *q, const uint8_t *r, int n) {
+    static const uint8_t none[4] = {0};
+    return n >= 27 && (r[0] & 0x80) && memcmp(r + 1, none, 4) == 0 &&
+                   memcmp(r + 5, q->req + 14, 9) == 0 && memcmp(r + 14, q->req + 5, 9) == 0
+               ? LB_UP
+               : LB_NOT_OURS;
+}
+
+static const struct {
+    int (*build)(lb_req_t *q);                                  /* 0 = cannot */
+    int (*judge)(const lb_req_t *q, const uint8_t *rep, int n); /* LB_UP, _DOWN, _NOT_OURS */
+} lb_exchanges[LB_PROBE_COUNT] = {
+    [LB_PROBE_ICMP] = {lb_icmp_build, lb_icmp_judge},
+    [LB_PROBE_DNS] = {lb_dns_build, lb_dns_judge},
+    [LB_PROBE_SIP] = {lb_sip_build, lb_sip_judge},
+    [LB_PROBE_NTP] = {lb_ntp_build, lb_ntp_judge},
+    [LB_PROBE_GTP] = {lb_gtp_build, lb_gtp_judge},
+    [LB_PROBE_PFCP] = {lb_pfcp_build, lb_pfcp_judge},
+    [LB_PROBE_RADIUS] = {lb_radius_build, lb_radius_judge},
+    [LB_PROBE_QUIC] = {lb_quic_build, lb_quic_judge},
+};
+
+/* Send the request and wait for its reply. The same request goes out again halfway, so
+ * that one lost packet is not an outage. ICMP uses an unprivileged ping socket: dnsd
+ * keeps no CAP_NET_RAW. */
+static int lb_exchange_probe(const lb_health_entry_t *e, const char *secret, int timeout_ms) {
     struct sockaddr_storage ss;
-    socklen_t slen = lb_sockaddr(ip, 0, &ss);
+    socklen_t slen = lb_sockaddr(e->ip, e->port, &ss);
     if (!slen)
         return LB_DOWN;
-    const int v6 = ss.ss_family == AF_INET6;
-    int fd = lb_probe_socket(ss.ss_family, SOCK_DGRAM, v6 ? IPPROTO_ICMPV6 : IPPROTO_ICMP,
-                             LB_PROBE_ICMP);
+    int proto = e->proto != LB_PROBE_ICMP  ? 0
+                : ss.ss_family == AF_INET6 ? IPPROTO_ICMPV6
+                                           : IPPROTO_ICMP;
+    int fd = lb_probe_socket(ss.ss_family, SOCK_DGRAM, proto, e->proto);
     if (fd < 0)
         return LB_UNKNOWN;
-    /* type, code, checksum, id, sequence: the same 8 bytes in both families */
-    uint8_t req[8 + 16] = {0}, rep[256];
-    req[0] = v6 ? ICMP6_ECHO_REQUEST : ICMP_ECHO;
-    if (RAND_bytes(req + 8, 16) != 1) {
-        close(fd);
-        return LB_UNKNOWN;
-    }
     int up = LB_DOWN;
-    if (connect(fd, (struct sockaddr *) &ss, slen) == 0) {
-        const long start = lb_now_ms();
-        for (int try = 0; try < 2 && up == LB_DOWN; try++) {
-            const long until = start + (try ? timeout_ms : timeout_ms / 2);
-            req[7] = (uint8_t) (try + 1);
-            if (send(fd, req, sizeof(req), 0) < 0)
-                break;
-            long left;
-            while (up == LB_DOWN && (left = until - lb_now_ms()) > 0) {
-                struct pollfd p = {.fd = fd, .events = POLLIN};
-                if (poll(&p, 1, (int) left) <= 0)
-                    continue;
-                ssize_t n = recv(fd, rep, sizeof(rep), 0);
-                if (n < 0) {
-                    if (errno == EAGAIN || errno == EINTR)
-                        continue;
-                    break; /* an ICMP error came back */
-                }
-                if (n == (ssize_t) sizeof(req) &&
-                    rep[0] == (v6 ? ICMP6_ECHO_REPLY : ICMP_ECHOREPLY) &&
-                    memcmp(rep + 8, req + 8, 16) == 0)
-                    up = LB_UP;
-            }
+    if (connect(fd, (struct sockaddr *) &ss, slen) != 0)
+        goto out; /* no route */
+    lb_req_t q = {.ip = e->ip, .port = e->port, .fd = fd, .arg = e->arg, .secret = secret};
+    if (!lb_exchanges[e->proto].build(&q)) {
+        up = LB_UNKNOWN;
+        goto out;
+    }
+    uint8_t rep[4096];
+    const long start = lb_now_ms();
+    int verdict = LB_NOT_OURS;
+    for (int try = 0; try < 2 && verdict == LB_NOT_OURS; try++) {
+        const long until = start + (try ? timeout_ms : timeout_ms / 2);
+        if (send(fd, q.req, (size_t) q.len, 0) < 0)
+            break;
+        long left;
+        while (verdict == LB_NOT_OURS && (left = until - lb_now_ms()) > 0) {
+            struct pollfd p = {.fd = fd, .events = POLLIN};
+            if (poll(&p, 1, (int) left) <= 0)
+                continue;
+            ssize_t n = recv(fd, rep, sizeof(rep), 0);
+            if (n >= 0)
+                verdict = lb_exchanges[e->proto].judge(&q, rep, (int) n);
+            else if (errno != EAGAIN && errno != EINTR)
+                break; /* an ICMP error came back: port or host unreachable */
         }
     }
+    up = verdict == LB_UP ? LB_UP : LB_DOWN;
+out:
     close(fd);
     return up;
 }
@@ -14117,21 +14416,28 @@ static int lb_addrs_for_name(const char *name, char out[][INET6_ADDRSTRLEN], int
     return n;
 }
 
-/* Split "name[:port][/proto]" in place. Returns NULL, or why it is refused. */
-static const char *lb_parse_target(char *tok, int *port, lb_probe_t *proto) {
+/* Split "name[:port][/check[=arg]]" in place. Returns NULL, or why it is refused. */
+static const char *lb_parse_target(char *tok, int *port, lb_probe_t *proto, const char **arg) {
     *proto = LB_PROBE_TCP;
+    *port = 0;
+    *arg = "";
+    tok[strcspn(tok, " ")] = 0;
     char *slash = strchr(tok, '/');
+    int known = 1;
     if (slash) {
         *slash++ = 0;
-        slash[strcspn(slash, " ")] = 0;
-        if (strcasecmp(slash, "sctp") == 0)
-            *proto = LB_PROBE_SCTP;
-        else if (strcasecmp(slash, "icmp") == 0)
-            *proto = LB_PROBE_ICMP;
-        else if (strcasecmp(slash, "tcp") != 0)
-            return "the check must be tcp, sctp or icmp";
+        char *eq = strchr(slash, '=');
+        if (eq) {
+            *eq++ = 0;
+            *arg = eq;
+        }
+        known = 0;
+        for (int p = 0; p < LB_PROBE_COUNT; p++)
+            if (strcasecmp(slash, lb_probes[p].name) == 0) {
+                *proto = (lb_probe_t) p;
+                known = 1;
+            }
     }
-    *port = 0;
     /* "name:port" — a colon is unambiguous here (DNS names carry none). */
     char *colon = strrchr(tok, ':');
     if (colon) {
@@ -14140,17 +14446,37 @@ static const char *lb_parse_target(char *tok, int *port, lb_probe_t *proto) {
         if (*port <= 0 || *port > 65535)
             *port = 0;
     }
-    if (*proto == LB_PROBE_ICMP)
+    if (!known)
+        return "no such check";
+    if (**arg && *proto == LB_PROBE_GTP && strcasecmp(*arg, "v1") != 0)
+        return "gtp only takes =v1";
+    if (**arg && *proto != LB_PROBE_DNS && *proto != LB_PROBE_GTP)
+        return "only dns and gtp take an argument";
+    const int def = lb_probes[*proto].port;
+    if (def == LB_PORT_NONE)
         return colon ? "icmp takes no port" : NULL;
-    if (*proto == LB_PROBE_SCTP)
-        return *port ? NULL : "sctp needs a port";
+    if (!*port && def == LB_PORT_NEEDED)
+        return "sctp needs a port";
     if (!*port)
-        *port = LB_HEALTH_DEFAULT_PORT;
+        *port = def;
     return NULL;
 }
 
 static int lb_same_check(const lb_health_entry_t *a, const lb_health_entry_t *b) {
-    return a->port == b->port && a->proto == b->proto && strcmp(a->ip, b->ip) == 0;
+    return a->port == b->port && a->proto == b->proto && strcmp(a->ip, b->ip) == 0 &&
+           strcasecmp(a->arg, b->arg) == 0;
+}
+
+/* The secret of the /radius checks; 0 if there is none to use, logged once. */
+static int lb_radius_secret(char *out, size_t sz) {
+    static int warned;
+    int ok =
+        vk_read_secret("config:lb_radius_secret", out, (int) sz, NULL) == SEC_READ_OK && out[0];
+    if (!ok && !warned)
+        dns_log(LOG_WARNING, "[LB] cannot run radius checks: config:lb_radius_secret is not set or "
+                             "cannot be read; those addresses stay served\n");
+    warned = !ok;
+    return ok;
 }
 
 /* One probe round: gather every address behind every configured target, probe
@@ -14165,7 +14491,8 @@ static void lb_health_probe_round(void) {
     lb_health_entry_t *next = calloc(LB_HEALTH_MAX, sizeof(lb_health_entry_t));
     if (!next)
         return;
-    int nn = 0;
+    int nn = 0, secret_ok = -1;
+    char secret[256] = "";
     char *sp = NULL;
     for (char *tok = strtok_r(targets, ",", &sp); tok && nn < LB_HEALTH_MAX;
          tok = strtok_r(NULL, ",", &sp)) {
@@ -14175,12 +14502,19 @@ static void lb_health_probe_round(void) {
             continue;
         int port;
         lb_probe_t proto;
-        const char *bad = lb_parse_target(tok, &port, &proto);
+        const char *arg;
+        const char *bad = lb_parse_target(tok, &port, &proto, &arg);
         if (bad) {
             if (changed)
                 dns_log(LOG_WARNING, "[LB] health target '%s' ignored: %s\n", tok, bad);
             continue;
         }
+        if (proto == LB_PROBE_DNS && !*arg) { /* its own zone */
+            zone_entry_t *z = zone_for_qname(tok);
+            arg = z ? z->name : g_zone_name;
+        }
+        if (proto == LB_PROBE_RADIUS && secret_ok < 0)
+            secret_ok = lb_radius_secret(secret, sizeof(secret));
         char addrs[LB_MAX_ADDRS][INET6_ADDRSTRLEN];
         int na = lb_addrs_for_name(tok, addrs, LB_MAX_ADDRS);
         /* A multihomed SCTP server is probed on one address, the first of the record
@@ -14192,6 +14526,8 @@ static void lb_health_probe_round(void) {
             safe_strcpy(e->ip, addrs[a], sizeof(e->ip));
             e->port = port;
             e->proto = proto;
+            safe_strcpy(e->arg, arg, sizeof(e->arg));
+            e->when = lb_now_ms();
             int known = 0;
             for (int j = 0; j < nn && !known; j++)
                 if (lb_same_check(&next[j], e)) {
@@ -14205,9 +14541,19 @@ static void lb_health_probe_round(void) {
                         e->up = LB_UP;
                         known = 1;
                     }
+            /* passed not long ago (only this thread writes the table) */
+            for (int j = 0; j < g_lb_health_count && !known && lb_probes[proto].min_gap; j++)
+                if (lb_same_check(&g_lb_health[j], e) && g_lb_health[j].up == LB_UP &&
+                    e->when - g_lb_health[j].when < lb_probes[proto].min_gap * 1000L) {
+                    e->when = g_lb_health[j].when;
+                    e->up = LB_UP;
+                    known = 1;
+                }
             if (!known) {
-                if (proto == LB_PROBE_ICMP) {
-                    e->up = lb_icmp_probe(e->ip, timeout_ms);
+                if (proto == LB_PROBE_RADIUS && !secret_ok) {
+                    e->up = LB_UNKNOWN;
+                } else if (lb_exchanges[proto].build) {
+                    e->up = lb_exchange_probe(e, secret, timeout_ms);
                 } else {
                     lb_peers_t got = {0};
                     e->up = lb_connect_probe(e->ip, port, proto, timeout_ms, &got);
@@ -14218,6 +14564,7 @@ static void lb_health_probe_round(void) {
             nn++;
         }
     }
+    OPENSSL_cleanse(secret, sizeof(secret));
     /* Swap the table in, logging only the addresses whose state changed. */
     pthread_mutex_lock(&g_lb_health_mutex);
     for (int i = 0; i < nn; i++) {

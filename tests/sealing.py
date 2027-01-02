@@ -12,6 +12,7 @@ CLASS_OF = {"cert:current": "tls", "config:tls_key_pem": "tls", "config:eppd_tls
             "acme:star_key_pem": "acme", "config:acme_client_key_pem": "acme",
             "config:est_client_key_pem": "acme", "config:tsig_secret_b64": "auth",
             "config:ddns_secret": "auth", "config:cookie_secret": "auth",
+            "config:lb_radius_secret": "auth",
             "config:policy_token_key": "token"}
 
 

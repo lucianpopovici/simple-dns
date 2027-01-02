@@ -3898,10 +3898,10 @@ check-lb-health: $(BIN_DEBUG)
 	 echo "$$BOTH" | grep -q "127.0.0.1" && echo "$$BOTH" | grep -q "127.0.0.2" || { echo "  FAIL  fail-open did not serve all addresses when every target was down"; exit 1; }; \
 	 echo "  OK  unhealthy address dropped; fail-open serves all when every backend is down"
 
-# The SCTP and ICMP probes, and what they do to answers. Own Valkey. Without SCTP in the
+# The SCTP, ICMP and UDP probes, and what they do to answers. Own Valkey. Without SCTP in the
 # kernel, or with a net.ipv4.ping_group_range that leaves us out, it checks the fallback.
 check-lb-probes: $(BIN_DEBUG) tests/test_lb_health.py tests/dnssec_keys.py
-	@echo "  CHECK  LB health checks over SCTP and ICMP (own Valkey, dnspython)"
+	@echo "  CHECK  LB health checks over SCTP, ICMP and UDP (own Valkey, dnspython)"
 	@python3 -c 'import dns.query' 2>/dev/null || { echo "  SKIP  python3 dnspython not installed"; exit $(if $(filter 1,$(CHECK_STRICT)),1,0); }; \
 	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_lb_health.py ./$(BIN_DEBUG)
 
@@ -4644,7 +4644,7 @@ help:
 	@echo "  make check-ari       RFC 9773 ACME Renewal Information drives certd's renewal decision (needs Valkey + openssl + python3)"
 	@echo "  make check-forwarder Out-of-zone forwarding (needs Valkey + dig + python3)"
 	@echo "  make check-lb        A/AAAA load-balancing rotation (needs Valkey + dig)"
-	@echo "  make check-lb-probes SCTP and ICMP health checks (own Valkey, dnspython)"
+	@echo "  make check-lb-probes SCTP, ICMP and UDP health checks (own Valkey, dnspython)"
 	@echo "  make check-axfr      AXFR transfers runtime records (needs Valkey + dig)"
 	@echo "  make check-axfr-concurrency  ADR-004 AXFR per-type snapshot consistency under concurrent writes (needs Valkey + python3)"
 	@echo "  make check-dot-mtls  mTLS on the DoT/transfer listener (needs Valkey + openssl)"

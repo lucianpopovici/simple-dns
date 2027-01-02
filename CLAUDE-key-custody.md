@@ -56,7 +56,7 @@ only its own classes:
 | `dnssec` | `dnssec:[<zone>:]{zsk,ksk}[_ed25519][_next]` | dnsd |
 | `tls` | `cert:current`, `config:tls_key_pem`, `config:eppd_tls_key_pem`, `config:xfr_client_key_pem` | dnsd, certd, apid, doqd, doh3d, eppd, mdnsd, dashboard |
 | `acme` | `acme:account_key`, `acme:star_key_pem`, `config:acme_client_key_pem`, `config:est_client_key_pem` | certd |
-| `auth` | `config:tsig_secret_b64`, `config:ddns_secret`, `config:cookie_secret` | dnsd, apid, dashboard |
+| `auth` | `config:tsig_secret_b64`, `config:ddns_secret`, `config:cookie_secret`, `config:lb_radius_secret` | dnsd, apid, dashboard |
 | `token` | `config:policy_token_key` | dnsd, resolverd, apid, doh3d |
 
 Not sealed: `config:eppd_registrar_pw:*` and the dashboard password (already

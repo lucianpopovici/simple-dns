@@ -58,6 +58,7 @@ static const struct {
     {"config:tsig_secret_b64", SEC_AUTH},
     {"config:ddns_secret", SEC_AUTH},
     {"config:cookie_secret", SEC_AUTH},
+    {"config:lb_radius_secret", SEC_AUTH},
     {"config:policy_token_key", SEC_TOKEN},
 };
 

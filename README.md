@@ -294,8 +294,9 @@ glance:
   retracts the matching reverse PTR lease in whichever reverse zone is configured
   locally — so discovered hosts get reverse DNS automatically.
 - **Load balancing**: per-response A/AAAA rotation (`config:lb_mode` =
-  `rr`/`random`) plus optional TCP, SCTP or ICMP health checks (`config:lb_health_*`) that drop
-  down backends from answers and fail open when all are down. Local serving
+  `rr`/`random`) plus optional health checks (`config:lb_health_*`: TCP, SCTP,
+  ICMP, and DNS, SIP, NTP, GTP, PFCP, RADIUS or QUIC over UDP) that drop down
+  backends from answers and fail open when all are down. Local serving
   policy — set it on the public secondaries; it never travels in AXFR/IXFR.
 - **Multi-zone / provisioning**: `dnsd` serves multiple zones (longest-suffix
   selection, per-zone SOA / DNSSEC keys / AXFR / UPDATE). Catalog zones
@@ -566,7 +567,8 @@ The full schema is in the `dns_server.c` header comment; the most-edited keys:
 | `config:nsid` | NSID string reported via EDNS option 3. |
 | `config:rrl_enabled` / `_rate` / `_window` / `_slip` | Response rate limiting. |
 | `config:lb_mode` | A/AAAA RRset rotation: `none` (default), `rr` (round-robin), `random`. Local serving policy — not zone data. |
-| `config:lb_health_enabled` / `_targets` / `_interval` / `_timeout_ms` | Health checks for load-balanced addresses: probe the addresses behind `_targets` every `_interval`s (default 10) with a `_timeout_ms` timeout (default 1000); down addresses are dropped from answers, with fail-open when all are down. A target is `name[:port][/check]`, comma-separated. `tcp` (default) connects to the port (default 80). `sctp` opens an association to the port, which it needs, and a multihomed server is probed on one address only: the first in the record that answers; the others it announces share the result. `icmp` sends an echo request and takes no port; `net.ipv4.ping_group_range` must include `dnsd`'s group (it covers IPv6 too). A name listed more than once must pass all its checks. If this host cannot run a check (no SCTP in the kernel, no ping socket), that is logged once and the addresses stay served. Example: `www.example.com:443,mme.example.com:36412/sctp,gw.example.com/icmp`. |
+| `config:lb_health_enabled` / `_targets` / `_interval` / `_timeout_ms` | Health checks for load-balanced addresses: probe the addresses behind `_targets` every `_interval`s (default 10) with a `_timeout_ms` timeout (default 1000); down addresses are dropped from answers, with fail-open when all are down. A target is `name[:port][/check]`, comma-separated. `tcp` (default) connects to the port (default 80). `sctp` opens an association to the port, which it needs, and a multihomed server is probed on one address only: the first in the record that answers; the others it announces share the result. `icmp` sends an echo request and takes no port; `net.ipv4.ping_group_range` must include `dnsd`'s group (it covers IPv6 too). The others send a request over UDP, to the port that is usual for the service unless one is given, and wait for a valid reply; see "Health checks over UDP" below. A name listed more than once must pass all its checks. If this host cannot run a check (no SCTP in the kernel, no ping socket), that is logged once and the addresses stay served. Example: `www.example.com:443,mme.example.com:36412/sctp,gw.example.com/icmp`. |
+| `config:lb_radius_secret` | Shared secret of the `radius` health checks. Stored like the other secrets (`dns-secret set`). |
 | `config:dnssec_nsec_mode` | Denial record type for signed negative answers: `nsec3` (default) or `nsec`. Both use RFC 9824 compact denial. Per-zone override: `config:zone:<zone>:dnssec_nsec_mode`. |
 | `config:nsec3_iters` / `config:nsec3_salt` | NSEC3 parameters (default 0 extra iterations, empty salt — RFC 9276 / RFC 9824 §4). |
 | `config:zsk_validity` (or `config:zone:<zone>:zsk_validity`) | ZSK lifetime in seconds; `dnsd` auto-starts a rollover when the active ZSK is older. `0`/unset = no automatic rollover. |
@@ -595,6 +597,27 @@ The full schema is in the `dns_server.c` header comment; the most-edited keys:
 | `config:mdns_enabled` / `config:mdns_interfaces` | Enable `mdnsd` and its interface allowlist (`"all"` or a comma-separated list; it refuses to start unset). |
 | `config:acme_*`, `config:est_*` | ACME/EST endpoints + identity for `certd`. |
 | `config:dashboard_password_hash` | Dashboard admin password hash (see [Dashboard](#dashboard)). |
+
+**Health checks over UDP.** UDP has no handshake, so each service gets a request that it
+has to answer. The request is sent twice at most, the second time halfway through the
+timeout. Silence, or an ICMP error, means down.
+
+| Check | Default port | Request | Up if |
+|---|---|---|---|
+| `dns`, `dns=zone` | 53 | SOA query for the zone, or for the zone the name is in | `NOERROR` with an answer |
+| `sip` | 5060 | `OPTIONS` with `Max-Forwards: 0` | any final response but 503 |
+| `ntp` | 123 | client request | synchronised (stratum 1 to 15), or a rate-limit or access-denied reply |
+| `gtp`, `gtp=v1` | 2123 | Echo Request: GTPv2-C, or GTPv1-C with `=v1`. On port 2152: GTP-U | Echo Response, or Version Not Supported |
+| `pfcp` | 8805 | Heartbeat Request | Heartbeat Response |
+| `radius` | 1812 | Status-Server (RFC 5997), signed with `config:lb_radius_secret` | a signed accept |
+| `quic` | 443 | Initial packet of an unknown version | Version Negotiation |
+
+- While a server answers, `gtp` asks it at most once in 60 s and `ntp` once in 16 s,
+  whatever the interval: the GTP specifications forbid more, and NTP servers limit it.
+- `radius`: add `dnsd` as a client on the server, and allow Status-Server
+  (`status_server = yes` in FreeRADIUS). A wrong secret looks like a server that is down.
+- Do not use `gtp` or `pfcp` from a host that is itself a GTP or PFCP peer of that server:
+  the restart counter and time stamp that `dnsd` sends could be taken for that peer's.
 
 ### Multi-zone layout
 
