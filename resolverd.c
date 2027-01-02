@@ -2529,7 +2529,7 @@ static void zone_step(const zone_info_t *parent, const char *name, zone_info_t *
             z->state = ZS_UNSIGNED; /* good proofs, with opt-out */
         else if (st == DNSSEC_SECURE)
             z->state = rcode == 3 ? ZS_NO_NAME : ZS_NO_ZONE;
-        for (int i = 0; st == DNSSEC_SECURE && rcode == 0 && i < n; i++) {
+        for (int i = 0; proofs && st == DNSSEC_SECURE && rcode == 0 && i < n; i++) {
             uint8_t h[20];
             if (proofs[i].is_nsec3)
                 nsec3_hash_raw(name, proofs[i].nsec3_salt, proofs[i].nsec3_saltlen,
@@ -4862,6 +4862,7 @@ static const char *result_name(const resolve_result_t *r, int i) {
 static void result_add_wire(resolve_result_t *r, const char *name, uint16_t type, uint32_t ttl,
                             const uint8_t *pkt, int plen, int rdoff, int rdlen) {
     uint8_t plain[RESULT_RDATA];
+    plain[0] = 0; /* a failed copy is not read: its length is -1 */
     result_add(r, name, type, ttl, plain,
                plain_rdata(pkt, plen, rdoff, rdlen, type, plain, sizeof(plain)));
 }
