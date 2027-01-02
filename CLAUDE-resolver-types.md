@@ -71,7 +71,7 @@ with its own code and was right. (`CLAUDE-resolver-anchors.md` moved this to `ca
 
 Signature times and denials that do not fit the question: done, `CLAUDE-resolver-validate.md`.
 
-Smaller: `resolverd` does not set AD.
+The AD flag: done, `CLAUDE-resolver-ad.md`.
 
 ## Acceptance
 

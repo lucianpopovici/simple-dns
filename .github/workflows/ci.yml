@@ -764,6 +764,14 @@ jobs:
           sudo apt-get install -y bind9
           make check-resolver-anchors CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
+      - name: Revocation of the old KSK (CLAUDE-ksk-revoke.md)
+        if: ${{ !cancelled() }}
+        run: make check-ksk-revoke CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
+      - name: resolverd, the AD flag and RFC 5011 (CLAUDE-resolver-ad.md)
+        if: ${{ !cancelled() }}
+        run: make check-resolver-ad CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
       - name: The DS of child zones, delegations without one (CLAUDE-ds-parent.md)
         if: ${{ !cancelled() }}
         run: make check-ds-parent CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB

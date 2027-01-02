@@ -2376,12 +2376,203 @@ static void zone_info_put(zone_info_t *z, uint32_t ttl) {
     pthread_mutex_unlock(&g_zones_mutex);
 }
 
+/* =========================================================================
+ * Anchors that follow the KSKs of their zone (RFC 5011)
+ *
+ * With DNSSEC_ANCHOR_FILE set, each anchor that names its zone is the first of
+ * a set. A new KSK that the zone publishes, signed by one that is trusted, is
+ * trusted too after it has been there for 30 days without a break. A KSK that
+ * is published with the REVOKE bit, signed by itself, is never trusted again.
+ * The file holds what was learned; what is configured is not in it.
+ * ======================================================================= */
+#define LEARN_HOLD (30 * 86400) /* RFC 5011 2.4.1 */
+#define LEARN_MAX 256
+#define LEARN_MAX_ZONE 16 /* of them per zone, or one zone could fill the table */
+
+typedef enum { LK_PENDING = 0, LK_VALID, LK_REVOKED } learned_state_t;
+static const char *const k_learned_state[] = {"pending", "valid", "revoked"};
+
+typedef struct {
+    char zone[256];
+    uint8_t hash[32]; /* SHA-256 of the DNSKEY rdata, without the REVOKE bit */
+    learned_state_t state;
+    time_t since; /* when it was first seen, or came into this state */
+} learned_key_t;
+
+static char g_anchor_file[512];
+static learned_key_t g_learned[LEARN_MAX];
+static int g_nlearned;
+static int g_learn; /* the daemon, with a file that can be used: learn, and write it */
+static pthread_mutex_t g_learn_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* Under g_learn_mutex. */
+static learned_key_t *learned_find(const char *zone, const uint8_t hash[32]) {
+    for (int i = 0; i < g_nlearned; i++)
+        if (memcmp(g_learned[i].hash, hash, 32) == 0 && strcasecmp(g_learned[i].zone, zone) == 0)
+            return &g_learned[i];
+    return NULL;
+}
+
 static int anchored(const char *zone, const uint8_t hash[32]) {
+    pthread_mutex_lock(&g_learn_mutex);
+    const learned_key_t *k = learned_find(zone, hash);
+    int learned = k ? (int) k->state : -1;
+    pthread_mutex_unlock(&g_learn_mutex);
+    if (learned == LK_VALID || learned == LK_REVOKED)
+        return learned == LK_VALID;
     for (int i = 0; i < g_trust_anchor_count; i++)
         if (memcmp(hash, g_trust_anchors[i].hash, 32) == 0 &&
             (!g_trust_anchors[i].has_zone || strcasecmp(g_trust_anchors[i].zone, zone) == 0))
             return 1;
     return 0;
+}
+
+static int zone_has_anchor(const char *zone) {
+    for (int i = 0; i < g_trust_anchor_count; i++)
+        if (g_trust_anchors[i].has_zone && strcasecmp(g_trust_anchors[i].zone, zone) == 0)
+            return 1;
+    return 0;
+}
+
+static void anchor_log(const char *zone, const uint8_t hash[32], const char *what) {
+    char hex[65];
+    for (int i = 0; i < 32; i++)
+        snprintf(hex + 2 * i, 3, "%02x", hash[i]);
+    fprintf(stderr, "[dnssec] %s: %s=%s\n", what, *zone ? zone : ".", hex);
+}
+
+/* Read DNSSEC_ANCHOR_FILE. 0, or -1 if it is there and cannot be used. */
+static int learned_load(void) {
+    errno = 0;
+    FILE *f = fopen(g_anchor_file, "re");
+    if (!f)
+        return errno == ENOENT ? 0 : -1;
+    char line[512];
+    int n = 0, ok = 1;
+    while (ok && fgets(line, sizeof(line), f)) {
+        char zone[256], hex[65], state[16];
+        long long since = 0;
+        int end = 0, st = 0;
+        if (line[0] == '#' || line[0] == '\n')
+            continue;
+        ok = sscanf(line, "%255s %64[0-9a-f] %15s %lld %n", zone, hex, state, &since, &end) == 4 &&
+             strlen(hex) == 64 && !line[end] && since > 0 && n < LEARN_MAX;
+        while (ok && st < 3 && strcmp(state, k_learned_state[st]) != 0)
+            st++;
+        ok = ok && st < 3;
+        if (!ok)
+            break;
+        learned_key_t *k = &g_learned[n];
+        safe_strcpy(k->zone, strcmp(zone, ".") == 0 ? "" : zone, sizeof(k->zone));
+        if (!zone_has_anchor(k->zone))
+            continue; /* not configured any more */
+        hex_dec(hex, k->hash, 32);
+        k->state = (learned_state_t) st;
+        k->since = (time_t) since;
+        n++;
+    }
+    errno = ferror(f) ? EIO : 0;
+    ok = ok && !errno;
+    fclose(f);
+    g_nlearned = ok ? n : 0;
+    return ok ? 0 : -1;
+}
+
+/* Under g_learn_mutex. All of the file or nothing: a new one is put in its place. */
+static int learned_save(void) {
+    char tmp[sizeof(g_anchor_file) + 8];
+    snprintf(tmp, sizeof(tmp), "%s.new", g_anchor_file);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    FILE *f = fd >= 0 ? fdopen(fd, "w") : NULL;
+    if (!f) {
+        if (fd >= 0)
+            close(fd);
+        return -1;
+    }
+    fputs("# KSKs that resolverd has learned (RFC 5011). Change it only while resolverd is\n"
+          "# stopped. zone, SHA-256 of the DNSKEY, state, since (Unix time)\n",
+          f);
+    for (int i = 0; i < g_nlearned; i++) {
+        const learned_key_t *k = &g_learned[i];
+        fprintf(f, "%s ", *k->zone ? k->zone : ".");
+        for (int j = 0; j < 32; j++)
+            fprintf(f, "%02x", k->hash[j]);
+        fprintf(f, " %s %lld\n", k_learned_state[k->state], (long long) k->since);
+    }
+    int ok = fflush(f) == 0 && !ferror(f) && fsync(fd) == 0;
+    ok = fclose(f) == 0 && ok;
+    return ok && rename(tmp, g_anchor_file) == 0 ? 0 : -1;
+}
+
+typedef struct {
+    uint8_t hash[32]; /* without the REVOKE bit */
+    int revoked;      /* has it, and has signed the set itself */
+    int good;         /* a KSK that can be learned */
+} seen_ksk_t;
+
+/* One DNSKEY set of `zone` with a good signature (RFC 5011 4). `set_ok`: by a trusted key. If
+ * not, only revocations count, which the key signs itself. */
+static void learn_from(const char *zone, const seen_ksk_t *seen, int nseen, int set_ok,
+                       uint32_t ttl, time_t now) {
+    int changed = 0, in_zone = 0;
+    /* whether a key was trusted is asked before the lock is taken */
+    int trusted[ZONE_KEYS_MAX] = {0};
+    nseen = nseen < ZONE_KEYS_MAX ? nseen : ZONE_KEYS_MAX;
+    for (int i = 0; i < nseen; i++)
+        trusted[i] = anchored(zone, seen[i].hash);
+    pthread_mutex_lock(&g_learn_mutex);
+    for (int i = 0; i < g_nlearned; i++)
+        in_zone += strcasecmp(g_learned[i].zone, zone) == 0;
+    /* a key that waits has to be there all the time */
+    for (int i = 0; set_ok && i < g_nlearned; i++) {
+        learned_key_t *k = &g_learned[i];
+        int there = 0;
+        if (k->state != LK_PENDING || strcasecmp(k->zone, zone) != 0)
+            continue;
+        for (int j = 0; j < nseen && !there; j++)
+            there = seen[j].good && memcmp(seen[j].hash, k->hash, 32) == 0;
+        if (there)
+            continue;
+        anchor_log(zone, k->hash, "a new KSK is gone again, before it was trusted");
+        *k = g_learned[--g_nlearned];
+        in_zone--;
+        i--;
+        changed = 1;
+    }
+    for (int i = 0; i < nseen; i++) {
+        learned_key_t *k = learned_find(zone, seen[i].hash);
+        int revoke = seen[i].revoked && (trusted[i] || k) && !(k && k->state == LK_REVOKED);
+        if (!revoke && (!set_ok || !seen[i].good || trusted[i] || (k && k->state != LK_PENDING)))
+            continue;
+        if (!k) {
+            if (g_nlearned >= LEARN_MAX || (!revoke && in_zone >= LEARN_MAX_ZONE))
+                continue;
+            k = &g_learned[g_nlearned++];
+            memset(k, 0, sizeof(*k));
+            safe_strcpy(k->zone, zone, sizeof(k->zone));
+            memcpy(k->hash, seen[i].hash, 32);
+            k->state = LK_PENDING;
+            k->since = now;
+            in_zone++;
+            changed = 1;
+            if (!revoke)
+                anchor_log(zone, k->hash, "a new KSK, trusted in 30 days if it stays");
+        }
+        if (revoke) {
+            k->state = LK_REVOKED;
+            k->since = now;
+            changed = 1;
+            anchor_log(zone, k->hash, "a KSK is REVOKED by its owner, and not trusted any more");
+        } else if (now - k->since >= (time_t) (ttl > LEARN_HOLD ? ttl : LEARN_HOLD)) {
+            k->state = LK_VALID;
+            k->since = now;
+            changed = 1;
+            anchor_log(zone, k->hash, "the new KSK is trusted now. Add it to DNSSEC_TRUST_ANCHORS");
+        }
+    }
+    if (changed && learned_save() < 0)
+        fprintf(stderr, "[dnssec] cannot write %s: %s\n", g_anchor_file, strerror(errno));
+    pthread_mutex_unlock(&g_learn_mutex);
 }
 
 /* Does the DS fit the key (RFC 4034 5.1.4)? */
@@ -2401,6 +2592,20 @@ static int ds_fits(const uint8_t *ds, int dslen, const char *zone, const uint8_t
 
 static int alg_known(int alg) {
     return alg == 13 || alg == 15;
+}
+
+/* Is signature j over the DNSKEY set `g` of `zone` made by `key`? 0 if it is and is valid now, the
+ * RFC 8914 code if only its time is wrong, -1 if not. */
+static int sig_of_keys(const char *zone, const uint8_t *resp, int rlen, const int *offs,
+                       const rrset_t *g, int j, const uint8_t *key, int kl, uint32_t now) {
+    const uint8_t *sig = g->sigs[j];
+    char signer[256];
+    if (sig[2] != key[3] || get16(sig, 16) != dnskey_keytag(key, kl) ||
+        name_from_wire(sig, g->siglens[j], 18, signer, sizeof(signer)) < 0 ||
+        strcasecmp(signer, zone) != 0 ||
+        dnssec_verify_rrset(resp, rlen, offs, g->n, sig, g->siglens[j], key, kl) != 1)
+        return -1;
+    return sig_time_bad(sig, now);
 }
 
 /* Fetch the DNSKEYs of z->name. They are good if one that an anchor or a DS (in `dsresp`, the
@@ -2423,6 +2628,27 @@ static void zone_fetch_keys(zone_info_t *z, const uint8_t *dsresp, const rrset_t
     }
     int good = 0, only_unknown = 0;
     uint32_t now = (uint32_t) time(NULL);
+    seen_ksk_t seen[ZONE_KEYS_MAX];
+    int nseen = 0, learn = !dss && g_learn;
+    uint32_t good_ttl = 0;
+    for (int i = 0; learn && g && i < g->n && nseen < ZONE_KEYS_MAX; i++) {
+        char nm[256];
+        int a = name_from_wire(resp, rlen, offs[i], nm, sizeof(nm));
+        uint8_t key[512];
+        int kl = get16(resp, a + 8);
+        if (kl < 5 || kl > (int) sizeof(key) || !(resp[a + 10] & 1) || !(resp[a + 11] & 1))
+            continue; /* not a KSK */
+        memcpy(key, resp + a + 10, (size_t) kl);
+        seen_ksk_t *k = &seen[nseen++];
+        k->good = !(key[1] & 0x80) && alg_known(key[3]);
+        k->revoked = 0;
+        for (int j = 0; (key[1] & 0x80) && j < g->nsigs && !k->revoked; j++)
+            k->revoked = sig_of_keys(z->name, resp, rlen, offs, g, j, key, kl, now) == 0;
+        key[1] &= 0x7F;
+        sha256_buf(key, kl, k->hash);
+    }
+    if (nseen > 0) /* first of all, so that a revoked key does not vouch for this set */
+        learn_from(z->name, seen, nseen, 0, 0, (time_t) now);
     for (int i = 0; g && i < g->n; i++) {
         char nm[256];
         int a = name_from_wire(resp, rlen, offs[i], nm, sizeof(nm));
@@ -2441,24 +2667,21 @@ static void zone_fetch_keys(zone_info_t *z, const uint8_t *dsresp, const rrset_t
             only_unknown = 1;
         for (int j = 0; vouched && j < g->nsigs && !good; j++) {
             const uint8_t *sig = g->sigs[j];
-            char signer[256];
-            if (sig[2] != key[3] || get16(sig, 16) != dnskey_keytag(key, kl) ||
-                name_from_wire(sig, g->siglens[j], 18, signer, sizeof(signer)) < 0 ||
-                strcasecmp(signer, z->name) != 0 ||
-                dnssec_verify_rrset(resp, rlen, offs, g->n, sig, g->siglens[j], key, kl) != 1)
-                continue;
-            int bad = sig_time_bad(sig, now);
-            if (bad) {
+            int bad = sig_of_keys(z->name, resp, rlen, offs, g, j, key, kl, now);
+            if (bad > 0)
                 t_bogus_ede = bad;
+            if (bad)
                 continue;
-            }
             int32_t left = (int32_t) (get32(sig, 8) - now);
             uint32_t keep = left > 0 ? (uint32_t) left : 0;
             keep = get32(sig, 4) < keep ? get32(sig, 4) : keep;
             *ttl_cap = keep < *ttl_cap ? keep : *ttl_cap;
+            good_ttl = get32(sig, 4);
             good = 1;
         }
     }
+    if (good && learn)
+        learn_from(z->name, seen, nseen, 1, good_ttl, (time_t) now);
     for (int i = 0; good && i < g->n && z->nkeys < ZONE_KEYS_MAX; i++) {
         char nm[256];
         int a = name_from_wire(resp, rlen, offs[i], nm, sizeof(nm));
@@ -2590,6 +2813,75 @@ static zone_state_t zone_status(const char *name, zone_info_t *z) {
             *z = next;
     }
     return z->state;
+}
+
+/* RFC 5011 2.3: how long until the keys of a zone are asked for again, from the TTL and the
+ * rest of the signature's life, whichever is shorter; or after a failure. */
+static long learn_interval(int ok, uint32_t cap) {
+    long t = ok ? (long) cap / 2 : (long) cap / 10, max = ok ? 15 * 86400 : 86400;
+    return t < 3600 ? 3600 : t > max ? max : t;
+}
+
+static void *learn_worker(void *arg) {
+    (void) arg;
+    static time_t next[MAX_TRUST_ANCHORS];
+    static uint32_t cap[MAX_TRUST_ANCHORS];
+    for (;;) {
+        for (int i = 0; i < g_trust_anchor_count; i++) {
+            int first = g_trust_anchors[i].has_zone && time(NULL) >= next[i];
+            for (int j = 0; j < i && first; j++) /* a zone with several anchors: once */
+                first = !g_trust_anchors[j].has_zone ||
+                        strcasecmp(g_trust_anchors[j].zone, g_trust_anchors[i].zone) != 0;
+            if (!first)
+                continue;
+            zone_info_t z;
+            memset(&z, 0, sizeof(z));
+            safe_strcpy(z.name, g_trust_anchors[i].zone, sizeof(z.name));
+            uint32_t c = UINT32_MAX;
+            zone_fetch_keys(&z, NULL, NULL, NULL, &c);
+            int ok = z.state == ZS_SIGNED;
+            if (ok) {
+                cap[i] = c;
+                zone_info_put(&z, c); /* without a key that is revoked now */
+            } else {
+                fprintf(stderr, "[dnssec] no good DNSKEYs for the anchor of %s\n",
+                        *z.name ? z.name : ".");
+            }
+            next[i] = time(NULL) + learn_interval(ok, cap[i]);
+        }
+        sleep(60);
+    }
+    return NULL;
+}
+
+/* Read what was learned. `daemon`: also go on learning. */
+static void learn_start(int daemon) {
+    if (!g_anchor_file[0] || g_zone_anchor_count == 0)
+        return;
+    if (learned_load() < 0) {
+        fprintf(stderr,
+                "[dnssec] %s cannot be read (%s): only the configured anchors count, and no "
+                "new KSK is learned\n",
+                g_anchor_file, errno ? strerror(errno) : "a line is not as it should be");
+        return;
+    }
+    if (!daemon)
+        return;
+    pthread_mutex_lock(&g_learn_mutex);
+    int ok = learned_save() == 0; /* find out now, and not in 30 days */
+    pthread_mutex_unlock(&g_learn_mutex);
+    if (!ok) {
+        fprintf(stderr, "[dnssec] cannot write %s (%s): no new KSK is learned\n", g_anchor_file,
+                strerror(errno));
+        return;
+    }
+    g_learn = 1;
+    pthread_t tid;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_create(&tid, &attr, learn_worker, NULL);
+    pthread_attr_destroy(&attr);
 }
 
 static int dnskey_is_trusted(const char *zone, const uint8_t *dkrd, int dklen) {
@@ -4333,6 +4625,31 @@ static int cache_flush(const char *qname, uint16_t qtype) {
  *   <nrr>|<rcode>|<negative>|<neg_ttl>|<inserted_at>|
  *   <type>:<ttl_orig>:<rdlen>:<rdata_hex>:<owner_hex>|...
  * ======================================================================= */
+static char g_anchors_mark[17];
+static pthread_once_t g_anchors_mark_once = PTHREAD_ONCE_INIT;
+static void anchors_mark_make(void) {
+    uint8_t all[32] = {0}, one[32 + 256 + 1];
+    for (int i = 0; i < g_trust_anchor_count; i++) { /* in any order */
+        int zl = (int) strlen(g_trust_anchors[i].zone);
+        memcpy(one, g_trust_anchors[i].hash, 32);
+        one[32] = (uint8_t) g_trust_anchors[i].has_zone;
+        memcpy(one + 33, g_trust_anchors[i].zone, (size_t) zl);
+        uint8_t h[32];
+        sha256_buf(one, 33 + zl, h);
+        for (int j = 0; j < 32; j++)
+            all[j] ^= h[j];
+    }
+    for (int i = 0; i < 8; i++)
+        snprintf(g_anchors_mark + 2 * i, 3, "%02x", all[i]);
+}
+
+/* The configured anchors, as a mark for what was validated with them: a stored record that was
+ * validated with others, or not at all, is looked up again. */
+static const char *anchors_mark(void) {
+    pthread_once(&g_anchors_mark_once, anchors_mark_make);
+    return g_anchors_mark;
+}
+
 static void cache_store_persist(const cache_entry_t *e) {
     if (g_cfg.cache_backend == CACHE_BACKEND_NONE)
         return;
@@ -4375,7 +4692,7 @@ static void cache_store_persist(const cache_entry_t *e) {
         vkw_enqueue(vk_key, NULL, 0);
         return;
     }
-    buf[pos] = 0;
+    snprintf(buf + pos, RESP_BUF - pos, "v%d:%s", e->dnssec_status, anchors_mark());
     vkw_enqueue(vk_key, buf, max_ttl); /* async SET — off the resolve path */
 }
 
@@ -4476,6 +4793,15 @@ static cache_entry_t *cache_load_persist(const char *qname, uint16_t qtype, int 
                 e->rrs[i].name = strdup(name);
             }
         }
+    }
+    /* Releases before 2027 do not write how it was validated. */
+    tok = strtok_r(NULL, "|", &sp4);
+    if (tok && tok[0] == 'v' && tok[1] >= '0' && tok[1] <= '2' && tok[2] == ':' &&
+        strcmp(tok + 3, anchors_mark()) == 0) {
+        e->dnssec_status = tok[1] - '0';
+    } else if (g_cfg.dnssec_enabled && g_trust_anchor_count > 0) {
+        cache_entry_free(e);
+        return NULL;
     }
     /* Rebuild TTL against current time. Must run AFTER e->rrs is populated: the
      * positive-entry path of entry_remaining_ttl() reads each RR's
@@ -4807,6 +5133,7 @@ typedef struct {
     int rcode;
     int ancount;
     int dnssec_status; /* 0=unchecked 1=secure 2=insecure 3=bogus */
+    int no_ad;         /* not to be called authentic: stale, incomplete or made here */
     int cut;           /* there was no room for all: it must not be sent as the answer */
     int rdata_used;
     int nnames;
@@ -4892,6 +5219,7 @@ static int serve_cached_entry(cache_entry_t *ce, const char *qname, resolve_resu
     if (ce->served_stale) {
         prefetch_async(qname, ce->qtype);
         result->from_cache = 2;
+        result->no_ad = 1;
         STAT_INC(g_stat_stale);
     } else if (!ce->negative && ce->prefetch_ttl > 0 &&
                result->cache_ttl_remaining <= ce->prefetch_ttl) {
@@ -4947,6 +5275,7 @@ static int follow_chain(const char *qname, uint16_t qtype, resolve_result_t *res
         inside = 1;
         int rc = dns_resolve_core(cur, qtype, &sub);
         inside = 0;
+        result->no_ad |= rc < 0 || sub.no_ad;
         if (rc < 0)
             return rc == -2 ? -2 : 0;
         if (result->dnssec_status == (int) DNSSEC_SECURE)
@@ -4959,6 +5288,7 @@ static int follow_chain(const char *qname, uint16_t qtype, resolve_result_t *res
         if (sub.rcode != 0 || sub.ancount == 0)
             return sub.rcode;
     }
+    result->no_ad = 1; /* the chain goes on */
     return 0;
 }
 
@@ -5155,6 +5485,7 @@ static int dns64_excluded(const char *qname) {
 static __thread const pol_filter_t *t_pol_filter;
 
 static void dns64_synthesize_from_a(const resolve_result_t *a_result, resolve_result_t *result) {
+    result->no_ad = 1;
     for (int i = 0; i < a_result->ancount; i++) {
         const uint8_t *rd = a_result->rdata + a_result->rdata_off[i];
         if (a_result->answer_types[i] == DNS_TYPE_CNAME) {
@@ -5316,6 +5647,24 @@ static int policy_response(const uint8_t *pkt, int plen, int is_tcp, uint8_t *re
  * place. Returns the response length, or -1 if the query is malformed
  * enough that nothing should be sent back at all.
  */
+/* May the answer be called authentic (RFC 4035 3.2.3)? All of it is validated, and nobody has
+ * changed it here. */
+static int result_authentic(const resolve_result_t *r) {
+    if (r->dnssec_status != (int) DNSSEC_SECURE || r->no_ad)
+        return 0;
+    /* DNSKEYs without a signature are let through beside an answer, as key material */
+    for (int i = 0; i < r->ancount; i++) {
+        int sig = r->answer_types[i] != DNS_TYPE_DNSKEY;
+        for (int j = 0; j < r->ancount && !sig; j++)
+            sig = r->answer_types[j] == DNS_TYPE_RRSIG && r->rdata_len[j] > 2 &&
+                  get16(r->rdata, r->rdata_off[j]) == DNS_TYPE_DNSKEY &&
+                  strcasecmp(result_name(r, i), result_name(r, j)) == 0;
+        if (!sig)
+            return 0;
+    }
+    return 1;
+}
+
 static int build_dns_response(const uint8_t *pkt, int plen, int is_tcp, const client_addr_t *client,
                               int relayed, const uint8_t *token, uint8_t *resp, int cap) {
     if (plen < 12)
@@ -5334,7 +5683,7 @@ static int build_dns_response(const uint8_t *pkt, int plen, int is_tcp, const cl
     memset(resp, 0, 12);
     dns_hdr_t *rh = (dns_hdr_t *) resp;
     rh->id = qh->id;
-    uint16_t flags = DNS_QR | DNS_RA | (ntohs(qh->flags) & DNS_RD);
+    uint16_t flags = DNS_QR | DNS_RA | (ntohs(qh->flags) & (DNS_RD | DNS_CD));
     rh->qdcount = htons(1);
     int off = 12;
     int qsec = after - 12 + 4;
@@ -5443,6 +5792,7 @@ static int build_dns_response(const uint8_t *pkt, int plen, int is_tcp, const cl
     rh->ancount = htons((uint16_t) ancount);
     /* Policy acts on the resolved answer; the cache stays unfiltered. CNAME
      * targets can still stop the query here. */
+    int whole = off; /* as it was validated */
     if (pol && pol_live_wants_answer(&pd)) {
         if (pol_live_answer(&pd, resp, &off, cap) != 0) {
             pd.not_ready = 1; /* cannot be filtered, so must not be sent */
@@ -5469,6 +5819,10 @@ static int build_dns_response(const uint8_t *pkt, int plen, int is_tcp, const cl
         rh->ancount = 0;
         off = qend;
     }
+    /* RFC 6840 5.8: for a client that set DO or AD. */
+    if (rc >= 0 && off == whole && !(ntohs(rh->flags) & DNS_TC) && fits &&
+        (req_ei.do_bit || (ntohs(qh->flags) & DNS_AD)) && result_authentic(&result))
+        rh->flags = htons(ntohs(rh->flags) | DNS_AD);
     if (req_ei.present) {
         int ede_code = -1;
         const char *ede_text = NULL;
@@ -5978,6 +6332,7 @@ static void *proxy_run(void *arg) {
      * filesystem and the syscall filter (CSA-SBX-001). */
     vkw_start();
     prefetch_start();
+    learn_start(1);
     udp_workers_start(g_cfg.udp_workers);
 
     struct pollfd fds[LISTENERS_MAX];
@@ -6207,6 +6562,7 @@ static void config_load_env(void) {
             ta_tok = strtok_r(NULL, ",", &sp8);
         }
     }
+    safe_strcpy(g_anchor_file, getenv_or("DNSSEC_ANCHOR_FILE", ""), sizeof(g_anchor_file));
     /* Load persisted routes from Valkey: domain_route:<suffix> → host:port:proto */
     /* (called after vk is connected — deferred to first use in dns_resolve) */
     /* Try Valkey if reachable */
@@ -6543,6 +6899,8 @@ static void usage(const char *prog) {
         "  --search <domain>          Append search domain   [SEARCH_DOMAINS]\n"
         "  --trust-anchor [<zone>=]<hex>  SHA-256 of trusted DNSKEY RDATA; with the zone, answers\n"
         "                             in it must be signed [DNSSEC_TRUST_ANCHORS]\n"
+        "                             DNSSEC_ANCHOR_FILE=<path>: learn new KSKs of these zones\n"
+        "                             (RFC 5011), and keep them there\n"
         "  --doh-path <path>          DoH URL path         [DOH_PATH=/dns-query]\n"
         "  --doh-port <port>          DoH server port      [DOH_PORT=443]\n"
         "  --server /suffix/host:port[:proto]  Route suffix to upstream (dnsmasq syntax)\n"
@@ -6609,6 +6967,8 @@ static void apply_sandbox(void) {
          * re-validate with seccomp_mode=audit before trusting enforce. */
         sb.extra_syscall_groups |= SANDBOX_SYS_FILEWRITE;
     }
+    if (g_anchor_file[0]) /* the file of learned KSKs: open, fsync and rename */
+        sb.extra_syscall_groups |= SANDBOX_SYS_FILEWRITE;
     sb.log = resolverd_log;
     sb.tag = "resolverd";
     sandbox_apply(&sb);
@@ -6818,6 +7178,7 @@ int main(int argc, char **argv) {
     }
     if (query_name[0]) {
         /* One-shot query */
+        learn_start(0);
         vkw_start();      /* async Valkey cache writer */
         prefetch_start(); /* single prefetch worker */
         uint16_t qtype = query_type_s[0] ? str2type(query_type_s) : DNS_TYPE_A;

@@ -77,6 +77,7 @@
 #define DNS_RD 0x0100
 #define DNS_RA 0x0080 /* Recursion Available */
 #define DNS_AD 0x0020 /* RFC 4035 §3.1.6 — Authenticated Data */
+#define DNS_CD 0x0010 /* RFC 4035 §3.2.2 — Checking Disabled */
 #define DNS_RCODE_MASK 0x000F
 #define DNS_OPCODE_QUERY 0x0000
 #define DNS_OPCODE_NOTIFY 0x2000
@@ -960,7 +961,7 @@ int schema_version_check(const char *stored);
 
 /* ── Which DNSSEC keys a server uses for a zone ───────────────────────────── */
 
-#define KEYSET_MAX 8 /* two algorithms, KSK and ZSK, current and next */
+#define KEYSET_MAX 10 /* two algorithms: KSK and ZSK, current and next, and a revoked KSK */
 typedef struct {
     int nkey, nsig;
     int len[KEYSET_MAX];

@@ -346,6 +346,10 @@
  *                              before the first, and the KSK's "replace".
  *   dnssec:<zone>:ksk_next / :ksk_ed25519_next
  *                              Incoming KSK set, present only during a rollover
+ *   dnssec:<zone>:ksk_revoked / :ksk_ed25519_revoked
+ *                              The KSK set before, published with the REVOKE bit (RFC 5011)
+ *   dnssec:<zone>:ksk_revoke   Epoch since when
+ *   config:[zone:<zone>:]ksk_revoke_hold         For how long (s, default 2592000); 0 = not
  *   dnssec:<zone>:ksk_rollover_seen              Last manual-trigger value acted on (edge-trigger)
  *   config:[zone:<zone>:]ksk_validity            KSK lifetime (s); 0/unset = no auto-roll
  *   config:[zone:<zone>:]ksk_publish_hold        Double-phase hold, at least (s, default 3600)
@@ -535,6 +539,10 @@ typedef struct {
     int ksk_roll_phase;    /* KROLL_NONE / KROLL_DOUBLE / KROLL_RETIRE */
     time_t ksk_roll_since; /* epoch the current KSK phase was entered */
     time_t ksk_created;    /* epoch the current KSK set was created */
+    /* The KSK set of before the last rollover, revoked (RFC 5011): see revoked_on(). */
+    EVP_PKEY *ksk_rev, *ksk_ed_rev;
+    uint16_t ksk_rev_tag, ksk_ed_rev_tag; /* without the REVOKE bit */
+    time_t ksk_rev_since;
     /* A KSK in an HSM (CLAUDE-ksk-hsm.md): ksk / ksk_ed, or the next ones, are only public
      * keys. Their signatures over the sets published in this state are the ones stored. */
     int ksk_hsm, ksk_next_hsm;
@@ -5017,6 +5025,8 @@ static void zone_keys_free(zone_keys_t *k) {
     EVP_PKEY_free(k->zsk_ed_next);
     EVP_PKEY_free(k->ksk_next);
     EVP_PKEY_free(k->ksk_ed_next);
+    EVP_PKEY_free(k->ksk_rev);
+    EVP_PKEY_free(k->ksk_ed_rev);
     free(k);
 }
 
@@ -5466,6 +5476,35 @@ static int hsm_sigs(const char *zone, const zone_keys_t *k, int rp, int kp, hsig
 
 static void hsm_ask(const char *zone, const zone_keys_t *k);
 
+/* Is the revoked KSK set published? Not beside a KSK in an HSM: that has signed the DNSKEY set
+ * without it. */
+static int revoked_on(const zone_keys_t *k) {
+    return (k->ksk_rev || k->ksk_ed_rev) && !k->ksk_hsm && !k->ksk_next_hsm;
+}
+
+static const char *const k_revoked_name[2] = {"ksk_revoked", "ksk_ed25519_revoked"};
+
+/* Load the revoked KSK set, if there is one. One that cannot be used is left out: no name
+ * depends on it. */
+static int zone_revoked_load(const zone_entry_t *z, zone_keys_t *k) {
+    char key[360], v[64] = "";
+    snprintf(key, sizeof(key), "dnssec:%.255s:ksk_revoke", z->name);
+    int got = vk_get3(key, v, sizeof(v));
+    if (got < 0)
+        return KEY_UNKNOWN;
+    if (got == 0 || !v[0])
+        return KEY_OK;
+    k->ksk_rev_since = (time_t) atoll(v);
+    for (int i = 0; i < 2; i++) {
+        snprintf(key, sizeof(key), "dnssec:%.255s:%s", z->name, k_revoked_name[i]);
+        if (dnssec_load_existing(key, i ? &k->ksk_ed_rev : &k->ksk_rev,
+                                 i ? &k->ksk_ed_rev_tag : &k->ksk_rev_tag,
+                                 i ? DNS_ALG_ED25519 : DNS_ALG_ECDSAP256SHA256, 1) == KEY_UNKNOWN)
+            return KEY_UNKNOWN;
+    }
+    return KEY_OK;
+}
+
 /* Read a zone's complete key state from Valkey into k. The primary zone
  * (== g_zone_name) falls back to the legacy un-prefixed dnssec:* keys so an
  * existing single-zone deployment keeps its established DS/keytags. */
@@ -5519,7 +5558,8 @@ static int zone_keys_load(const zone_entry_t *z, zone_keys_t *k, int in_use) {
         (rc = zone_created_load(z, "ksk_created", &k->ksk_created)) < 0 ||
         (rc = zone_roll_load(z, 1, &k->ksk_roll_phase, &k->ksk_prep, &k->ksk_next_hsm,
                              &k->ksk_roll_since, &k->ksk_next, &k->ksk_next_tag, &k->ksk_ed_next,
-                             &k->ksk_ed_next_tag)) < 0)
+                             &k->ksk_ed_next_tag)) < 0 ||
+        (rc = zone_revoked_load(z, k)) < 0)
         return rc;
     if ((rc = hsm_sigs(z->name, k, k->roll_phase, k->ksk_roll_phase, k->hsig, &k->hsig_expiry)) ==
         1)
@@ -5545,9 +5585,10 @@ static int zone_keys_same(const zone_keys_t *a, const zone_keys_t *b) {
            a->roll_phase == b->roll_phase && a->roll_since == b->roll_since &&
            a->ksk_roll_phase == b->ksk_roll_phase && a->ksk_roll_since == b->ksk_roll_since &&
            a->zsk_created == b->zsk_created && a->ksk_created == b->ksk_created &&
-           a->ksk_hsm == b->ksk_hsm && a->ksk_next_hsm == b->ksk_next_hsm &&
-           a->zsk_prep == b->zsk_prep && a->ksk_prep == b->ksk_prep &&
-           memcmp(a->hsig, b->hsig, sizeof(a->hsig)) == 0;
+           same_key(a->ksk_rev, b->ksk_rev) && same_key(a->ksk_ed_rev, b->ksk_ed_rev) &&
+           a->ksk_rev_since == b->ksk_rev_since && a->ksk_hsm == b->ksk_hsm &&
+           a->ksk_next_hsm == b->ksk_next_hsm && a->zsk_prep == b->zsk_prep &&
+           a->ksk_prep == b->ksk_prep && memcmp(a->hsig, b->hsig, sizeof(a->hsig)) == 0;
 }
 
 /* Load a zone's keys (boot, a new zone, a dnssec:<zone>:* event, a rollover step)
@@ -5890,10 +5931,14 @@ static void rollover_finish(zone_entry_t *z) {
  * retire:  same double-signed DNSKEY, but CDS/CDNSKEY now advertises {new} only,
  *          telling the parent to drop DS(old). Lasts ksk_commit_hold at least, and
  *          until the parent has done so and DS(old) has expired from caches.
- * finish:  promote new KSK -> current, drop the old one; rollover over.
+ * finish:  promote new KSK -> current; rollover over. The old one stays in DNSKEY with the
+ *          REVOKE bit for ksk_revoke_hold, and signs it, so that resolvers that follow RFC
+ *          5011 stop trusting it. That is not a phase: other rollovers can run meanwhile.
  * Both KSKs sign the DNSKEY RRset throughout, so whichever DS the parent serves
  * (old, new, or both) always points at a KSK that signed it — no validation gap.
  * ======================================================================= */
+
+#define REVOKE_HOLD (30L * 86400) /* such a resolver asks every 15 days at least */
 
 /* Begin a KSK rollover: generate + store the incoming KSK set, enter `double`. */
 static void ksk_rollover_start(zone_entry_t *z) {
@@ -5990,7 +6035,67 @@ static void ksk_rollover_to(zone_entry_t *z, const char *phase) {
             strcmp(phase, "retire") == 0 ? "{new} only (parent drops old)" : "{old, new}");
 }
 
-/* retire -> done: promote the new KSK to current, drop the old one. */
+/* The current KSKs of `z`, as they are to be stored under their names as revoked ones. 0 = they
+ * are not to be revoked, or cannot be. */
+static int revoked_prepare(const zone_entry_t *z, char key[2][360], char pem[2][MAX_PEM]) {
+    zone_keys_t *zk = zone_keys_get((zone_entry_t *) z);
+    int hsm = zk->ksk_hsm || zk->ksk_next_hsm, again = zk->ksk_rev || zk->ksk_ed_rev;
+    zone_keys_put(zk);
+    if (roll_cfg(z->name, "ksk_revoke_hold", REVOKE_HOLD) <= 0)
+        return 0;
+    if (hsm) {
+        dns_log(LOG_NOTICE, "[Rollover] %s: the old KSK is not revoked, as one is in an HSM\n",
+                z->name);
+        return 0;
+    }
+    for (int i = 0; i < 2; i++) {
+        char from[360];
+        int sealed = 0;
+        snprintf(from, sizeof(from), "dnssec:%.255s:%s", z->name, i ? "ksk_ed25519" : "ksk");
+        snprintf(key[i], 360, "dnssec:%.255s:%s", z->name, k_revoked_name[i]);
+        if (vk_read_secret(from, pem[i], MAX_PEM, &sealed) != 1 ||
+            secret_to_store(key[i], pem[i], MAX_PEM, sealed) != SEC_READ_OK) {
+            dns_log(LOG_ERR, "[Rollover] %s: the old KSK cannot be read: it is not revoked\n",
+                    z->name);
+            return 0;
+        }
+    }
+    if (again)
+        dns_log(LOG_WARNING,
+                "[Rollover] %s: the KSK revoked before this one goes now, before its time\n",
+                z->name);
+    return 1;
+}
+
+/* The revoked KSKs have been there for long enough: delete them. */
+static void revoked_finish(zone_entry_t *z) {
+    static const char *const gone[3] = {"ksk_revoked", "ksk_ed25519_revoked", "ksk_revoke"};
+    char k[360];
+    vkc_reply_t out[4];
+    vkc_txn_t t;
+    pthread_mutex_lock(&g_vk_mutex);
+    int ok = valkey_ensure(&vk) >= 0;
+    if (ok) {
+        vkc_txn_begin(&t, &vk);
+        for (int i = 0; i < 3; i++) {
+            snprintf(k, sizeof(k), "dnssec:%.255s:%s", z->name, gone[i]);
+            vkc_txn_queue(&t, 2, "DEL", k);
+        }
+        serial_bump_txn_queue(&t, z);
+        ok = vkc_txn_commit(&t, out) == 4;
+    }
+    pthread_mutex_unlock(&g_vk_mutex);
+    if (!ok) {
+        dns_log(LOG_ERR, "[Rollover] %s: cannot delete the revoked KSK, will retry\n", z->name);
+        return;
+    }
+    zone_dnssec_reload(z);
+    serial_bump_txn_apply(z, &out[3]);
+    notify_send();
+    dns_log(LOG_NOTICE, "[Rollover] %s: the revoked KSK is deleted\n", z->name);
+}
+
+/* retire -> done: promote the new KSK to current, and revoke the old one. */
 static void ksk_rollover_finish(zone_entry_t *z) {
     /* a KSK in an HSM is stored as ksk_pub, another as ksk */
     static const char *const pem_name[2] = {"ksk", "ksk_ed25519"};
@@ -6022,12 +6127,14 @@ static void ksk_rollover_finish(zone_entry_t *z) {
                 z->name);
         return;
     }
-    char now_s[32], k[360];
+    char now_s[32], k[360], rkey[2][360], rpem[2][MAX_PEM] = {"", ""};
+    int revoke = revoked_prepare(z, rkey, rpem);
     snprintf(now_s, sizeof(now_s), "%lld", (long long) time(NULL));
     pthread_mutex_lock(&g_vk_mutex);
     if (valkey_ensure(&vk) < 0) {
         pthread_mutex_unlock(&g_vk_mutex);
         OPENSSL_cleanse(pem, sizeof(pem));
+        OPENSSL_cleanse(rpem, sizeof(rpem));
         dns_log(LOG_ERR, "[Rollover] %s: Valkey unreachable — KSK not finished\n", z->name);
         return;
     }
@@ -6055,14 +6162,23 @@ static void ksk_rollover_finish(zone_entry_t *z) {
         vkc_txn_queue(&t, 3, "SET", k, "hsm");
         n++;
     }
+    for (int i = 0; i < 3; i++, n++) {
+        snprintf(k, sizeof(k), "dnssec:%.255s:%s", z->name,
+                 i < 2 ? k_revoked_name[i] : "ksk_revoke");
+        if (revoke)
+            vkc_txn_queue(&t, 3, "SET", k, i < 2 ? rpem[i] : now_s);
+        else
+            vkc_txn_queue(&t, 2, "DEL", k);
+    }
     snprintf(k, sizeof(k), "dnssec:%.255s:ksk_created", z->name);
     vkc_txn_queue(&t, 3, "SET", k, now_s);
     serial_bump_txn_queue(&t, z);
     n += 2;
-    vkc_reply_t out[14];
+    vkc_reply_t out[17];
     int ok = vkc_txn_commit(&t, out) == n;
     pthread_mutex_unlock(&g_vk_mutex);
     OPENSSL_cleanse(pem, sizeof(pem));
+    OPENSSL_cleanse(rpem, sizeof(rpem));
     if (!ok) {
         dns_log(LOG_ERR, "[Rollover] %s: KSK finish transaction failed\n", z->name);
         return;
@@ -6072,7 +6188,10 @@ static void ksk_rollover_finish(zone_entry_t *z) {
     notify_send();
     zone_keys_t *tk = zone_keys_get(z);
     dns_log(LOG_NOTICE, "[Rollover] %s: KSK complete — active KSK tags %u/%u%s\n", z->name,
-            tk->ksk_tag, tk->ksk_ed_tag, hsm ? ", in an HSM" : "");
+            tk->ksk_tag, tk->ksk_ed_tag,
+            hsm              ? ", in an HSM"
+            : revoked_on(tk) ? "; the old ones are published as revoked"
+                             : "");
     if (!hsm)
         hsm_ask(z->name, tk); /* nothing now: drops what is left of an HSM before */
     zone_keys_put(tk);
@@ -6205,7 +6324,7 @@ static void hsm_check_expiry(zone_entry_t *z, const zone_keys_t *k) {
 /* The keys that this server publishes for a zone, and those that sign its records. */
 static void own_keyset(const zone_keys_t *k, dns_keyset_t *ks) {
     int commit = k->roll_phase == ROLL_COMMIT, roll = k->roll_phase != ROLL_NONE;
-    int kroll = k->ksk_roll_phase != KROLL_NONE;
+    int kroll = k->ksk_roll_phase != KROLL_NONE, rev = revoked_on(k);
     const struct {
         EVP_PKEY *key;
         int alg, is_ksk, on;
@@ -6218,6 +6337,8 @@ static void own_keyset(const zone_keys_t *k, dns_keyset_t *ks) {
         {k->zsk_ed, DNS_ALG_ED25519, 0, 1},
         {k->zsk_next, DNS_ALG_ECDSAP256SHA256, 0, roll},
         {k->zsk_ed_next, DNS_ALG_ED25519, 0, roll},
+        {k->ksk_rev, DNS_ALG_ECDSAP256SHA256, 1, rev},
+        {k->ksk_ed_rev, DNS_ALG_ED25519, 1, rev},
     };
     memset(ks, 0, sizeof(*ks));
     for (int i = 0; i < KEYSET_MAX; i++) {
@@ -6227,6 +6348,8 @@ static void own_keyset(const zone_keys_t *k, dns_keyset_t *ks) {
                                  sizeof(ks->key[0]));
         if (n < 0)
             continue;
+        if (i >= 8)
+            ks->key[ks->nkey][1] |= 0x80; /* REVOKE */
         ks->len[ks->nkey] = n;
         if (i == (commit ? 6 : 4) || i == (commit ? 7 : 5))
             ks->sig[ks->nsig++] = keytag(ks->key[ks->nkey], n);
@@ -6438,8 +6561,11 @@ static void rollover_tick(void) {
         if (zk->ksk_hsm || zk->ksk_next_hsm)
             hsm_ask(z->name, zk);
         int phase = zk->roll_phase, kphase = zk->ksk_roll_phase, zprep = zk->zsk_prep;
-        time_t since = zk->roll_since, created = zk->zsk_created;
+        time_t since = zk->roll_since, created = zk->zsk_created, revoked = zk->ksk_rev_since;
         zone_keys_put(zk);
+        if (revoked && now - revoked >= roll_cfg(z->name, "ksk_revoke_hold", REVOKE_HOLD) &&
+            roll_confirmed(z))
+            revoked_finish(z);
         if (zprep) {
             if (hsm_may_go_to(z, ROLL_PUBLISH, kphase) && roll_confirmed(z))
                 rollover_to(z, "publish");
@@ -9454,16 +9580,17 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
     int at_apex = t_zone && streq_ci(qname, t_zone->name);
     if (at_apex && (qtype == DNS_TYPE_DNSKEY || qtype == DNS_TYPE_ANY)) {
         off = rrset_flush(resp, off, resp_len); /* direct append_rr below */
-        uint8_t dk[8][68];
-        const uint8_t *dkp[8];
-        uint16_t dkl[8];
+        int rev = revoked_on(t_keys);
+        uint8_t dk[10][68];
+        const uint8_t *dkp[10];
+        uint16_t dkl[10];
         int ndk = 0;
         struct {
             EVP_PKEY *k;
             int alg;
             int ksk;
             uint16_t tag;
-        } pub[8] = {
+        } pub[10] = {
             {g_zsk, DNS_ALG_ECDSAP256SHA256, 0, 0},
             {g_zsk_ed, DNS_ALG_ED25519, 0, 0},
             {g_zsk_next, DNS_ALG_ECDSAP256SHA256, 0, 0},
@@ -9472,13 +9599,19 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
             {g_ksk_ed, DNS_ALG_ED25519, 1, g_ksk_ed_tag},
             {g_ksk_next, DNS_ALG_ECDSAP256SHA256, 1, g_ksk_next_tag},
             {g_ksk_ed_next, DNS_ALG_ED25519, 1, g_ksk_ed_next_tag},
+            {rev ? t_keys->ksk_rev : NULL, DNS_ALG_ECDSAP256SHA256, 1, 0},
+            {rev ? t_keys->ksk_ed_rev : NULL, DNS_ALG_ED25519, 1, 0},
         };
-        for (int i = 0; i < 8; i++) {
+        for (int i = 0; i < 10; i++) {
             if (!pub[i].k)
                 continue;
             int l = dnskey_rdata_for(pub[i].k, pub[i].alg, pub[i].ksk, dk[ndk], sizeof(dk[ndk]));
             if (l <= 0)
                 continue;
+            if (i >= 8) { /* RFC 5011 2.1: with the REVOKE bit, and signed by itself */
+                dk[ndk][1] |= 0x80;
+                pub[i].tag = keytag(dk[ndk], l);
+            }
             int n2 = append_rr(resp, off, resp_len, qname, DNS_TYPE_DNSKEY, DNS_CLASS_IN, 3600,
                                dk[ndk], (uint16_t) l);
             if (n2 > 0) {
@@ -9492,8 +9625,8 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
         }
         if (dnssec_ok && ndk > 0) {
             off = append_hsm_sigs(resp, off, resp_len, qname, KSIG_TTL, KSET_DNSKEY, &answers);
-            for (int i = 4; i < 8; i++) { /* the KSK entries */
-                if (!pub[i].k || (i < 6 ? t_keys->ksk_hsm : t_keys->ksk_next_hsm))
+            for (int i = 4; i < 10; i++) { /* the KSK entries */
+                if (!pub[i].k || (i < 6 ? t_keys->ksk_hsm : i < 8 && t_keys->ksk_next_hsm))
                     continue;
                 uint8_t sig[512];
                 int sl = make_rrsig_set(qname, t_zone->name, DNS_TYPE_DNSKEY, 3600, dkp, dkl, ndk,
