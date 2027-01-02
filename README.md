@@ -762,6 +762,22 @@ TLSA and the others came back empty.
   lengths are no longer SERVFAIL.
 - Cached records with compressed names that an older release left in Valkey are looked up again.
 
+### `resolverd` checks more when it validates
+
+This matters only with `DNSSEC_TRUST_ANCHORS`.
+
+**Release notes:**
+
+- **Expired signatures, and ones not valid yet, are SERVFAIL** (EDE 7 and 8). 5 minutes of clock
+  difference are allowed. Check before upgrading that the clocks of `resolverd` and of the signer are
+  right, and that the signatures of zones not signed by `dnsd` are renewed.
+- A signed denial that is not about the name and type asked is SERVFAIL (EDE 12).
+- Older releases cached refreshed records without validating them. Empty the cache once after the
+  upgrade: stop `resolverd`, then
+  `valkey-cli --scan --pattern 'dnscache:*' | xargs -r -d '\n' valkey-cli del`, and start it.
+- **An answer without signatures is still passed on**, also for a zone with an anchor. So validation
+  does not yet protect from someone who can change the answers on their way: use DoT to the upstream.
+
 ### Pulling a zone transfer
 
 ```bash

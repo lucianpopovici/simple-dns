@@ -41,6 +41,7 @@ tests/test_zonemd
 tests/test_aggressive_nsec
 tests/test_ede
 tests/test_dns64
+tests/validate_denial
 tests/test_doq
 tests/test_eppd
 tests/test_csync

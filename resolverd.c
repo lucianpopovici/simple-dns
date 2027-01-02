@@ -1461,16 +1461,34 @@ static int dnssec_find_key(const uint8_t *resp, int rlen, const char *signer, ui
 /* Outcome of checking one RRset against all RRSIGs that cover it. */
 typedef enum { RRSET_UNSIGNED = 0, RRSET_SECURE, RRSET_INSECURE, RRSET_BOGUS } rrset_verdict_t;
 
+/* Why the last response of this thread was bogus, as an RFC 8914 code; 0 if not known. */
+static __thread int t_bogus_ede;
+
+#define SIG_SKEW 300 /* seconds that the clock of the signer and ours may differ */
+
+/* RFC 4035 5.3.1: the time in an RRSIG, compared as RFC 1982 says. 0 if it is valid now, or the
+ * RFC 8914 code of what is wrong. */
+static int sig_time_bad(const uint8_t *sig_rd, uint32_t now) {
+    if ((int32_t) (now - get32(sig_rd, 8)) > SIG_SKEW)
+        return EDE_SIG_EXPIRED;
+    if ((int32_t) (get32(sig_rd, 12) - now) > SIG_SKEW)
+        return EDE_SIG_NOT_YET_VALID;
+    return 0;
+}
+
 /* Verify the RRset at rr_offs[0..rr_n) against every RRSIG in `sigs` (their
- * rdata copies). SECURE if some RRSIG verifies with a trusted key; INSECURE
- * if one verifies but the key is not trusted (or no key/alg is usable);
- * BOGUS only if every usable RRSIG failed. An RRSIG whose signer is not the
- * owner or an ancestor of it is ignored (RFC 4035 §5.3.1). */
+ * rdata copies). SECURE if some RRSIG verifies with a trusted key and is valid
+ * now; INSECURE if one verifies but the key is not trusted (or no key/alg is
+ * usable); BOGUS only if every usable RRSIG failed. An RRSIG whose signer is
+ * not the owner or an ancestor of it is ignored (RFC 4035 §5.3.1). If SECURE,
+ * *ttl_cap is lowered to how long the set may be kept (RFC 4035 §5.3.3): its
+ * original TTL, and not after the signature expires. */
 static rrset_verdict_t dnssec_check_rrset(const uint8_t *resp, int rlen, const char *owner,
                                           const int *rr_offs, int rr_n, uint8_t sigs[][512],
-                                          const int *siglens, int nsigs) {
+                                          const int *siglens, int nsigs, uint32_t *ttl_cap) {
     int any_valid_untrusted = 0;
     int any_failed = 0;
+    uint32_t now = (uint32_t) time(NULL);
     for (int i = 0; i < nsigs; i++) {
         const uint8_t *sd = sigs[i];
         int sl = siglens[i];
@@ -1486,10 +1504,19 @@ static rrset_verdict_t dnssec_check_rrset(const uint8_t *resp, int rlen, const c
         if (kl <= 0)
             continue;
         int r = dnssec_verify_rrset(resp, rlen, rr_offs, rr_n, sd, sl, key, kl);
-        if (r == 1) {
-            if (dnskey_is_trusted(key, kl))
-                return RRSET_SECURE;
+        if (r == 1 && !dnskey_is_trusted(key, kl)) {
             any_valid_untrusted = 1;
+        } else if (r == 1) {
+            int bad = sig_time_bad(sd, now);
+            if (!bad) {
+                int32_t left = (int32_t) (get32(sd, 8) - now);
+                uint32_t keep = left > 0 ? (uint32_t) left : 0;
+                keep = get32(sd, 4) < keep ? get32(sd, 4) : keep;
+                *ttl_cap = keep < *ttl_cap ? keep : *ttl_cap;
+                return RRSET_SECURE;
+            }
+            t_bogus_ede = bad;
+            any_failed = 1;
         } else if (r == 0) {
             any_failed = 1;
         }
@@ -1523,10 +1550,10 @@ static int dname_makes(const char *owner, const char *target, const char *name, 
  * dnssec_validate_response — validate RRSIG records in a DNS response.
  *
  * Fetches DNSKEY records if not present in the response.
- * Returns DNSSEC_SECURE, DNSSEC_INSECURE, or DNSSEC_BOGUS.
+ * Returns DNSSEC_SECURE, DNSSEC_INSECURE, or DNSSEC_BOGUS, and lowers *ttl_cap to how long
+ * the answer may be kept.
  */
-static dnssec_status_t dnssec_validate_response(const uint8_t *resp, int rlen, const char *qname) {
-    (void) qname;
+static dnssec_status_t dnssec_validate_response(const uint8_t *resp, int rlen, uint32_t *ttl_cap) {
     if (rlen < 12)
         return DNSSEC_INSECURE;
     const dns_hdr_t *h = (const dns_hdr_t *) resp;
@@ -1627,8 +1654,8 @@ static dnssec_status_t dnssec_validate_response(const uint8_t *resp, int rlen, c
             continue;
         }
         saw_sig = 1;
-        rrset_verdict_t v =
-            dnssec_check_rrset(resp, rlen, an_names[i], rr_offs, rr_n, sigs, siglens, nsigs);
+        rrset_verdict_t v = dnssec_check_rrset(resp, rlen, an_names[i], rr_offs, rr_n, sigs,
+                                               siglens, nsigs, ttl_cap);
         if (v == RRSET_BOGUS)
             return DNSSEC_BOGUS;
         if (v != RRSET_SECURE)
@@ -1701,7 +1728,7 @@ typedef struct {
     int nxname;
 } nsec_proof_t;
 
-#define MAX_NEG_PROOFS 4
+#define MAX_NEG_PROOFS 12 /* 3 for a name, and some for the steps of a chain */
 
 /* RFC 4034 §4.1.2 windowed type bitmap: window(1) len(1) bits[len]. Returns
  * 1 if `type`'s bit is set, 0 if clear or the bitmap doesn't cover it. */
@@ -1836,6 +1863,185 @@ static int nsec_proof_redirects(const nsec_proof_t *p, const char *qname) {
     return 0;
 }
 
+/* A validated NSEC or NSEC3 of one response, with the names of an NSEC as they are on the
+ * wire, in lower case: as text, a \000 or a dot in a label is lost. */
+typedef struct {
+    const nsec_proof_t *p;
+    uint8_t owner[256], next[256];
+} denial_t;
+
+static int wire_len(const uint8_t *w) {
+    int n = 0;
+    while (w[n])
+        n += w[n] + 1;
+    return n + 1;
+}
+
+/* Is `w` at or below `anc`? */
+static int wire_in(const uint8_t *w, const uint8_t *anc) {
+    int al = wire_len(anc), l = wire_len(w);
+    while (l > al) {
+        l -= w[0] + 1;
+        w += w[0] + 1;
+    }
+    return l == al && memcmp(w, anc, (size_t) al) == 0;
+}
+
+/* RFC 4034 6.1, for names in lower case. */
+static int wire_cmp(const uint8_t *a, const uint8_t *b) {
+    const uint8_t *la[128], *lb[128];
+    int na = 0, nb = 0;
+    for (; *a && na < 128; a += *a + 1)
+        la[na++] = a;
+    for (; *b && nb < 128; b += *b + 1)
+        lb[nb++] = b;
+    while (na > 0 && nb > 0) {
+        const uint8_t *x = la[--na], *y = lb[--nb];
+        int c = memcmp(x + 1, y + 1, *x < *y ? *x : *y);
+        if (c || *x != *y)
+            return c ? c : *x - *y;
+    }
+    return na - nb;
+}
+
+static void wire_lower(uint8_t *w, int len) {
+    for (int i = 0; i < len; i++) /* a length is at most 63, and no letter */
+        w[i] = (uint8_t) tolower(w[i]);
+}
+
+/* What is below the name of this record is elsewhere: a DNAME, or a delegation. */
+static int nsec_redirects_below(const nsec_proof_t *p) {
+    return nsec_bitmap_has_type(p->bitmap, p->bitmap_len, DNS_TYPE_DNAME) ||
+           (nsec_bitmap_has_type(p->bitmap, p->bitmap_len, DNS_TYPE_NS) &&
+            !nsec_bitmap_has_type(p->bitmap, p->bitmap_len, DNS_TYPE_SOA));
+}
+
+enum { DENIAL_NONE = 0, DENIAL_PROVEN, DENIAL_UNSURE };
+
+/* The record is at the name itself: does it deny the type (RFC 4035 5.4, RFC 6840 4.1, 4.3)? */
+static int denies_type(const nsec_proof_t *p, uint16_t qtype) {
+    const uint8_t *bm = p->bitmap;
+    int n = p->bitmap_len, soa = nsec_bitmap_has_type(bm, n, DNS_TYPE_SOA);
+    if (qtype == DNS_TYPE_RRSIG || qtype == DNS_TYPE_NSEC)
+        return DENIAL_UNSURE; /* they are there, but servers need not show them alone */
+    if (qtype == DNS_TYPE_DS && soa)
+        return DENIAL_UNSURE; /* the child does not know what the parent has */
+    if (nsec_bitmap_has_type(bm, n, qtype) || nsec_bitmap_has_type(bm, n, DNS_TYPE_CNAME) ||
+        (qtype != DNS_TYPE_DS && !soa && nsec_bitmap_has_type(bm, n, DNS_TYPE_NS)))
+        return DENIAL_NONE;
+    return DENIAL_PROVEN;
+}
+
+static int nsec_covers(const denial_t *d, const uint8_t *w) {
+    int after = wire_cmp(w, d->owner) > 0, before = wire_cmp(w, d->next) < 0;
+    return !d->p->nxname && wire_cmp(w, d->owner) != 0 &&
+           (wire_cmp(d->owner, d->next) >= 0 ? after || before : after && before) &&
+           !(wire_in(w, d->owner) && nsec_redirects_below(d->p));
+}
+
+/* RFC 4035 5.4 with NSEC. */
+static int denial_by_nsec(const denial_t *d, int n, const char *name, uint16_t qtype, int nx) {
+    uint8_t w[256], star[260] = {1, '*'};
+    int wl = name_to_wire(name, w, sizeof(w));
+    if (wl < 0)
+        return DENIAL_NONE;
+    wire_lower(w, wl);
+    for (int i = 0; i < n; i++)
+        if (!d[i].p->is_nsec3 && wire_cmp(w, d[i].owner) == 0)
+            /* RFC 9824: NXNAME says itself that the name does not exist */
+            return d[i].p->nxname ? DENIAL_PROVEN : nx ? DENIAL_NONE : denies_type(d[i].p, qtype);
+    for (int i = 0; i < n; i++) {
+        if (d[i].p->is_nsec3 || !nsec_covers(&d[i], w))
+            continue;
+        if (wire_in(d[i].next, w)) /* an empty non-terminal */
+            return nx ? DENIAL_NONE : DENIAL_PROVEN;
+        const uint8_t *ce = w; /* the closest encloser */
+        while (!wire_in(d[i].owner, ce) && !wire_in(d[i].next, ce))
+            ce += *ce + 1;
+        memcpy(star + 2, ce, (size_t) wire_len(ce));
+        for (int j = 0; j < n; j++) {
+            if (d[j].p->is_nsec3)
+                continue;
+            if (wire_cmp(star, d[j].owner) == 0)
+                return nx ? DENIAL_NONE : denies_type(d[j].p, qtype);
+            if (nsec_covers(&d[j], star))
+                return wire_in(d[j].next, star) != nx ? DENIAL_PROVEN : DENIAL_NONE;
+        }
+    }
+    return DENIAL_NONE;
+}
+
+static int nsec3_gap_has(const nsec_proof_t *p, const uint8_t h[20]);
+
+/* The NSEC3 at the hash of `name`, or else (covers) the one with the hash in its gap. */
+static const nsec_proof_t *nsec3_for(const denial_t *d, int n, const char *name, int covers) {
+    for (int i = 0; i < n; i++) {
+        const nsec_proof_t *p = d[i].p;
+        uint8_t h[20];
+        if (!p->is_nsec3)
+            continue;
+        nsec3_hash_raw(name, p->nsec3_salt, p->nsec3_saltlen, p->nsec3_iters, h);
+        if (covers ? nsec3_gap_has(p, h) : memcmp(h, p->owner_hash, 20) == 0)
+            return p;
+    }
+    return NULL;
+}
+
+/* RFC 5155 8.4 to 8.7. */
+static int denial_by_nsec3(const denial_t *d, int n, const char *name, const char *zone,
+                           uint16_t qtype, int nx) {
+    const nsec_proof_t *p = nsec3_for(d, n, name, 0);
+    if (p)
+        return p->nxname ? DENIAL_PROVEN : nx ? DENIAL_NONE : denies_type(p, qtype);
+    const char *next_closer = name;
+    while (strcasecmp(next_closer, zone) != 0) {
+        const char *dot = strchr(next_closer, '.'), *ce = dot ? dot + 1 : "";
+        p = nsec3_for(d, n, ce, 0);
+        if (!p) {
+            if (!*ce)
+                return DENIAL_NONE;
+            next_closer = ce;
+            continue;
+        }
+        const nsec_proof_t *gap = nsec3_for(d, n, next_closer, 1);
+        if (p->nxname || nsec_redirects_below(p) || !gap)
+            return DENIAL_NONE;
+        char star[260];
+        snprintf(star, sizeof(star), "*%s%s", *ce ? "." : "", ce);
+        const nsec_proof_t *w = nsec3_for(d, n, star, nx);
+        int v = !w ? DENIAL_NONE : nx ? DENIAL_PROVEN : denies_type(w, qtype);
+        /* Opt-out: there can be an unsigned delegation in the gap (RFC 5155 6, 8.6) */
+        if (gap->optout && (v || !nx))
+            return DENIAL_UNSURE;
+        return v && nx && w->optout ? DENIAL_UNSURE : v;
+    }
+    return DENIAL_NONE;
+}
+
+/* The name that a negative response is about: `qname`, or the end of the chain in the answer. */
+static void denied_name(const uint8_t *resp, int rlen, int an_off, int ancount, const char *qname,
+                        char out[256]) {
+    safe_strcpy(out, qname, 256);
+    size_t l = strlen(out);
+    if (l > 0 && out[l - 1] == '.')
+        out[l - 1] = 0;
+    for (int hop = 0, moved = 1; moved && hop < 32; hop++) {
+        moved = 0;
+        for (int i = 0, off = an_off; i < ancount && !moved; i++) {
+            char owner[256], to[256];
+            int a = name_from_wire(resp, rlen, off, owner, sizeof(owner));
+            if (a < 0 || a + 10 > rlen)
+                return;
+            if (get16(resp, a) == DNS_TYPE_CNAME && strcasecmp(owner, out) == 0 &&
+                name_from_wire(resp, rlen, a + 10, to, sizeof(to)) > 0) {
+                safe_strcpy(out, to, 256);
+                moved = 1;
+            }
+            off = a + 10 + (int) get16(resp, a + 8);
+        }
+    }
+}
+
 /*
  * dnssec_validate_negative — validate the denial-of-existence proof in a
  * NXDOMAIN/NODATA response's authority section (RFC 4035 §3.1.3, §5.4): the
@@ -1845,10 +2051,13 @@ static int nsec_proof_redirects(const nsec_proof_t *p, const char *qname) {
  * three: closest-encloser, next-closer/covering, and wildcard denial — RFC
  * 5155 §7.2 — and aggressive lookup needs to try each independently, since
  * classifying which one is "the" covering span up front isn't reliable).
+ * Signatures alone are not enough, as anyone can replay another denial of the
+ * zone: together the proofs have to deny what was asked, or it is BOGUS.
  */
 static dnssec_status_t dnssec_validate_negative(const uint8_t *resp, int rlen, const char *qname,
-                                                nsec_proof_t *proofs, int max_proofs,
-                                                int *proof_count) {
+                                                uint16_t qtype, nsec_proof_t *proofs,
+                                                int max_proofs, int *proof_count,
+                                                uint32_t *ttl_cap) {
     *proof_count = 0;
     if (rlen < 12)
         return DNSSEC_INSECURE;
@@ -1864,6 +2073,7 @@ static dnssec_status_t dnssec_validate_negative(const uint8_t *resp, int rlen, c
             return DNSSEC_INSECURE;
         off += 4;
     }
+    int an_off = off;
     for (int i = 0; i < ntohs(h->ancount) && off < rlen; i++) {
         char tmp[256];
         int a = name_from_wire(resp, rlen, off, tmp, sizeof(tmp));
@@ -1874,7 +2084,7 @@ static dnssec_status_t dnssec_validate_negative(const uint8_t *resp, int rlen, c
     /* Scan the authority section once, recording every RR's owner-start
      * offset/owner/type/rdata (mirrors dnssec_validate_response's answer
      * scan). */
-#define NEG_MAX_RRS 24
+#define NEG_MAX_RRS 48
     int ns_start[NEG_MAX_RRS];
     int ns_rdoff[NEG_MAX_RRS];
     uint16_t ns_rdlen[NEG_MAX_RRS];
@@ -1909,6 +2119,9 @@ static dnssec_status_t dnssec_validate_negative(const uint8_t *resp, int rlen, c
     if (!zone[0])
         return DNSSEC_INSECURE; /* no SOA — not a well-formed denial proof */
     int soa_secure = 0, saw_bogus = 0;
+    denial_t denials[MAX_NEG_PROOFS];
+    if (max_proofs > MAX_NEG_PROOFS)
+        max_proofs = MAX_NEG_PROOFS;
     /* One verdict per distinct (owner, covered) SOA/NSEC/NSEC3 RRset, over
      * all of its RRSIGs (a zone signed with two algorithms carries two). */
     for (int i = 0; i < ns_n; i++) {
@@ -1934,14 +2147,19 @@ static dnssec_status_t dnssec_validate_negative(const uint8_t *resp, int rlen, c
                 continue;
             if (ns_rdlen[j] < 18 || ns_rdlen[j] > 512 || get16(resp, ns_rdoff[j]) != t)
                 continue;
+            /* by this zone: a parent or child knows nothing of the names here */
+            char signer[256];
+            if (name_from_wire(resp, rlen, ns_rdoff[j] + 18, signer, sizeof(signer)) < 0 ||
+                strcasecmp(signer, zone) != 0)
+                continue;
             memcpy(sigs[nsigs], resp + ns_rdoff[j], ns_rdlen[j]);
             siglens[nsigs] = ns_rdlen[j];
             nsigs++;
         }
         if (nsigs == 0)
             continue;
-        rrset_verdict_t v =
-            dnssec_check_rrset(resp, rlen, ns_names[i], rr_offs, rr_n, sigs, siglens, nsigs);
+        rrset_verdict_t v = dnssec_check_rrset(resp, rlen, ns_names[i], rr_offs, rr_n, sigs,
+                                               siglens, nsigs, ttl_cap);
         if (v == RRSET_BOGUS) {
             saw_bogus = 1;
             continue;
@@ -1952,21 +2170,43 @@ static dnssec_status_t dnssec_validate_negative(const uint8_t *resp, int rlen, c
             soa_secure = 1;
         } else if (*proof_count < max_proofs) {
             nsec_proof_t *pr = &proofs[*proof_count];
-            if (nsec_parse_rdata(resp, rlen, ns_names[i], t, ns_rdoff[i], ns_rdlen[i], pr)) {
+            denial_t *d = &denials[*proof_count];
+            const char *dot = strchr(ns_names[i], '.');
+            int end,
+                ok = nsec_parse_rdata(resp, rlen, ns_names[i], t, ns_rdoff[i], ns_rdlen[i], pr);
+            d->p = pr;
+            if (ok && t == DNS_TYPE_NSEC3)
+                ok = strcasecmp(dot ? dot + 1 : "", zone) == 0;
+            else if (ok)
+                ok = plain_name(resp, rlen, ns_start[i], d->owner, 256, &end) > 0 &&
+                     plain_name(resp, rlen, ns_rdoff[i], d->next, 256, &end) > 0;
+            if (ok && t == DNS_TYPE_NSEC) {
+                wire_lower(d->owner, wire_len(d->owner));
+                wire_lower(d->next, wire_len(d->next));
+            }
+            if (ok) {
                 safe_strcpy(pr->zone, zone, sizeof(pr->zone));
                 (*proof_count)++;
             }
         }
     }
-    /* A denial for a name that a DNAME or a delegation takes elsewhere. With a chain in the
-     * answer, the denial is for its last name, and not for qname. */
-    for (int i = 0; i < *proof_count && ntohs(h->ancount) == 0; i++)
-        saw_bogus |= nsec_proof_redirects(&proofs[i], qname);
     if (saw_bogus)
         return DNSSEC_BOGUS;
-    if (soa_secure && *proof_count > 0)
-        return DNSSEC_SECURE;
-    return DNSSEC_INSECURE;
+    if (!soa_secure || *proof_count == 0)
+        return DNSSEC_INSECURE;
+    char name[256];
+    denied_name(resp, rlen, an_off, ntohs(h->ancount), qname, name);
+    int nx = (ntohs(h->flags) & DNS_RCODE_MASK) == 3, v = DENIAL_NONE;
+    if (name_in_zone(name, zone)) {
+        v = denial_by_nsec(denials, *proof_count, name, qtype, nx);
+        if (v == DENIAL_NONE)
+            v = denial_by_nsec3(denials, *proof_count, name, zone, qtype, nx);
+    }
+    if (v == DENIAL_NONE) {
+        t_bogus_ede = EDE_NSEC_MISSING;
+        return DNSSEC_BOGUS;
+    }
+    return v == DENIAL_PROVEN ? DNSSEC_SECURE : DNSSEC_INSECURE;
 #undef NEG_MAX_RRS
 }
 
@@ -3970,6 +4210,55 @@ fail:
     return NULL;
 }
 
+/* Parse and validate a response: every one goes through here before it is used or cached.
+ * Returns 0 and the entry, -1 if it is malformed, or -2 if it is bogus. *ttl_cap is how long it
+ * may be kept. */
+static int accept_response(const uint8_t *resp, int rlen, const char *qname, uint16_t qtype,
+                           cache_entry_t **out, uint32_t *ttl_cap) {
+    *ttl_cap = UINT32_MAX;
+    cache_entry_t *ce = parse_response_to_entry(resp, rlen, qname, qtype);
+    if (!ce)
+        return -1;
+    t_bogus_ede = 0;
+    nsec_proof_t proofs[MAX_NEG_PROOFS];
+    int proof_n = 0;
+    dnssec_status_t st = DNSSEC_UNCHECKED; /* --no-dnssec */
+    if (g_cfg.dnssec_enabled && ce->negative) {
+        st = dnssec_validate_negative(resp, rlen, qname, qtype, proofs, MAX_NEG_PROOFS, &proof_n,
+                                      ttl_cap);
+        /* The denial is for the end of the chain in the answer, if there is one. */
+        if (st != DNSSEC_BOGUS && ntohs(((const dns_hdr_t *) resp)->ancount) > 0) {
+            dnssec_status_t chain = dnssec_validate_response(resp, rlen, ttl_cap);
+            st = chain == DNSSEC_SECURE ? st : chain;
+        }
+    } else if (g_cfg.dnssec_enabled) {
+        st = dnssec_validate_response(resp, rlen, ttl_cap);
+    }
+    if (st == DNSSEC_BOGUS) {
+        fprintf(stderr, ";; DNSSEC BOGUS: %s for %s\n",
+                t_bogus_ede == EDE_SIG_EXPIRED         ? "signature EXPIRED"
+                : t_bogus_ede == EDE_SIG_NOT_YET_VALID ? "signature NOT YET VALID (check the clock)"
+                : t_bogus_ede == EDE_NSEC_MISSING      ? "the denial does not deny the question"
+                                                       : "signature verification FAILED",
+                qname);
+        cache_entry_free(ce);
+        return -2;
+    }
+    ce->dnssec_status = (int) st;
+    if (ce->neg_ttl > *ttl_cap)
+        ce->neg_ttl = *ttl_cap;
+    for (int i = 0; i < ce->nrr; i++)
+        if (ce->rrs[i].ttl_original > *ttl_cap)
+            ce->rrs[i].ttl_original = *ttl_cap;
+    if (ce->prefetch_ttl > *ttl_cap / PREFETCH_RATIO)
+        ce->prefetch_ttl = *ttl_cap / PREFETCH_RATIO;
+    if (st == DNSSEC_SECURE)
+        for (int i = 0; i < proof_n; i++)
+            aggressive_nsec_insert(&proofs[i], ce->neg_ttl);
+    *out = ce;
+    return 0;
+}
+
 /*
  * RFC 9520 — cache a synthetic SERVFAIL briefly so a persistently failing
  * name doesn't retrigger an upstream query (and the query storm that invites)
@@ -4019,8 +4308,9 @@ static void prefetch_do(const prefetch_job_t *j) {
      * the entry it was meant to refresh — this fires right after a serve-
      * stale hit (RFC 8767), i.e. exactly when upstream is known to be down. */
     if (rlen >= 12 && (ntohs(((dns_hdr_t *) resp)->flags) & DNS_RCODE_MASK) != 2) {
-        cache_entry_t *e = parse_response_to_entry(resp, rlen, j->qname, j->qtype);
-        if (e) {
+        cache_entry_t *e;
+        uint32_t cap;
+        if (accept_response(resp, rlen, j->qname, j->qtype, &e, &cap) == 0) {
             cache_store_persist(e);
             cache_insert(e);
         }
@@ -4357,32 +4647,13 @@ static int dns_resolve_core(const char *qname_in, uint16_t qtype, resolve_result
         return -1;
     }
     /* 4. Parse response + DNSSEC validation */
-    ce = parse_response_to_entry(resp, rlen, qname, qtype);
-    if (ce) {
-        if (!g_cfg.dnssec_enabled) {
-            ce->dnssec_status = (int) DNSSEC_UNCHECKED; /* --no-dnssec */
-        } else if (ce->negative) {
-            nsec_proof_t proofs[MAX_NEG_PROOFS];
-            int proof_n = 0;
-            ce->dnssec_status =
-                (int) dnssec_validate_negative(resp, rlen, qname, proofs, MAX_NEG_PROOFS, &proof_n);
-            if (ce->dnssec_status == (int) DNSSEC_SECURE)
-                for (int i = 0; i < proof_n; i++)
-                    aggressive_nsec_insert(&proofs[i], ce->neg_ttl);
-        } else {
-            ce->dnssec_status = (int) dnssec_validate_response(resp, rlen, qname);
-        }
-        result->dnssec_status = ce->dnssec_status;
-        if (ce->dnssec_status == 3 /*BOGUS*/) {
-            fprintf(stderr, ";; DNSSEC BOGUS: signature verification FAILED for %s\n", qname);
-            cache_entry_free(ce);
-            return -2; /* caller gets SERVFAIL */
-        }
-        cache_store_persist(ce);
-        cache_insert(ce);
-    } else {
-        return -1; /* malformed: nothing of it can be trusted to be the whole answer */
-    }
+    uint32_t ttl_cap;
+    int bad = accept_response(resp, rlen, qname, qtype, &ce, &ttl_cap);
+    result->dnssec_status = bad == -2 ? (int) DNSSEC_BOGUS : bad ? 0 : ce->dnssec_status;
+    if (bad)
+        return bad; /* the client gets SERVFAIL */
+    cache_store_persist(ce);
+    cache_insert(ce);
     /* 5. Populate result from raw response */
     int ancount = ntohs(((dns_hdr_t *) resp)->ancount);
     int off = 12;
@@ -4402,7 +4673,8 @@ static int dns_resolve_core(const char *qname_in, uint16_t qtype, resolve_result
         uint32_t ttl = get32(resp, a + 4);
         uint16_t rdlen = get16(resp, a + 8);
         if (rclass == DNS_CLASS_IN && rtype != DNS_TYPE_OPT)
-            result_add_wire(result, rname, rtype, ttl, resp, rlen, a + 10, rdlen);
+            result_add_wire(result, rname, rtype, ttl < ttl_cap ? ttl : ttl_cap, resp, rlen, a + 10,
+                            rdlen);
         off = a + 10 + (int) rdlen;
     }
     return follow_chain(qname, qtype, result);
@@ -4512,7 +4784,7 @@ static int dns_resolve(const char *qname_in, uint16_t qtype, resolve_result_t *r
  */
 static void ede_for_resolve_failure(int rc, int *ede_code, const char **ede_text) {
     if (rc == -2) {
-        *ede_code = EDE_DNSSEC_BOGUS;
+        *ede_code = t_bogus_ede ? t_bogus_ede : EDE_DNSSEC_BOGUS;
         *ede_text = "DNSSEC validation failed";
     } else {
         *ede_code = EDE_NETWORK_ERROR;

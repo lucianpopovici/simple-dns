@@ -384,6 +384,7 @@ static int build_rr(uint8_t *out, const char *owner, uint16_t type, uint32_t ttl
  * (algorithm, key tag), so the RRSIGs must carry the real tag. */
 static uint16_t g_neg_tag;
 
+static int g_sig_from = -3600, g_sig_to = 3600; /* seconds from now */
 static int build_rrsig_rdata(uint8_t *out, uint16_t covered, uint8_t alg, uint8_t labels,
                              uint32_t origttl, const char *signer, const uint8_t sig64[64],
                              int *sig_off_out) {
@@ -394,10 +395,10 @@ static int build_rrsig_rdata(uint8_t *out, uint16_t covered, uint8_t alg, uint8_
     out[o++] = labels;
     put32(out, o, origttl);
     o += 4;
-    put32(out, o, 0xFFFFFFFFu);
-    o += 4; /* expiration: not checked here */
-    put32(out, o, 0);
-    o += 4; /* inception: not checked here */
+    put32(out, o, (uint32_t) time(NULL) + (uint32_t) g_sig_to);
+    o += 4; /* expiration */
+    put32(out, o, (uint32_t) time(NULL) + (uint32_t) g_sig_from);
+    o += 4; /* inception */
     put16(out, o, g_neg_tag);
     o += 2; /* key tag: names the test DNSKEY */
     o += name_to_wire(signer, out + o, 256);
@@ -416,7 +417,7 @@ typedef struct {
 } negpkt_t;
 
 /* Builds: header (NXDOMAIN, qd=1 ns=4 ar=1), question nx.example.com,
- * authority {SOA, RRSIG(SOA), NSEC(a.->m.), RRSIG(NSEC)}, additional
+ * authority {SOA, RRSIG(SOA), NSEC(apex->z.), RRSIG(NSEC)}, additional
  * {DNSKEY}. include_soa=0 drops the SOA/RRSIG(SOA) pair for the
  * malformed-proof negative test. */
 static void build_neg_packet(negpkt_t *t, EVP_PKEY *key, const uint8_t dnskey_rd[36],
@@ -462,7 +463,7 @@ static void build_neg_packet(negpkt_t *t, EVP_PKEY *key, const uint8_t dnskey_rd
     /* NSEC */
     uint8_t nsec_rd[64];
     int no = 0;
-    no += name_to_wire("m.example.com", nsec_rd + no, 64);
+    no += name_to_wire("z.example.com", nsec_rd + no, 64);
     nsec_rd[no++] = 0;
     nsec_rd[no++] = 1;
     nsec_rd[no++] = 0x40;
@@ -470,10 +471,10 @@ static void build_neg_packet(negpkt_t *t, EVP_PKEY *key, const uint8_t dnskey_rd
 
     uint8_t canon_nsec[256];
     int canon_nsec_len =
-        build_rr(canon_nsec, "a.example.com", DNS_TYPE_NSEC, Z_ORIG_TTL, nsec_rd, nsec_rdlen, NULL);
+        build_rr(canon_nsec, "example.com", DNS_TYPE_NSEC, Z_ORIG_TTL, nsec_rd, nsec_rdlen, NULL);
     uint8_t nsec_hdr[300];
     int nsec_hdr_len =
-        build_rrsig_rdata(nsec_hdr, DNS_TYPE_NSEC, 15, 3, Z_ORIG_TTL, "example.com", sig, NULL);
+        build_rrsig_rdata(nsec_hdr, DNS_TYPE_NSEC, 15, 2, Z_ORIG_TTL, "example.com", sig, NULL);
     sl = 0;
     memcpy(sin, nsec_hdr, (size_t) (nsec_hdr_len - 64));
     sl += nsec_hdr_len - 64;
@@ -482,7 +483,7 @@ static void build_neg_packet(negpkt_t *t, EVP_PKEY *key, const uint8_t dnskey_rd
     CHECK(sign_data(key, 1, sin, (size_t) sl, sig) == 1, "  (setup) NSEC RRSIG signs");
     uint8_t nsec_rrsig_rd[300];
     int nsec_sig_off;
-    int nsec_rrsig_rdlen = build_rrsig_rdata(nsec_rrsig_rd, DNS_TYPE_NSEC, 15, 3, Z_ORIG_TTL,
+    int nsec_rrsig_rdlen = build_rrsig_rdata(nsec_rrsig_rd, DNS_TYPE_NSEC, 15, 2, Z_ORIG_TTL,
                                              "example.com", sig, &nsec_sig_off);
 
     /* Assemble the packet. */
@@ -510,11 +511,11 @@ static void build_neg_packet(negpkt_t *t, EVP_PKEY *key, const uint8_t dnskey_rd
     }
     {
         int rdoff;
-        int rrlen = build_rr(pkt + o, "a.example.com", DNS_TYPE_NSEC, Z_ORIG_TTL, nsec_rd,
-                             nsec_rdlen, &rdoff);
+        int rrlen = build_rr(pkt + o, "example.com", DNS_TYPE_NSEC, Z_ORIG_TTL, nsec_rd, nsec_rdlen,
+                             &rdoff);
         o += rrlen;
         nscount++;
-        rrlen = build_rr(pkt + o, "a.example.com", DNS_TYPE_RRSIG, Z_ORIG_TTL, nsec_rrsig_rd,
+        rrlen = build_rr(pkt + o, "example.com", DNS_TYPE_RRSIG, Z_ORIG_TTL, nsec_rrsig_rd,
                          nsec_rrsig_rdlen, &rdoff);
         t->nsec_sig_pkt_off = o + rdoff + nsec_sig_off;
         o += rrlen;
@@ -534,6 +535,35 @@ static void build_neg_packet(negpkt_t *t, EVP_PKEY *key, const uint8_t dnskey_rd
     put16(pkt, 8, (uint16_t) nscount);
     put16(pkt, 10, (uint16_t) arcount);
     t->plen = o;
+}
+
+static uint32_t g_cap;
+static dnssec_status_t validate(const negpkt_t *t, const char *qname, nsec_proof_t *proofs,
+                                int *n) {
+    g_cap = UINT32_MAX;
+    t_bogus_ede = 0;
+    return dnssec_validate_negative(t->pkt, t->plen, qname, DNS_TYPE_A, proofs, MAX_NEG_PROOFS, n,
+                                    &g_cap);
+}
+
+static void test_sig_time(void) {
+    printf("== the time in a signature ==\n");
+    static const struct {
+        uint32_t from, to, now;
+        int want;
+    } c[] = {{1000, 2000, 1500, 0},
+             {1000, 2000, 2000 + SIG_SKEW, 0},
+             {1000, 2000, 2001 + SIG_SKEW, EDE_SIG_EXPIRED},
+             {1000, 2000, 1000 - SIG_SKEW, 0},
+             {1000, 2000, 999 - SIG_SKEW, EDE_SIG_NOT_YET_VALID},
+             {0xFFFFFF00u, 5000, 100, 0}, /* over the end of the 32 bits, in 2106 */
+             {0xFFFFFF00u, 5000, 6000, EDE_SIG_EXPIRED}};
+    for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        uint8_t rd[18] = {0};
+        put32(rd, 8, c[i].to);
+        put32(rd, 12, c[i].from);
+        CHECK(sig_time_bad(rd, c[i].now) == c[i].want, "signature time");
+    }
 }
 
 static void test_validate_negative(void) {
@@ -571,38 +601,54 @@ static void test_validate_negative(void) {
 
     nsec_proof_t proofs[MAX_NEG_PROOFS];
     int proof_n = 0;
-    dnssec_status_t st =
-        dnssec_validate_negative(t.pkt, t.plen, "nx.example.com", proofs, MAX_NEG_PROOFS, &proof_n);
+    dnssec_status_t st = validate(&t, "nx.example.com", proofs, &proof_n);
     CHECK(st == DNSSEC_SECURE, "intact SOA+NSEC authority section -> SECURE");
     CHECK(proof_n == 1, "exactly one denial span extracted");
     if (proof_n == 1) {
         CHECK(!proofs[0].is_nsec3, "extracted span is NSEC, not NSEC3");
-        CHECK(strcmp(proofs[0].owner, "a.example.com") == 0, "extracted span owner matches");
-        CHECK(strcmp(proofs[0].next, "m.example.com") == 0, "extracted span next matches");
+        CHECK(strcmp(proofs[0].owner, "example.com") == 0, "extracted span owner matches");
+        CHECK(strcmp(proofs[0].next, "z.example.com") == 0, "extracted span next matches");
         CHECK(strcmp(proofs[0].zone, "example.com") == 0, "extracted span zone == SOA owner");
     }
+
+    CHECK(g_cap > 3500 && g_cap <= 3600, "kept no longer than the signature is valid");
+    CHECK(validate(&t, "zz.example.com", proofs, &proof_n) == DNSSEC_BOGUS &&
+              t_bogus_ede == EDE_NSEC_MISSING,
+          "the same denial for a name outside the gap -> BOGUS");
+    CHECK(validate(&t, "example.com", proofs, &proof_n) == DNSSEC_BOGUS,
+          "for the name of the NSEC itself -> BOGUS");
+    CHECK(validate(&t, "nx.example.org", proofs, &proof_n) == DNSSEC_BOGUS,
+          "for a name of another zone -> BOGUS");
+    for (int late = 0; late < 2; late++) {
+        negpkt_t o;
+        g_sig_from = late ? 3600 : -7200;
+        g_sig_to = late ? 7200 : -3600;
+        build_neg_packet(&o, key, dnskey_rd, 1);
+        CHECK(validate(&o, "nx.example.com", proofs, &proof_n) == DNSSEC_BOGUS &&
+                  t_bogus_ede == (late ? EDE_SIG_NOT_YET_VALID : EDE_SIG_EXPIRED),
+              "signatures of another time -> BOGUS");
+    }
+    g_sig_from = -3600;
+    g_sig_to = 3600;
 
     /* Negative: flip a bit in the NSEC RRSIG signature -> BOGUS. */
     t.pkt[t.nsec_sig_pkt_off] ^= 0x01;
     proof_n = 0;
-    st =
-        dnssec_validate_negative(t.pkt, t.plen, "nx.example.com", proofs, MAX_NEG_PROOFS, &proof_n);
+    st = validate(&t, "nx.example.com", proofs, &proof_n);
     CHECK(st == DNSSEC_BOGUS, "tampered NSEC RRSIG -> BOGUS");
     t.pkt[t.nsec_sig_pkt_off] ^= 0x01;
 
     /* Negative: flip a bit in the SOA RRSIG signature -> BOGUS. */
     t.pkt[t.soa_sig_pkt_off] ^= 0x01;
     proof_n = 0;
-    st =
-        dnssec_validate_negative(t.pkt, t.plen, "nx.example.com", proofs, MAX_NEG_PROOFS, &proof_n);
+    st = validate(&t, "nx.example.com", proofs, &proof_n);
     CHECK(st == DNSSEC_BOGUS, "tampered SOA RRSIG -> BOGUS");
     t.pkt[t.soa_sig_pkt_off] ^= 0x01;
 
     /* Negative: untrusted key -> valid signatures, but INSECURE not SECURE. */
     g_trust_anchor_count = 0;
     proof_n = 0;
-    st =
-        dnssec_validate_negative(t.pkt, t.plen, "nx.example.com", proofs, MAX_NEG_PROOFS, &proof_n);
+    st = validate(&t, "nx.example.com", proofs, &proof_n);
     CHECK(st == DNSSEC_INSECURE, "valid signatures under an untrusted key -> INSECURE");
     CHECK(proof_n == 0, "no span extracted without a trusted key");
     dnssec_add_trust_anchor(hex); /* restore for the next case */
@@ -611,8 +657,7 @@ static void test_validate_negative(void) {
     negpkt_t t2;
     build_neg_packet(&t2, key, dnskey_rd, 0);
     proof_n = 0;
-    st = dnssec_validate_negative(t2.pkt, t2.plen, "nx.example.com", proofs, MAX_NEG_PROOFS,
-                                  &proof_n);
+    st = validate(&t2, "nx.example.com", proofs, &proof_n);
     CHECK(st == DNSSEC_INSECURE, "no SOA in authority section -> INSECURE (fail closed)");
 
     EVP_PKEY_free(key);
@@ -673,6 +718,7 @@ int main(void) {
     test_aggressive_wildcard();
     test_aggressive_answer_nsec();
     test_aggressive_answer_nsec3();
+    test_sig_time();
     test_validate_negative();
 
     if (g_failures == 0) {

@@ -69,11 +69,7 @@ with its own code and was right.
 
 ## Open
 
-Both tried with a relay, on old and new code. Neither is changed here:
-
-- **The time in a signature is not checked:** an answer whose RRSIG has expired is SECURE.
-- **A denial is not compared with the question:** `dnssec_validate_negative()` is SECURE for
-  any signed SOA and NSEC of the zone, also if the gap is around another name.
+Signature times and denials that do not fit the question: done, `CLAUDE-resolver-validate.md`.
 
 Smaller: above 48 records an answer is never SECURE, and `resolverd` does not set AD.
 
@@ -87,4 +83,3 @@ KATs in `check-aggressive-nsec` and `check-dns64`.
 
 - [x] Add 1, Add 2, Fix 1, Fix 2
 - [x] in CI, release notes in the README
-- [ ] the two points in *Open*

@@ -719,6 +719,23 @@ check-resolver-types: $(BIN_DEBUG) resolverd_debug tests/test_resolver_types.py 
 	   echo "  SKIP  python3 dnspython/cryptography/h2 not installed"; test "$(CHECK_STRICT)" != 1; exit $$?; }; \
 	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_resolver_types.py .
 
+# resolverd as a validator: the time in signatures, and every denial of zones signed by BIND,
+# replayed for other questions (CLAUDE-resolver-validate.md). Needs python3-dnspython,
+# cryptography and BIND 9.
+tests/validate_denial: tests/validate_denial.c resolverd.c $(POLICY_SRC) $(POLICY_HDR) $(WIRE_SRC) $(SANDBOX_SRC) $(WIRE_HDR) sandbox.h | ossl-sanity
+	@echo "  CC [TEST]  tests/validate_denial"
+	$(CC) $(CSTD) $(WARN) -Wno-misleading-indentation -Wno-unused-function \
+	      $(DEBUG_FLAGS) \
+	      $(INCLUDES) -I. -o $@ \
+	      tests/validate_denial.c $(POLICY_SRC) $(WIRE_SRC) $(SANDBOX_SRC) $(LIBS)
+
+.PHONY: check-resolver-validate
+check-resolver-validate: resolverd_debug tests/validate_denial tests/test_resolver_validate.py tests/dnssec_keys.py
+	@echo "  CHECK  resolverd: signature times, replayed denials (dnspython + BIND 9)"
+	@python3 -c 'import dns.dnssec, cryptography' 2>/dev/null || {                  \
+	   echo "  SKIP  python3 dnspython/cryptography not installed"; test "$(CHECK_STRICT)" != 1; exit $$?; }; \
+	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_resolver_validate.py .
+
 # Several SRV, NAPTR, MX or TXT records at one name, written through apid and UPDATE:
 # served, signed, transferred (CLAUDE-wildcard-naptr.md Add 2). Own Valkey; needs
 # python3-dnspython, cryptography and h2.
@@ -4509,7 +4526,7 @@ clean:
 	      $(SIG_GPG) $(SIG_OSSL) \
 	      tests/test_dnssec_verify tests/test_rollover tests/test_name_from_wire \
 	      tests/test_zonemd tests/test_csync tests/test_aggressive_nsec tests/test_ede \
-	      tests/test_dns64 \
+	      tests/test_dns64 tests/validate_denial \
 	      fuzz/fuzz_name_from_wire
 	@echo "  done"
 
@@ -4602,6 +4619,7 @@ help:
 	@echo "  make check-wildcard  RFC 4592 wildcards (every type and depth), RFC 3403 NAPTR fields"
 	@echo "  make check-dname     RFC 6672 DNAME: dnsd, apid, resolverd"
 	@echo "  make check-resolver-types  resolverd: every record type, sizes, cached denials and wildcards"
+	@echo "  make check-resolver-validate  resolverd: signature times, denials replayed for other names"
 	@echo "  make check-rrset-write  Several SRV/NAPTR/MX/TXT at one name through apid and UPDATE"
 	@echo "  make check-ent       Empty non-terminals: zidx index, NODATA not NXDOMAIN, signed ENT denial"
 	@echo "  make check-dashboard-rdata  dashboard shows records stored raw as text (needs Valkey + Flask)"
