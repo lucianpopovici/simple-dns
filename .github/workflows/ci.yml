@@ -516,6 +516,19 @@ jobs:
           sudo apt-get install -y redis-server
           make check-sync-policy CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
+      - name: SCTP, ICMP and UDP health checks
+        if: ${{ !cancelled() }}
+        run: |
+          sudo modprobe sctp || echo "no sctp module: the fallback is tested instead"
+          sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
+          make check-lb-probes CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
+      - name: Least loaded first (SNMP, Prometheus)
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get install -y --no-install-recommends snmpd
+          make check-lb-load CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
       - name: Listen addresses, asked from another network namespace (CLAUDE-anycast.md)
         if: ${{ !cancelled() }}
         # root for the namespaces; the test starts a Valkey of its own in them.

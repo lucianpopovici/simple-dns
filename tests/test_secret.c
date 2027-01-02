@@ -236,6 +236,9 @@ static void test_classes(void) {
         {"acme:account_key", SEC_ACME},
         {"config:tsig_secret_b64", SEC_AUTH},
         {"config:tsig_key_name", SEC_NONE},
+        {"config:lb_radius_secret", SEC_AUTH},
+        {"config:lb_probe_secret:edge", SEC_AUTH},
+        {"config:lb_probe:edge", SEC_NONE},
         {"config:policy_token_key", SEC_TOKEN},
         {"", SEC_NONE},
     };
@@ -265,7 +268,7 @@ static void test_key_tags(void) {
     for (; sec_fixed_name(n); n++)
         if (sec_class_of(sec_fixed_name(n)) == SEC_NONE)
             break;
-    CHECK(n == 12 && !sec_fixed_name(n) && !sec_fixed_name(-1), "fixed names");
+    CHECK(n == 13 && !sec_fixed_name(n) && !sec_fixed_name(-1), "fixed names");
 }
 
 int main(void) {

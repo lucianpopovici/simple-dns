@@ -294,8 +294,10 @@ glance:
   retracts the matching reverse PTR lease in whichever reverse zone is configured
   locally — so discovered hosts get reverse DNS automatically.
 - **Load balancing**: per-response A/AAAA rotation (`config:lb_mode` =
-  `rr`/`random`) plus optional TCP health checks (`config:lb_health_*`) that drop
-  down backends from answers and fail open when all are down. Local serving
+  `rr`/`random`) plus optional health checks (`config:lb_health_*`: TCP, SCTP,
+  ICMP, and DNS, SIP, NTP, GTP, PFCP, RADIUS or QUIC over UDP) that drop down
+  backends from answers and fail open when all are down, and ordering by load
+  (SNMP or Prometheus). Local serving
   policy — set it on the public secondaries; it never travels in AXFR/IXFR.
 - **Multi-zone / provisioning**: `dnsd` serves multiple zones (longest-suffix
   selection, per-zone SOA / DNSSEC keys / AXFR / UPDATE). Catalog zones
@@ -565,8 +567,9 @@ The full schema is in the `dns_server.c` header comment; the most-edited keys:
 | `config:ddns_sweep_secs` | Interval (seconds) of the primary's DDNS lease-expiry sweeper (default 30, 0 = off): replays a silently-expired `ddns:*` lease as a serial bump + IXFR delete + NOTIFY so secondaries converge. |
 | `config:nsid` | NSID string reported via EDNS option 3. |
 | `config:rrl_enabled` / `_rate` / `_window` / `_slip` | Response rate limiting. |
-| `config:lb_mode` | A/AAAA RRset rotation: `none` (default), `rr` (round-robin), `random`. Local serving policy — not zone data. |
-| `config:lb_health_enabled` / `_targets` / `_interval` / `_timeout_ms` | TCP health checks for load-balanced addresses: probe the addresses behind `_targets` (`name[:port],...`, port default 80) every `_interval`s (default 10) with a `_timeout_ms` connect timeout (default 1000); down addresses are dropped from answers, with fail-open when all are down. |
+| `config:lb_mode` | A/AAAA RRset rotation: `none` (default), `rr` (round-robin), `random`, `load` (least loaded first). Local serving policy — not zone data. |
+| `config:lb_health_enabled` / `_targets` / `_interval` / `_timeout_ms` | Health checks for load-balanced addresses: probe the addresses behind `_targets` every `_interval`s (default 10) with a `_timeout_ms` timeout (default 1000); down addresses are dropped from answers, with fail-open when all are down. A target is `name[:port][/check]`, comma-separated. `tcp` (default) connects to the port (default 80). `sctp` opens an association to the port, which it needs, and a multihomed server is probed on one address only: the first in the record that answers; the others it announces share the result. `icmp` sends an echo request and takes no port; `net.ipv4.ping_group_range` must include `dnsd`'s group (it covers IPv6 too). The others send a request over UDP, to the port that is usual for the service unless one is given, and wait for a valid reply; see "Health checks over UDP" below. A name listed more than once must pass all its checks. If this host cannot run a check (no SCTP in the kernel, no ping socket), that is logged once and the addresses stay served. Example: `www.example.com:443,mme.example.com:36412/sctp,gw.example.com/icmp`. |
+| `config:lb_radius_secret` | Shared secret of the `radius` health checks. Stored like the other secrets (`dns-secret set`). |
 | `config:dnssec_nsec_mode` | Denial record type for signed negative answers: `nsec3` (default) or `nsec`. Both use RFC 9824 compact denial. Per-zone override: `config:zone:<zone>:dnssec_nsec_mode`. |
 | `config:nsec3_iters` / `config:nsec3_salt` | NSEC3 parameters (default 0 extra iterations, empty salt — RFC 9276 / RFC 9824 §4). |
 | `config:zsk_validity` (or `config:zone:<zone>:zsk_validity`) | ZSK lifetime in seconds; `dnsd` auto-starts a rollover when the active ZSK is older. `0`/unset = no automatic rollover. |
@@ -595,6 +598,82 @@ The full schema is in the `dns_server.c` header comment; the most-edited keys:
 | `config:mdns_enabled` / `config:mdns_interfaces` | Enable `mdnsd` and its interface allowlist (`"all"` or a comma-separated list; it refuses to start unset). |
 | `config:acme_*`, `config:est_*` | ACME/EST endpoints + identity for `certd`. |
 | `config:dashboard_password_hash` | Dashboard admin password hash (see [Dashboard](#dashboard)). |
+| `config:lb_probe:<name>`, `config:lb_probe_secret:<name>`, `config:lb_probe_ca:<name>` | Profile, credentials and CA of the `snmp=<name>` and `prometheus=<name>` targets: "Least loaded first" below. The secret is stored like the others (`dns-secret set`). |
+| `config:lb_load_answers` | With `lb_mode` `load`: answer with the N least loaded addresses only (default 0: all). |
+| `config:lb_load_ttl` | With `lb_mode` `load`: the highest TTL of an answer that is ordered by load (default 0: `lb_health_interval`). |
+
+**Least loaded first.** With `config:lb_mode` `load`, the addresses of a name are ordered by
+the load of their servers. Two kinds of target find it out:
+
+```
+config:lb_mode            load
+config:lb_health_enabled  1
+config:lb_health_targets  www.example.com:443,www.example.com/snmp=core,app.example.com:8443/prometheus=shop
+```
+
+A profile has one `word value` a line:
+
+| Word | `snmp` | `prometheus` |
+|---|---|---|
+| `version` | `3` (default) or `2c` | |
+| `user` | version 3: the user | user for Basic authentication; without one the secret is a bearer token |
+| `auth` | `sha256` (default), `sha`, `sha224`, `sha384`, `sha512` | `none`: no credentials |
+| `load` | OID of a number, or of a table: then the mean. Default: `hrProcessorLoad`, the CPUs | metric, or `metric{label="value"}`: the sum of the series that match. Default: `node_load1` of node_exporter |
+| `max` | the value that is 100 % (default 100) | a number, or a metric. Default: 100; for `node_load1`, the number of CPUs |
+| `path` | | default `/metrics` |
+| `tls` | | `on` (default) or `off` |
+| `server_name` | | name in the certificate (default: the name in DNS) |
+| `up` | | metric that is above 0 while the application is ready |
+
+The secret is the community (`2c`); the authentication password and, on a second line, the
+privacy password for AES-128 (`3`); or the password or token (`prometheus`). For example:
+
+```
+printf 'user monitor\n' | valkey-cli -x SET config:lb_probe:core
+printf 'path /metrics\nload http_requests_in_flight\nmax http_requests_limit\nup app_ready\n' \
+  | valkey-cli -x SET config:lb_probe:shop
+```
+
+- **Availability.** These targets do not take an address out of the answers: a server whose
+  agent is silent is asked for last, not lost. Use the other checks for that. The exception is
+  a `prometheus` profile with `up`: then the address is down if the metric is 0 or missing, or
+  if the page does not come. Credentials or a certificate that are refused are not held
+  against the server; they are logged.
+- Loads are compared in steps of 10 %, and servers in the same step take turns. Otherwise
+  every client would go to one server until the next round.
+- **`resolverd`** hands on the order as it came from `dnsd`, also from its caches, after
+  validation, behind a CNAME and in the AAAA records that it makes for DNS64. So that it does not keep an old order, `dnsd`
+  lowers the TTL of these answers to `config:lb_load_ttl`. Until that is over, all clients of
+  one `resolverd` get the same first address. Other resolvers may change the order, and that
+  is not supported.
+- `config:lb_load_answers` also works where the client, or its library, changes the order.
+- `load` is a gauge, such as requests in flight or a queue length. Counters, such as
+  `http_requests_total`, only grow and are of no use here.
+- The name has to be a target itself. A load found for one name does not order another.
+- `tls off` sends the password or token in clear text, as `2c` does with the community.
+- In a chroot the system's CAs are usually out of reach: set `config:lb_probe_ca:<name>`.
+- The default CPU table needs an agent with HOST-RESOURCES-MIB, and a view that shows it.
+
+**Health checks over UDP.** UDP has no handshake, so each service gets a request that it
+has to answer. The request is sent twice at most, the second time halfway through the
+timeout. Silence, or an ICMP error, means down.
+
+| Check | Default port | Request | Up if |
+|---|---|---|---|
+| `dns`, `dns=zone` | 53 | SOA query for the zone, or for the zone the name is in | `NOERROR` with an answer |
+| `sip` | 5060 | `OPTIONS` with `Max-Forwards: 0` | any final response but 503 |
+| `ntp` | 123 | client request | synchronised (stratum 1 to 15), or a rate-limit or access-denied reply |
+| `gtp`, `gtp=v1` | 2123 | Echo Request: GTPv2-C, or GTPv1-C with `=v1`. On port 2152: GTP-U | Echo Response, or Version Not Supported |
+| `pfcp` | 8805 | Heartbeat Request | Heartbeat Response |
+| `radius` | 1812 | Status-Server (RFC 5997), signed with `config:lb_radius_secret` | a signed accept |
+| `quic` | 443 | Initial packet of an unknown version | Version Negotiation |
+
+- While a server answers, `gtp` asks it at most once in 60 s and `ntp` once in 16 s,
+  whatever the interval: the GTP specifications forbid more, and NTP servers limit it.
+- `radius`: add `dnsd` as a client on the server, and allow Status-Server
+  (`status_server = yes` in FreeRADIUS). A wrong secret looks like a server that is down.
+- Do not use `gtp` or `pfcp` from a host that is itself a GTP or PFCP peer of that server:
+  the restart counter and time stamp that `dnsd` sends could be taken for that peer's.
 
 ### Multi-zone layout
 

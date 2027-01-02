@@ -86,13 +86,14 @@ def run(vk, tmp):
     pems += ["dnssec:%s%s" % (z, k) for z in ("", ZONE + ":") for k in
              ("zsk", "ksk", "zsk_ed25519", "ksk_ed25519", "ksk_next")]
     secret = {n: pem() for n in pems}
+    secret["config:lb_probe_secret:web"] = "Pr0be&'secret"
     secret.update({n: "S3cret<%d>&\"'" % i for i, n in enumerate(fixed) if n not in secret})
     hashes = {"config:dashboard_password_hash": "scrypt:hash-A",
               "config:eppd_registrar_pw:reg1": "scrypt:hash-B"}
     setting = {"config:zone_name": ZONE, "config:zone_serial": "100", "config:soa_refresh": "3600",
                "config:nsid": "ns1", "schema:version": "1.3",
                "zone:%s:A:www.%s" % (ZONE, ZONE): "300|192.0.2.1"}
-    check(len(fixed) == 12, "(12 fixed names in secret.c)", fixed)
+    check(len(fixed) == 13, "(13 fixed names in secret.c)", fixed)
     for k, x in list(secret.items()) + list(hashes.items()) + list(setting.items()):
         vk.set(k, x)
 

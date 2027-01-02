@@ -58,6 +58,7 @@ static const struct {
     {"config:tsig_secret_b64", SEC_AUTH},
     {"config:ddns_secret", SEC_AUTH},
     {"config:cookie_secret", SEC_AUTH},
+    {"config:lb_radius_secret", SEC_AUTH},
     {"config:policy_token_key", SEC_TOKEN},
 };
 
@@ -85,6 +86,8 @@ sec_class_t sec_class_of(const char *vk_key) {
             return SEC_KSKSIGN;
         return SEC_NONE;
     }
+    if (strncmp(vk_key, SEC_PROBE_PREFIX, sizeof(SEC_PROBE_PREFIX) - 1) == 0)
+        return SEC_AUTH;
     for (size_t i = 0; i < sizeof(g_fixed) / sizeof(g_fixed[0]); i++)
         if (strcmp(vk_key, g_fixed[i].name) == 0)
             return g_fixed[i].cls;
