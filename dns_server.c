@@ -150,7 +150,9 @@
  *   config:forward_allow       IPs/CIDRs allowed recursion (empty = disabled).
  *   config:forward_timeout_ms  Per-upstream wait in ms (default 1500).
  *   config:lb_mode             A/AAAA RRset rotation: none (default) | rr
- *                              (round-robin) | random. Local serving policy
+ *                              (round-robin) | random | load (least loaded
+ *                              first, needs lb_health_enabled and snmp= or
+ *                              prometheus= targets). Local serving policy
  *                              only — not zone data, never travels in AXFR/IXFR.
  *   config:lb_health_enabled   "1" to probe load-balanced A/AAAA addresses
  *                              and drop down ones from answers (fail-open when
@@ -161,6 +163,14 @@
  *                              gtp[=v1], pfcp, radius, quic. lb_probes[] has the
  *                              default ports; sctp needs one, icmp takes none.
  *   config:lb_radius_secret    Shared secret of the /radius checks.
+ *                              snmp=ID and prometheus=ID get the load of the
+ *                              server, for lb_mode=load (lb_load.h).
+ *   config:lb_probe:<ID>        Profile of these: what to ask, and how.
+ *   config:lb_probe_secret:<ID> Its credentials.
+ *   config:lb_probe_ca:<ID>     PEM of the CA to check a Prometheus server with
+ *                              (default: the system's).
+ *   config:lb_load_answers     lb_mode=load: give only the N least loaded
+ *                              addresses (default 0: all, least loaded first).
  *   config:lb_health_interval  Seconds between probe rounds (default 10).
  *   config:lb_health_timeout_ms  Per-probe timeout (default 1000).
  *   config:dnsxl_zones           Comma-separated DNSxL zone suffixes to host
@@ -390,6 +400,7 @@
 #include <stdint.h>
 #include <stdarg.h>
 #include <errno.h>
+#include <limits.h>
 #include <time.h>
 #include <pthread.h>
 #include <signal.h>
@@ -426,6 +437,7 @@
 #include <openssl/bn.h>
 #include <openssl/bio.h>
 #include "dns_wire.h"
+#include "lb_load.h"
 #include "secret_vk.h"
 #include "ksksig.h"
 #include "policy_geo.h"
@@ -1048,8 +1060,9 @@ static pthread_mutex_t g_fwd_mutex = PTHREAD_MUTEX_INITIALIZER;
  * Local serving policy only — not zone data, so it does not travel in AXFR/IXFR
  * and may differ per instance. Rotation never invalidates DNSSEC: emit_rr signs
  * each address RR independently, so reordering the RRset is signature-neutral. */
-typedef enum { LB_NONE = 0, LB_RR, LB_RANDOM } lb_mode_t;
-static lb_mode_t g_lb_mode = LB_NONE; /* config:lb_mode: none|rr|random */
+typedef enum { LB_NONE = 0, LB_RR, LB_RANDOM, LB_LOAD } lb_mode_t;
+static lb_mode_t g_lb_mode = LB_NONE; /* config:lb_mode: none|rr|random|load */
+static int g_lb_load_answers = 0;     /* config:lb_load_answers */
 /* One shared round-robin cursor across all names still yields a uniform
  * per-name distribution; atomic so concurrent workers stay race-free. */
 static _Atomic uint32_t g_lb_counter = 0;
@@ -1083,6 +1096,8 @@ typedef enum {
     LB_PROBE_PFCP,
     LB_PROBE_RADIUS,
     LB_PROBE_QUIC,
+    LB_PROBE_SNMP,
+    LB_PROBE_PROMETHEUS,
     LB_PROBE_COUNT
 } lb_probe_t;
 /* LB_UNKNOWN: this host could not run the check (no SCTP in the kernel, no right
@@ -1093,9 +1108,12 @@ typedef struct {
     char ip[INET6_ADDRSTRLEN];
     int port;
     lb_probe_t proto;
-    char arg[256]; /* dns: the zone to ask for; gtp: "v1" */
+    char arg[256]; /* dns: the zone to ask for; gtp: "v1"; snmp,
+                    * prometheus: the profile */
     long when;     /* lb_now_ms() of the probe */
     int up;        /* LB_UP / LB_DOWN / LB_UNKNOWN */
+    int load;      /* percent; -1 = not known */
+    char why[128]; /* snmp, prometheus: what is wrong */
 } lb_health_entry_t;
 /* Current health table, rebuilt each probe round and swapped under the mutex.
  * The query path reads it only when health checking is enabled. */
@@ -3353,6 +3371,8 @@ static void config_load_from_valkey(void) {
                 mode = LB_RR;
             else if (strcasecmp(lb, "random") == 0)
                 mode = LB_RANDOM;
+            else if (strcasecmp(lb, "load") == 0)
+                mode = LB_LOAD;
             else if (strcasecmp(lb, "none") != 0)
                 dns_log(LOG_WARNING, "[LB] unknown lb_mode '%s' — rotation disabled\n", lb);
         }
@@ -3361,6 +3381,7 @@ static void config_load_from_valkey(void) {
     }
     /* Load-balancing health checks (CLAUDE-loadbalance.md Gap 2). */
     GSD("lb_health_targets", g_lb_health_targets, "");
+    GID("lb_load_answers", g_lb_load_answers, 0);
     GID("lb_health_interval", g_lb_health_interval, 10);
     GID("lb_health_timeout_ms", g_lb_health_timeout_ms, 1000);
     GID("lb_health_enabled", g_lb_health_enabled, 0);
@@ -8138,6 +8159,20 @@ static int lb_ip_is_up(const char *name, const char *ip) {
     return own || shared_ok || !shared_down;
 }
 
+/* The load of `ip` for the order of answers: the highest that the checks of this name
+ * found, in steps of 10 percent, so that servers about equally loaded take turns.
+ * Not known: behind all others. Caller must hold g_lb_health_mutex. */
+#define LB_LOAD_UNKNOWN INT_MAX
+static int lb_ip_load(const char *name, const char *ip) {
+    int load = -1;
+    for (int i = 0; i < g_lb_health_count; i++) {
+        const lb_health_entry_t *e = &g_lb_health[i];
+        if (e->load > load && strcmp(e->ip, ip) == 0 && lb_target_covers(e->name, name))
+            load = e->load;
+    }
+    return load < 0 ? LB_LOAD_UNKNOWN : load / 10;
+}
+
 /* Emit a multi-address A/AAAA RRset from a stored "ttl|ip|ip|..." value,
  * applying load-balancing rotation (config:lb_mode) to the emission order
  * (CLAUDE-loadbalance.md Gap 1) and, when health checking is enabled (Gap 2),
@@ -8200,6 +8235,30 @@ static int emit_addr_rrset(uint8_t *resp, int off, int resp_len, const char *nam
             pthread_mutex_unlock(&g_stat_mutex);
         }
     }
+    /* 1c. least loaded first. Equals take turns; if nothing is known, all do. */
+    if (g_lb_mode == LB_LOAD && g_lb_health_enabled) {
+        char *by_load[LB_MAX_ADDRS];
+        int load[LB_MAX_ADDRS], known = 0;
+        const int turn = (int) (atomic_fetch_add(&g_lb_counter, 1u) % (uint32_t) sn);
+        pthread_mutex_lock(&g_lb_health_mutex);
+        for (int i = 0; i < sn; i++) {
+            char *ip = set[(turn + i) % sn];
+            int l = lb_ip_load(name, ip), at = i;
+            known |= l != LB_LOAD_UNKNOWN;
+            for (; at > 0 && load[at - 1] > l; at--) {
+                load[at] = load[at - 1];
+                by_load[at] = by_load[at - 1];
+            }
+            load[at] = l;
+            by_load[at] = ip;
+        }
+        pthread_mutex_unlock(&g_lb_health_mutex);
+        for (int i = 0; i < sn; i++)
+            healthy[i] = by_load[i];
+        set = healthy;
+        if (known && g_lb_load_answers > 0 && g_lb_load_answers < sn)
+            sn = g_lb_load_answers;
+    }
     /* 2. pick rotation start (over the emitted set).
      * lb_mode takes precedence; RFC 1794 per-name rotation applies when none. */
     int start = 0;
@@ -8207,6 +8266,8 @@ static int emit_addr_rrset(uint8_t *resp, int off, int resp_len, const char *nam
         start = (int) (atomic_fetch_add(&g_lb_counter, 1u) % (uint32_t) sn);
     else if (g_lb_mode == LB_RANDOM)
         start = rand() % sn;
+    else if (g_lb_mode == LB_LOAD)
+        start = 0;
     else
         start = rr_rotate_offset(name, sn);
     /* 3. emit rotated */
@@ -13948,9 +14009,15 @@ static const struct {
     [LB_PROBE_PFCP] = {"pfcp", 8805, 0},
     [LB_PROBE_RADIUS] = {"radius", 1812, 0},
     [LB_PROBE_QUIC] = {"quic", 443, 0},
+    [LB_PROBE_SNMP] = {"snmp", 161, 0},
+    [LB_PROBE_PROMETHEUS] = {"prometheus", 9090, 0},
 };
 static const char *lb_proto_name(lb_probe_t p) {
     return lb_probes[p].name;
+}
+/* These tell how loaded a server is, and say that it is down only if the profile asks. */
+static int lb_is_load(lb_probe_t p) {
+    return p == LB_PROBE_SNMP || p == LB_PROBE_PROMETHEUS;
 }
 
 /* `ip` as a socket address; 0 if it is not one. */
@@ -14053,14 +14120,13 @@ static void lb_sctp_peers(int fd, lb_peers_t *peers) {
 
 /* Non-blocking TCP or SCTP connect probe. For SCTP, `peers` gets the addresses the
  * server announced. */
-static int lb_connect_probe(const char *ip, int port, lb_probe_t proto, int timeout_ms,
-                            lb_peers_t *peers) {
+static int lb_connect_probe(const lb_health_entry_t *e, int timeout_ms, lb_peers_t *peers) {
     struct sockaddr_storage ss;
-    socklen_t slen = lb_sockaddr(ip, port, &ss);
+    socklen_t slen = lb_sockaddr(e->ip, e->port, &ss);
     if (!slen)
         return LB_DOWN;
-    int fd = lb_probe_socket(ss.ss_family, SOCK_STREAM, proto == LB_PROBE_SCTP ? IPPROTO_SCTP : 0,
-                             proto);
+    int fd = lb_probe_socket(ss.ss_family, SOCK_STREAM,
+                             e->proto == LB_PROBE_SCTP ? IPPROTO_SCTP : 0, e->proto);
     if (fd < 0)
         return LB_UNKNOWN;
     int up = LB_DOWN;
@@ -14076,7 +14142,7 @@ static int lb_connect_probe(const char *ip, int port, lb_probe_t proto, int time
                 up = LB_UP;
         }
     }
-    if (up == LB_UP && proto == LB_PROBE_SCTP)
+    if (up == LB_UP && e->proto == LB_PROBE_SCTP)
         lb_sctp_peers(fd, peers);
     close(fd);
     return up;
@@ -14450,8 +14516,13 @@ static const char *lb_parse_target(char *tok, int *port, lb_probe_t *proto, cons
         return "no such check";
     if (**arg && *proto == LB_PROBE_GTP && strcasecmp(*arg, "v1") != 0)
         return "gtp only takes =v1";
-    if (**arg && *proto != LB_PROBE_DNS && *proto != LB_PROBE_GTP)
-        return "only dns and gtp take an argument";
+    if (lb_is_load(*proto) &&
+        (!**arg || strlen(*arg) > 32 ||
+         strspn(*arg, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") !=
+             strlen(*arg)))
+        return "it needs the name of a profile (config:lb_probe:<name>)";
+    if (**arg && *proto != LB_PROBE_DNS && *proto != LB_PROBE_GTP && !lb_is_load(*proto))
+        return "this check takes no argument";
     const int def = lb_probes[*proto].port;
     if (def == LB_PORT_NONE)
         return colon ? "icmp takes no port" : NULL;
@@ -14467,16 +14538,68 @@ static int lb_same_check(const lb_health_entry_t *a, const lb_health_entry_t *b)
            strcasecmp(a->arg, b->arg) == 0;
 }
 
-/* The secret of the /radius checks; 0 if there is none to use, logged once. */
-static int lb_radius_secret(char *out, size_t sz) {
-    static int warned;
-    int ok =
-        vk_read_secret("config:lb_radius_secret", out, (int) sz, NULL) == SEC_READ_OK && out[0];
-    if (!ok && !warned)
-        dns_log(LOG_WARNING, "[LB] cannot run radius checks: config:lb_radius_secret is not set or "
-                             "cannot be read; those addresses stay served\n");
-    warned = !ok;
+/* Where the secret of this check is kept; NULL if it needs none. */
+static const char *lb_secret_key(lb_probe_t proto) {
+    if (proto == LB_PROBE_RADIUS)
+        return "config:lb_radius_secret";
+    return NULL;
+}
+
+/* Read it; 0 if there is none to use, logged once. */
+static int lb_secret_load(const char *key, lb_probe_t proto, char *out, size_t sz) {
+    static uint8_t warned[LB_PROBE_COUNT];
+    int ok = vk_read_secret(key, out, sz, NULL) == SEC_READ_OK && out[0];
+    if (!ok) {
+        out[0] = 0;
+        if (!warned[proto])
+            dns_log(LOG_WARNING,
+                    "[LB] cannot run %s checks: %s is not set or cannot be read; those addresses "
+                    "stay served\n",
+                    lb_proto_name(proto), key);
+    }
+    warned[proto] = !ok;
     return ok;
+}
+
+/* Ask for the load. The profile is read each time: an operator who corrects it sees the
+ * effect at once. Without one the address stays served, with its load not known. */
+static void lb_load_probe(lb_health_entry_t *e, int timeout_ms) {
+    enum { SZ = 8192 };
+    char key[96], *profile = calloc(3, SZ);
+    e->up = LB_UNKNOWN;
+    if (!profile)
+        return;
+    char *secret = profile + SZ, *ca = secret + SZ;
+    snprintf(key, sizeof(key), "config:lb_probe:%.32s", e->arg);
+    int have = vk_get(key, profile, SZ);
+    if (!have) {
+        snprintf(e->why, sizeof(e->why), "%s is not set or cannot be read", key);
+        goto out;
+    }
+    snprintf(key, sizeof(key), "config:lb_probe_ca:%.32s", e->arg);
+    if (!vk_get(key, ca, SZ))
+        ca[0] = 0;
+    snprintf(key, sizeof(key), "config:lb_probe_secret:%.32s", e->arg);
+    if (vk_read_secret(key, secret, SZ, NULL) < 0) {
+        snprintf(e->why, sizeof(e->why), "%s cannot be read", key);
+        goto out;
+    }
+    lbl_target_t t = {.kind = e->proto == LB_PROBE_SNMP ? LBL_SNMP : LBL_PROMETHEUS,
+                      .name = e->name,
+                      .ip = e->ip,
+                      .port = e->port,
+                      .timeout_ms = timeout_ms,
+                      .profile = profile,
+                      .secret = secret,
+                      .ca_pem = ca};
+    lbl_result_t res;
+    lbl_probe(&t, &res);
+    e->load = res.load;
+    e->up = res.up < 0 ? LB_UNKNOWN : res.up ? LB_UP : LB_DOWN;
+    safe_strcpy(e->why, res.why, sizeof(e->why));
+out:
+    OPENSSL_cleanse(profile, 3 * SZ);
+    free(profile);
 }
 
 /* One probe round: gather every address behind every configured target, probe
@@ -14491,7 +14614,8 @@ static void lb_health_probe_round(void) {
     lb_health_entry_t *next = calloc(LB_HEALTH_MAX, sizeof(lb_health_entry_t));
     if (!next)
         return;
-    int nn = 0, secret_ok = -1;
+    int nn = 0, secret_ok = 1;
+    const char *secret_of = NULL; /* the key that secret was read from */
     char secret[256] = "";
     char *sp = NULL;
     for (char *tok = strtok_r(targets, ",", &sp); tok && nn < LB_HEALTH_MAX;
@@ -14513,8 +14637,11 @@ static void lb_health_probe_round(void) {
             zone_entry_t *z = zone_for_qname(tok);
             arg = z ? z->name : g_zone_name;
         }
-        if (proto == LB_PROBE_RADIUS && secret_ok < 0)
-            secret_ok = lb_radius_secret(secret, sizeof(secret));
+        const char *skey = lb_secret_key(proto);
+        if (skey && (!secret_of || strcmp(skey, secret_of) != 0)) {
+            secret_ok = lb_secret_load(skey, proto, secret, sizeof(secret));
+            secret_of = skey;
+        }
         char addrs[LB_MAX_ADDRS][INET6_ADDRSTRLEN];
         int na = lb_addrs_for_name(tok, addrs, LB_MAX_ADDRS);
         /* A multihomed SCTP server is probed on one address, the first of the record
@@ -14528,10 +14655,13 @@ static void lb_health_probe_round(void) {
             e->proto = proto;
             safe_strcpy(e->arg, arg, sizeof(e->arg));
             e->when = lb_now_ms();
+            e->load = -1;
             int known = 0;
             for (int j = 0; j < nn && !known; j++)
                 if (lb_same_check(&next[j], e)) {
                     e->up = next[j].up;
+                    e->load = next[j].load;
+                    safe_strcpy(e->why, next[j].why, sizeof(e->why));
                     known = 1;
                 }
             struct in6_addr a6;
@@ -14550,13 +14680,15 @@ static void lb_health_probe_round(void) {
                     known = 1;
                 }
             if (!known) {
-                if (proto == LB_PROBE_RADIUS && !secret_ok) {
+                if (skey && !secret_ok) {
                     e->up = LB_UNKNOWN;
+                } else if (lb_is_load(proto)) {
+                    lb_load_probe(e, timeout_ms);
                 } else if (lb_exchanges[proto].build) {
                     e->up = lb_exchange_probe(e, secret, timeout_ms);
                 } else {
                     lb_peers_t got = {0};
-                    e->up = lb_connect_probe(e->ip, port, proto, timeout_ms, &got);
+                    e->up = lb_connect_probe(e, timeout_ms, &got);
                     for (int j = 0; j < got.n && peers.n < LB_MAX_ADDRS; j++)
                         peers.a[peers.n++] = got.a[j];
                 }
@@ -14569,12 +14701,20 @@ static void lb_health_probe_round(void) {
     pthread_mutex_lock(&g_lb_health_mutex);
     for (int i = 0; i < nn; i++) {
         int prev = LB_UNKNOWN;
+        const char *why = "";
         for (int j = 0; j < g_lb_health_count; j++)
             if (lb_same_check(&g_lb_health[j], &next[i]) &&
                 strcmp(g_lb_health[j].name, next[i].name) == 0) {
                 prev = g_lb_health[j].up;
+                why = g_lb_health[j].why;
                 break;
             }
+        if (strcmp(why, next[i].why) != 0)
+            dns_log(next[i].why[0] ? LOG_WARNING : LOG_NOTICE, "[LB] %s %s (%s=%s, port %d): %s\n",
+                    next[i].name, next[i].ip, lb_proto_name(next[i].proto), next[i].arg,
+                    next[i].port, next[i].why[0] ? next[i].why : "answers again");
+        if (next[i].load >= 0)
+            dns_log(LOG_DEBUG, "[LB] %s %s load %d%%\n", next[i].name, next[i].ip, next[i].load);
         if (prev != next[i].up)
             dns_log(LOG_NOTICE, "[LB] %s %s (%s, port %d) is %s\n", next[i].name, next[i].ip,
                     lb_proto_name(next[i].proto), next[i].port,
@@ -14592,7 +14732,7 @@ static void lb_health_probe_round(void) {
 static void *lb_health_thread(void *arg) {
     (void) arg;
     for (;;) {
-        if (g_lb_health_enabled && g_lb_health_targets[0])
+        if (g_lb_health_enabled) /* without targets too: that empties the table */
             lb_health_probe_round();
         int interval = g_lb_health_interval > 0 ? g_lb_health_interval : 10;
         sleep((unsigned) interval);
@@ -16346,7 +16486,10 @@ int main(int argc, char **argv) {
     dns_log(LOG_INFO, "║  Forwarding (out-of-zone)                   %s               ║\n",
             (g_forward_enabled && g_forward_allow[0]) ? "ENABLED " : "disabled");
     dns_log(LOG_INFO, "║  A/AAAA load-balancing                      %-20s       ║\n",
-            g_lb_mode == LB_RR ? "round-robin" : (g_lb_mode == LB_RANDOM ? "random" : "none"));
+            g_lb_mode == LB_RR       ? "round-robin"
+            : g_lb_mode == LB_RANDOM ? "random"
+            : g_lb_mode == LB_LOAD   ? "least loaded"
+                                     : "none");
     dns_log(LOG_INFO, "║  LB health checks                           %-20s       ║\n",
             g_lb_health_enabled ? "enabled" : "disabled");
     dns_log(LOG_INFO, "║  DNS Cookies                                enabled               ║\n");

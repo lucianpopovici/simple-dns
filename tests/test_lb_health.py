@@ -232,10 +232,10 @@ def udp(exe):
     servers, want, every, host = {}, {}, {}, 0
     for name, (_, port, each) in cases.items():
         every[name], want[name], servers[name] = [], [], []
-        for answer, up in each + [(None, 0)]:  # and one address where nothing listens
+        for answer, up in each + [("nobody", 0)]:  # and one address where nothing listens
             host += 1
             every[name].append(ip % host)
-            if answer:
+            if answer != "nobody":
                 servers[name].append(Udp(ip % host, port, answer))
             if up:
                 want[name].append(ip % host)
@@ -317,7 +317,7 @@ def main(exe):
     }
     targets = ["%s:%d/sctp" % (n(x), PORT) for x in ("sc", "*.wc", "mh", "none", "sc6")]
     targets += [n("ic") + "/icmp", n("ic6") + "/ICMP", n("both") + "/icmp", "%s:%d" % (n("both"), PORT)]
-    targets += [n("bad4") + "/gtp=v3", n("bad5") + "/sip=x"]
+    targets += [n("bad4") + "/gtp=v3", n("bad5") + "/sip=x", n("bad6") + "/snmp", n("bad7") + "/prometheus=/x"]
     targets += [n("bad1") + ":1/quick", n("bad2") + "/sctp", n("bad3") + ":1/icmp"]
     v = K.Valkey()
     K.running.append(v.proc)
@@ -389,7 +389,8 @@ def main(exe):
     text = d.text()
     for name, why in (("bad1", "no such check"), ("bad2", "sctp needs a port"),
                       ("bad3", "icmp takes no port"), ("bad4", "gtp only takes =v1"),
-                      ("bad5", "only dns and gtp take an argument")):
+                      ("bad5", "this check takes no argument"),
+                      ("bad6", "it needs the name of a profile"), ("bad7", "it needs the name of a profile")):
         line = [x for x in text.splitlines() if "health target '%s" % n(name) in x]
         check(len(line) == 1 and why in line[0], "refused, and logged once: " + why, line)
     check(d.alive() and "ERROR: AddressSanitizer" not in d.text() and "runtime error" not in d.text(),

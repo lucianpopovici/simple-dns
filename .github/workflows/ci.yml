@@ -311,6 +311,12 @@ jobs:
           sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
           make check-lb-probes CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
+      - name: Least loaded first (SNMP, Prometheus)
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get install -y --no-install-recommends snmpd
+          make check-lb-load CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
       - name: AXFR completeness (runtime zone:* / ddns:* records)
         if: ${{ !cancelled() }}
         env:

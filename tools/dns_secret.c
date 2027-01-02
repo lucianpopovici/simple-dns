@@ -166,7 +166,7 @@ static names_t all_secrets(void) {
     for (int i = 0; sec_fixed_name(i); i++)
         if (get(sec_fixed_name(i), &r))
             add_name(&l, sec_fixed_name(i));
-    if (scan(&g.c, "dnssec:*", 1, &l) < 0)
+    if (scan(&g.c, "dnssec:*", 1, &l) < 0 || scan(&g.c, SEC_PROBE_PREFIX "*", 1, &l) < 0)
         die("Valkey refuses SCAN, or the connection is lost; run the command again");
     return l;
 }

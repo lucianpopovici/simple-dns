@@ -86,6 +86,7 @@ def run(vk, tmp):
     pems += ["dnssec:%s%s" % (z, k) for z in ("", ZONE + ":") for k in
              ("zsk", "ksk", "zsk_ed25519", "ksk_ed25519", "ksk_next")]
     secret = {n: pem() for n in pems}
+    secret["config:lb_probe_secret:web"] = "Pr0be&'secret"
     secret.update({n: "S3cret<%d>&\"'" % i for i, n in enumerate(fixed) if n not in secret})
     hashes = {"config:dashboard_password_hash": "scrypt:hash-A",
               "config:eppd_registrar_pw:reg1": "scrypt:hash-B"}

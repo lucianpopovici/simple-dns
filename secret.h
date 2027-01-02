@@ -15,6 +15,7 @@
 #include <stddef.h>
 
 #define SEC_PREFIX "enc:v1:"
+#define SEC_PROBE_PREFIX "config:lb_probe_secret:" /* + the name of a health-check profile */
 #define SEC_KID_MAX 32
 #define SEC_KEYS_MAX 16
 #define SEC_FILE_MAX 8192

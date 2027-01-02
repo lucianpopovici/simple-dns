@@ -17,6 +17,8 @@ CLASS_OF = {"cert:current": "tls", "config:tls_key_pem": "tls", "config:eppd_tls
 
 
 def key_for(name):
+    if name.startswith("config:lb_probe_secret:"):
+        return KEYS["auth"]
     return KEYS["dnssec" if name.startswith("dnssec:") else CLASS_OF[name]]
 
 

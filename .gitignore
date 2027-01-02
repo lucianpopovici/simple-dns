@@ -68,6 +68,7 @@ tests/test_policy
 tests/test_secret
 fuzz/fuzz_secret
 fuzz/fuzz_keys
+fuzz/fuzz_lb_load
 tests/test_policy_speed
 tools/policy-test
 tools/dns-secret

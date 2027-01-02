@@ -237,6 +237,8 @@ static void test_classes(void) {
         {"config:tsig_secret_b64", SEC_AUTH},
         {"config:tsig_key_name", SEC_NONE},
         {"config:lb_radius_secret", SEC_AUTH},
+        {"config:lb_probe_secret:edge", SEC_AUTH},
+        {"config:lb_probe:edge", SEC_NONE},
         {"config:policy_token_key", SEC_TOKEN},
         {"", SEC_NONE},
     };
