@@ -3762,7 +3762,7 @@ static void upd_bump(upd_t *u, zone_entry_t *z, char jop, const char *name, cons
     char ikey[600];
     zone_serial_key(z->name, ikey, sizeof(ikey));
     upd_bump_t *e = &u->bumps[u->nbumps++];
-    *e = (upd_bump_t){.z = z, .op = u->b.n, .jop = jop};
+    *e = (upd_bump_t) {.z = z, .op = u->b.n, .jop = jop};
     if (jop) {
         e->name = strdup(name);
         e->val = strdup(val);
@@ -12433,7 +12433,7 @@ static int xfr_apply(const char *zone, xfr_rec_t *recs, int n, uint32_t serial, 
     int no = vk_list_keys_strict(pat, &old);
     char **new = calloc((size_t) (n > 0 ? n : 1), sizeof(*new));
     int nn = 0;
-    int ok = no >= 0 && new &&xfr_mark(zone, xfr_is_loaded(zone) ? "partial" : "loading");
+    int ok = no >= 0 && new && xfr_mark(zone, xfr_is_loaded(zone) ? "partial" : "loading");
     if (n > 1)
         qsort(recs, (size_t) n, sizeof(*recs), xfr_rec_cmp);
     for (int i = 0, end; ok && i < n; i = end) {
@@ -12469,7 +12469,7 @@ static int xfr_apply(const char *zone, xfr_rec_t *recs, int n, uint32_t serial, 
     for (int i = 0; i < no; i++)
         free(old[i]);
     free(old);
-    for (int i = 0; new &&i < nn; i++)
+    for (int i = 0; new && i < nn; i++)
         free(new[i]);
     free(new);
     return ok && xfr_commit(zone, serial);
@@ -12900,7 +12900,7 @@ static int xfr_pull(const char *zone) {
                         break;
                     }
                     if (mode == 0)
-                        mode = 2; /* a 2nd SOA before any data RR → incremental */
+                        mode = 2;                  /* a 2nd SOA before any data RR → incremental */
                     in_add = (soa_count % 2 == 1); /* odd: additions, even: deletions */
                     continue;
                 }
@@ -13116,7 +13116,7 @@ static int xfr_check_loaded(void) {
 
 /* xfr_next_check of a zone while the refresh thread pulls it. A kick sets 0 over it, and
  * the pull that is under way must then not put the refresh timer back. */
-#define XFR_PULLING ((time_t) - 1)
+#define XFR_PULLING ((time_t) -1)
 
 static void *xfr_refresh_thread(void *arg) {
     (void) arg;
@@ -16158,11 +16158,11 @@ static void listener_add(int fd, listener_kind_t kind, int relay) {
         close(fd);
         return;
     }
-    g_listeners[g_nlisteners++] = (listener_t){.fd = fd, .kind = kind, .relay = relay};
+    g_listeners[g_nlisteners++] = (listener_t) {.fd = fd, .kind = kind, .relay = relay};
 }
 
 static void worker_add(int fd, int relay) {
-    g_workers[g_nworkers] = (udp_worker_t){.sock = fd, .id = g_nworkers, .relay = relay};
+    g_workers[g_nworkers] = (udp_worker_t) {.sock = fd, .id = g_nworkers, .relay = relay};
     g_nworkers++;
 }
 
