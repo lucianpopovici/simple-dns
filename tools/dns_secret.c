@@ -852,7 +852,7 @@ static int show(const char *name) {
 
 /* ── copy: the DNSSEC keys to the secondaries (CLAUDE-ha-dr.md, Add 4) ────── */
 
-/* What dnsd keeps for a zone under dnssec:<zone>:. The first eight are private keys; then the
+/* What dnsd keeps for a zone under dnssec:<zone>:. The first ten are private keys; then the
  * public ones of a KSK in an HSM. Its signatures, sig:<hash>, come along (CLAUDE-ksk-hsm.md). */
 static const char *const g_members[] = {"ksk",
                                         "ksk_ed25519",
@@ -862,6 +862,8 @@ static const char *const g_members[] = {"ksk",
                                         "ksk_ed25519_next",
                                         "zsk_next",
                                         "zsk_ed25519_next",
+                                        "ksk_revoked",
+                                        "ksk_ed25519_revoked",
                                         "ksk_pub",
                                         "ksk_ed25519_pub",
                                         "ksk_next_pub",
@@ -873,13 +875,16 @@ static const char *const g_members[] = {"ksk",
                                         "ksk_rollover_seen",
                                         "zsk_rollover_seen",
                                         "ksk_source",
-                                        "ksk_next_source"};
+                                        "ksk_next_source",
+                                        "ksk_revoke"};
 enum {
-    NPRIVATE = 8,
-    KSK_PUB = 8,
-    NKEYS = 12,
-    KSK_ROLLOVER = 12,
-    ZSK_ROLLOVER = 13,
+    KSK_REVOKED = 8,
+    NPRIVATE = 10,
+    KSK_PUB = 10,
+    NKEYS = 14,
+    KSK_ROLLOVER = 14,
+    ZSK_ROLLOVER = 15,
+    KSK_REVOKE = 22,
     NMEMBERS = sizeof(g_members) / sizeof(g_members[0])
 };
 
@@ -970,12 +975,18 @@ static int zkeys_public(const char *zone, const zkeys_t *z, dns_keyset_t *ks) {
     /* made, but not published yet */
     int zprep = begins(z->val[ZSK_ROLLOVER], "prepare");
     int kprep = begins(z->val[KSK_ROLLOVER], "prepare") || begins(z->val[KSK_ROLLOVER], "replace");
+    /* a revoked KSK, which is not published beside one in an HSM */
+    int revoked = z->val[KSK_REVOKE] != NULL;
+    for (int i = KSK_PUB; i < NKEYS; i++)
+        revoked = revoked && !z->val[i];
     memset(ks, 0, sizeof(*ks));
     for (int i = 0; i < NKEYS; i++) {
         char name[360], ds[65];
         int alg;
         unsigned tag;
-        if (!z->val[i] || (zprep && strstr(g_members[i], "zsk") && strstr(g_members[i], "_next")) ||
+        int old = i == KSK_REVOKED || i == KSK_REVOKED + 1;
+        if (!z->val[i] || (old && !revoked) ||
+            (zprep && strstr(g_members[i], "zsk") && strstr(g_members[i], "_next")) ||
             (kprep && strstr(g_members[i], "ksk") && strstr(g_members[i], "_next")))
             continue;
         snprintf(name, sizeof(name), "dnssec:%.255s:%s", zone, g_members[i]);
@@ -992,6 +1003,8 @@ static int zkeys_public(const char *zone, const zkeys_t *z, dns_keyset_t *ks) {
                     rc == SEC_OK ? "not a key" : sec_strerror(rc));
             return -1;
         }
+        if (old)
+            ks->key[ks->nkey][1] |= 0x80; /* REVOKE (RFC 5011 7) */
         ks->len[ks->nkey++] = n;
         if (i == (commit ? 6 : 2) || i == (commit ? 7 : 3))
             ks->sig[ks->nsig++] = (uint16_t) tag;

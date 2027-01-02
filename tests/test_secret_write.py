@@ -84,7 +84,7 @@ def with_require(path, *classes):
 def keys(v):
     """The private keys stored for all zones."""
     names = [k for k in v("KEYS", "dnssec:*") if k.split(":")[-1].startswith(("zsk", "ksk")) and
-             not k.endswith(("_rollover", "_created", "_seen"))]
+             not k.endswith(("_rollover", "_created", "_seen", "_revoke"))]
     return {k: v("GET", k) for k in names}
 
 
@@ -116,8 +116,8 @@ def dnsd(v, m, exe, log, kd):
     d = Dnsd(exe, log, DNS_SECRETS_FILE=kf)
     ok = rollover(v, d, "zsk") and rollover(v, d, "ksk")
     k = keys(v)
-    check(ok and len(k) == 8 and all(x.startswith("-----BEGIN") for x in k.values()),
-          "keys are made and rolled in plaintext, as before", list(k))
+    check(ok and len(k) == 10 and all(x.startswith("-----BEGIN") for x in k.values()),
+          "keys are made and rolled in plaintext, with the revoked KSK", list(k))
     check(v("GET", "schema:version") == "1.3", "the schema version is not touched")
     d.stop()
 

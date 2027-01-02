@@ -961,7 +961,7 @@ int schema_version_check(const char *stored);
 
 /* ── Which DNSSEC keys a server uses for a zone ───────────────────────────── */
 
-#define KEYSET_MAX 8 /* two algorithms, KSK and ZSK, current and next */
+#define KEYSET_MAX 10 /* two algorithms: KSK and ZSK, current and next, and a revoked KSK */
 typedef struct {
     int nkey, nsig;
     int len[KEYSET_MAX];

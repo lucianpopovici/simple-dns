@@ -50,8 +50,7 @@ anchor says that it is signed, so that is for the operator to change.
 
 ## Open
 
-- `dnsd` does not set the REVOKE bit when a KSK retires. So `resolverd` goes on trusting the old one until it is out of the
-  file and out of `DNSSEC_TRUST_ANCHORS`.
+- ~~`dnsd` does not set the REVOKE bit when a KSK retires~~: done, `CLAUDE-ksk-revoke.md`.
 - CD does not switch validation off (RFC 4035 3.2.2).
 
 ## Acceptance

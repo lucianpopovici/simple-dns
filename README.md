@@ -576,6 +576,7 @@ The full schema is in the `dns_server.c` header comment; the most-edited keys:
 | `config:ksk_validity` (or `config:zone:<zone>:ksk_validity`) | KSK lifetime in seconds; `dnsd` auto-starts a Double-Signature KSK rollover (RFC 6781 §4.1.2) when the active KSK is older. `0`/unset = no automatic rollover. |
 | `config:zone:<zone>:ksk_rollover_request` | Manual trigger to start a KSK rollover for that zone now (edge-triggered). Not started while a ZSK rollover is mid-flight. |
 | `config:ksk_publish_hold` / `config:ksk_commit_hold` | How long the two phases of a KSK rollover last at least (seconds, defaults 3600; per-zone overridable). They also wait for the parent's DS: see "KSK rollovers and the parent" |
+| `config:ksk_revoke_hold` | How long the old KSK is published as revoked after a rollover (seconds, default 2592000; per-zone overridable; `0`: not) |
 | `config:ksk_wait_ds` (or `config:zone:<zone>:ksk_wait_ds`) | `1` (default): each phase of a KSK rollover waits until the parent has changed the DS. `0`: time alone decides; if the parent is late, the zone is bogus |
 | `config:parent_servers` (or `config:zone:<zone>:parent_servers`) | `HOST[:PORT] ...`: where `dns-secret ds-check` asks for the DS. Unset: the name servers of the parent, found through the resolver of the host |
 | `config:metrics_port` | `dnsd` localhost metrics/health port (default 8054). |
@@ -822,8 +823,8 @@ The user that `resolverd` runs as (`nobody`, or `RESOLVERD_USER`) must be able t
   line to add to `DNSSEC_TRUST_ANCHORS`. Do that: if the file is lost, only what is configured counts.
 - **For zones on `dnsd`, set `config:ksk_publish_hold` to `2764800` (32 days) before the rollover.** The default is an
   hour, and then the old KSK can be gone before the new one is trusted: the zone would be SERVFAIL.
-- A KSK that its zone revokes is never trusted again. `dnsd` does not revoke. Take an old KSK out of the
-  configuration and out of the file yourself, while `resolverd` is stopped.
+- A KSK that its zone revokes is never trusted again, also if it is still configured. `dnsd` does that at the end of a
+  rollover (see "The old KSK is revoked").
 
 **Release note:** with anchors, records that an older release left in Valkey are looked up again, once.
 
@@ -899,6 +900,18 @@ minutes. Without it, no KSK rollover goes on:
 It asks every server of the parent, over TCP; one that does not answer holds the rollover
 up. `dnsd` logs once an hour what it waits for, and `/metrics` has
 `dns_ksk_rollover_waiting_for_ds`. A zone without any DS at the parent does not wait.
+
+### The old KSK is revoked
+
+At the end of a KSK rollover the old KSK stays in DNSKEY for 30 more days, with the REVOKE bit, and signs the set.
+Resolvers that follow RFC 5011 (`DNSSEC_ANCHOR_FILE` of `resolverd`, `auto-trust-anchor-file` of Unbound) then stop trusting it.
+Others ignore it. Its private key stays in Valkey until the end of that time.
+
+- `config:ksk_revoke_hold` (or per zone): how long, in seconds. `0` switches it off.
+- For such resolvers set `config:ksk_publish_hold` to `2764800` (32 days) too: they trust a new KSK only after 30 days.
+- **Upgrade all servers of the zone, and `dns-secret`, before the next KSK rollover.** An older secondary does not publish
+  the revoked key, and `dns-secret copy` then reports that the copy does not work.
+- It is not done if the old or the new KSK is in an HSM. Take the old one out of the resolvers by hand.
 
 ### A KSK in an HSM
 

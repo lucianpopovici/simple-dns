@@ -59,6 +59,7 @@ reference-only RFCs. Keep this in sync when adding or promoting items.
 | `CLAUDE-resolver-types.md` | resolverd, libdnswire | Records of every type, UDP sizes, RFC 8198 wildcard proof — **built** 2027-01-02 (`make check-resolver-types`). |
 | `CLAUDE-resolver-validate.md` | resolverd | Signature times, denials that fit the question, validated refresh — **built** 2027-01-02 (`make check-resolver-validate`) |
 | `CLAUDE-resolver-anchors.md` | resolverd | Anchors with a zone: unsigned answers refused, DS chain, wildcard proof, `--flush` — **built** 2027-01-02 (`make check-resolver-anchors`) |
+| `CLAUDE-ksk-revoke.md` | dnsd, dns-secret | The replaced KSK is published with the REVOKE bit for 30 days (RFC 5011) — **built** 2027-01-02 (`make check-ksk-revoke`). Open: KSKs in an HSM |
 | `CLAUDE-resolver-ad.md` | resolverd | AD flag, RFC 5011 anchors, validation status of stored records — **built** 2027-01-02 (`make check-resolver-ad`) |
 | `CLAUDE-ds-parent.md` | dnsd | DS of child zones from the parent, proofs for delegations without a DS — **built** 2027-01-02 (`make check-ds-parent`) |
 | `CLAUDE-dname.md` | dnsd, apid, dashboard, resolverd | RFC 6672 DNAME: redirection, input checks, validation, owner names in the resolver cache — **built** 2027-01-02 (`make check-dname`) |
