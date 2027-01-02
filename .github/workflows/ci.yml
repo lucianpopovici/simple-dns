@@ -758,6 +758,12 @@ jobs:
           sudo apt-get install -y bind9
           make check-resolver-validate CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
+      - name: resolverd, zones that have to be signed (CLAUDE-resolver-anchors.md)
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get install -y bind9
+          make check-resolver-anchors CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
       - name: Sets of records through apid and UPDATE
         if: ${{ !cancelled() }}
         run: make check-rrset-write CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB

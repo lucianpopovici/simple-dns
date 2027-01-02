@@ -65,13 +65,13 @@ Without the proof the query goes upstream. So fewer names are denied from the ca
 ## Fix 1: order of records
 
 RFC 4034 6.3 orders by rdata. `canon_rr_cmp()` compared the rdata length first. `dnsd` signs
-with its own code and was right.
+with its own code and was right. (`CLAUDE-resolver-anchors.md` moved this to `canon_rd_cmp()`.)
 
 ## Open
 
 Signature times and denials that do not fit the question: done, `CLAUDE-resolver-validate.md`.
 
-Smaller: above 48 records an answer is never SECURE, and `resolverd` does not set AD.
+Smaller: `resolverd` does not set AD.
 
 ## Acceptance
 

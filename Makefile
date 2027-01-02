@@ -736,6 +736,16 @@ check-resolver-validate: resolverd_debug tests/validate_denial tests/test_resolv
 	   echo "  SKIP  python3 dnspython/cryptography not installed"; test "$(CHECK_STRICT)" != 1; exit $$?; }; \
 	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_resolver_validate.py .
 
+# resolverd with "<zone>=<hash>" anchors: unsigned answers refused, unsigned child zones proven,
+# and --flush (CLAUDE-resolver-anchors.md). Needs python3-dnspython, cryptography, BIND 9 and
+# Valkey or Redis.
+.PHONY: check-resolver-anchors
+check-resolver-anchors: resolverd_debug tests/test_resolver_anchors.py tests/dnssec_keys.py
+	@echo "  CHECK  resolverd: zones that have to be signed, --flush (dnspython + BIND 9 + Valkey)"
+	@python3 -c 'import dns.dnssec, cryptography' 2>/dev/null || {                  \
+	   echo "  SKIP  python3 dnspython/cryptography not installed"; test "$(CHECK_STRICT)" != 1; exit $$?; }; \
+	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_resolver_anchors.py .
+
 # Several SRV, NAPTR, MX or TXT records at one name, written through apid and UPDATE:
 # served, signed, transferred (CLAUDE-wildcard-naptr.md Add 2). Own Valkey; needs
 # python3-dnspython, cryptography and h2.
@@ -4620,6 +4630,7 @@ help:
 	@echo "  make check-dname     RFC 6672 DNAME: dnsd, apid, resolverd"
 	@echo "  make check-resolver-types  resolverd: every record type, sizes, cached denials and wildcards"
 	@echo "  make check-resolver-validate  resolverd: signature times, denials replayed for other names"
+	@echo "  make check-resolver-anchors  resolverd: zones that have to be signed, --flush"
 	@echo "  make check-rrset-write  Several SRV/NAPTR/MX/TXT at one name through apid and UPDATE"
 	@echo "  make check-ent       Empty non-terminals: zidx index, NODATA not NXDOMAIN, signed ENT denial"
 	@echo "  make check-dashboard-rdata  dashboard shows records stored raw as text (needs Valkey + Flask)"

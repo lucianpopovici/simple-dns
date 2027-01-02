@@ -47,14 +47,7 @@ INSECURE, not bogus: DS at the apex denied by the child, and the types RRSIG and
 
 ## Open
 
-Both tried with the new code:
-
-- **Without signatures an answer passes.** Whoever can change answers removes the RRSIGs and
-  sends what he likes: it is INSECURE, and the client gets it like any other. Anchors are hashes of
-  keys, so `resolverd` does not know which zones have to be signed. It needs the zone with each
-  anchor, and proofs for unsigned delegations below it (RFC 4035 5.2).
-- **A wildcard's record passes for a name that exists:** the proof that there is no closer
-  name (5.3.4) is not asked for.
+Answers without signatures, and wildcards for names that exist: done, `CLAUDE-resolver-anchors.md`.
 
 ## Acceptance
 
@@ -67,4 +60,3 @@ none of over 110,000 is accepted wrongly.
 
 - [x] Fix 1, Fix 2, Fix 3
 - [x] in CI, release notes in the README
-- [ ] the two points in *Open*

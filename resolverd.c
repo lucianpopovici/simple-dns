@@ -486,27 +486,41 @@ static int vk_del(const char *key) {
     pthread_mutex_unlock(&g_vk_mutex);
     return rc == 0 && r.type == RESP_INT ? (int) r.integer : 0;
 }
-static int vk_keys_scan(const char *pattern, char keys[][512], int maxkeys) {
+/* Delete every key that matches. Returns how many. */
+static int vk_del_all(const char *pattern) {
     if (!g_cfg.valkey_enabled)
         return 0;
+    char **keys = NULL;
+    int n = 0, cap = 0, deleted = 0;
     pthread_mutex_lock(&g_vk_mutex);
-    int n = 0;
     vkc_reply_t r;
     if (vkc_call_to(&g_vk, VK_HOST, 1, &r, 2, "KEYS", pattern) == 0 && r.type == RESP_ARR) {
-        for (int i = 0; i < r.count; i++) {
-            vkc_reply_t kr;
-            if (vkc_parse(&g_vk, &kr) < 0) {
+        int count = r.count;
+        for (int i = 0; i < count; i++) {
+            if (vkc_parse(&g_vk, &r) < 0) {
                 vkc_drop(&g_vk);
                 break;
             }
-            if (kr.type == RESP_BULK && n < maxkeys) {
-                safe_strcpy(keys[n], kr.str, sizeof(keys[n]));
-                n++;
+            if (r.type != RESP_BULK)
+                continue;
+            if (n == cap) {
+                char **more = realloc(keys, (size_t) (cap + 1024) * sizeof(*keys));
+                if (!more)
+                    continue; /* but read the rest of the reply */
+                keys = more;
+                cap += 1024;
             }
+            keys[n] = strdup(r.str);
+            n += keys[n] != NULL;
         }
     }
     pthread_mutex_unlock(&g_vk_mutex);
-    return n;
+    for (int i = 0; i < n; i++) {
+        deleted += vk_del(keys[i]);
+        free(keys[i]);
+    }
+    free(keys);
+    return deleted;
 }
 
 /* =========================================================================
@@ -1072,10 +1086,8 @@ static int upstream_query(const char *qname, uint16_t qtype, uint8_t *resp, int 
  *   2. The signing DNSKEY is trusted (either explicitly configured, or
  *      fetched and verified against a DS record in the parent zone).
  *
- * Trust anchor: DNSSEC_TRUST_ANCHOR env var — hex-encoded SHA-256 of the
- *   trusted DNSKEY RDATA (the root KSK by default is pre-compiled in).
- *   For our server's internal zone, set the trust anchor to the ZSK SPKI
- *   hash printed by dns_server at startup.
+ * Trust anchor: DNSSEC_TRUST_ANCHORS env var — [<zone>=]<hex SHA-256 of the
+ *   trusted DNSKEY RDATA>, comma-separated. There is no built-in one.
  *
  * Implementation notes:
  *   - We use OpenSSL EVP to verify ECDSA P-256 (alg 13) and Ed25519 (alg 15).
@@ -1092,21 +1104,49 @@ typedef enum {
     DNSSEC_BOGUS = 3,     /* signature present but invalid */
 } dnssec_status_t;
 
-/* Configured trust anchors: SHA-256 of DNSKEY rdata */
-#define MAX_TRUST_ANCHORS 8
-static uint8_t g_trust_anchors[MAX_TRUST_ANCHORS][32];
+/* Configured trust anchors: SHA-256 of DNSKEY rdata, and the zone of the key if it is given.
+ * With a zone, everything in it has to be signed (see zone_status). */
+#define MAX_TRUST_ANCHORS 64
+static struct {
+    uint8_t hash[32];
+    int has_zone;
+    char zone[256];
+} g_trust_anchors[MAX_TRUST_ANCHORS];
 static int g_trust_anchor_count = 0;
-static pthread_mutex_t g_ta_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int g_zone_anchor_count = 0; /* those with a zone */
 
-/* Add a trust anchor from hex string */
-static void dnssec_add_trust_anchor(const char *hex) {
-    pthread_mutex_lock(&g_ta_mutex);
-    if (g_trust_anchor_count < MAX_TRUST_ANCHORS) {
-        int n = hex_dec(hex, g_trust_anchors[g_trust_anchor_count], 32);
-        if (n == 32)
-            g_trust_anchor_count++;
+/* Add "<hex>" or "<zone>=<hex>". Called only before any other thread runs. */
+static void dnssec_add_trust_anchor(const char *text) {
+    while (*text == ' ')
+        text++;
+    const char *eq = strchr(text, '='), *hex = eq ? eq + 1 : text;
+    size_t zl = eq ? (size_t) (eq - text) : 0;
+    uint8_t wire[256];
+    char zone[256] = "";
+    if (zl < sizeof(zone))
+        memcpy(zone, text, zl);
+    zone[zl < sizeof(zone) ? zl : 0] = 0;
+    if (zl > 0 && zl < sizeof(zone) && zone[zl - 1] == '.')
+        zone[zl - 1] = 0;
+    if (strlen(hex) < 64 || strspn(hex, "0123456789abcdefABCDEF") != 64 ||
+        hex[64 + strspn(hex + 64, " ")] || (eq && (zl == 0 || zl >= sizeof(zone))) ||
+        name_to_wire(zone, wire, sizeof(wire)) < 0 || g_trust_anchor_count >= MAX_TRUST_ANCHORS) {
+        fprintf(stderr, "[dnssec] trust anchor NOT used (%s): %s\n",
+                g_trust_anchor_count >= MAX_TRUST_ANCHORS ? "too many"
+                                                          : "want [zone=]64 hex digits",
+                text);
+        return;
     }
-    pthread_mutex_unlock(&g_ta_mutex);
+    int n = g_trust_anchor_count;
+    char digits[65];
+    safe_strcpy(digits, hex, sizeof(digits));
+    hex_dec(digits, g_trust_anchors[n].hash, 32);
+    for (char *c = zone; *c; c++)
+        *c = (char) tolower((unsigned char) *c);
+    safe_strcpy(g_trust_anchors[n].zone, zone, sizeof(g_trust_anchors[n].zone));
+    g_trust_anchors[n].has_zone = eq != NULL;
+    g_zone_anchor_count += eq != NULL;
+    g_trust_anchor_count++;
 }
 
 /* SHA-256 wrapper */
@@ -1119,20 +1159,8 @@ static void sha256_buf(const uint8_t *in, int n, uint8_t out[32]) {
     EVP_MD_CTX_free(ctx);
 }
 
-/* Check whether a DNSKEY rdata blob matches any configured trust anchor */
-static int dnskey_is_trusted(const uint8_t *dkrd, int dklen) {
-    uint8_t hash[32];
-    sha256_buf(dkrd, dklen, hash);
-    pthread_mutex_lock(&g_ta_mutex);
-    for (int i = 0; i < g_trust_anchor_count; i++) {
-        if (memcmp(hash, g_trust_anchors[i], 32) == 0) {
-            pthread_mutex_unlock(&g_ta_mutex);
-            return 1;
-        }
-    }
-    pthread_mutex_unlock(&g_ta_mutex);
-    return 0;
-}
+/* Is this a key of `zone` that data may be signed with? See "Zones that have to be signed". */
+static int dnskey_is_trusted(const char *zone, const uint8_t *dkrd, int dklen);
 
 /* verify_ecdsa_p256 / verify_ed25519 (RRSIG signature verification, algs 13
  * and 15) live in libdnswire (dns_wire.c) — shared with dnsd's RFC 2931
@@ -1149,7 +1177,18 @@ static int dnskey_is_trusted(const uint8_t *dkrd, int dklen) {
  *                      rdlength | canonical rdata), sorted per §6.3.
  * ======================================================================= */
 
-#define DNSSEC_MAX_RRS 32 /* max RRs in one verified RRset (= dnsd LB_MAX_ADDRS) */
+typedef struct {
+    const uint8_t *rd;
+    int len;
+} canon_rd_t;
+
+/* RFC 4034 6.3: by rdata alone, not by its length. */
+static int canon_rd_cmp(const void *va, const void *vb) {
+    const canon_rd_t *a = va, *b = vb;
+    int c = memcmp(a->rd, b->rd, (size_t) (a->len < b->len ? a->len : b->len));
+    return c ? c : a->len - b->len;
+}
+
 /* Number of labels in a dotted name ("" = root = 0). The leftmost "*" of an
  * already-wildcard owner does not count (RFC 4034 §3.1.3). */
 static int name_label_count(const char *name) {
@@ -1183,7 +1222,7 @@ static int dnssec_verify_rrset(const uint8_t *pkt, int plen, const int *rr_offs,
                                const uint8_t *dnskey_rdata, int dklen) {
     if (rrsig_rdlen < 18)
         return 0;
-    if (rr_count < 1 || rr_count > DNSSEC_MAX_RRS)
+    if (rr_count < 1)
         return 0;
     /* RRSIG RDATA layout (RFC 4034 §3.1): covered(2) alg(1) labels(1) ... */
     uint8_t alg = rrsig_rdata[2];
@@ -1223,88 +1262,78 @@ static int dnssec_verify_rrset(const uint8_t *pkt, int plen, const int *rr_offs,
         return 0;
     if (alg == 15 && (siglen != 64 || pklen != 32))
         return 0;
-    /* Build the canonical form of every RR in the set. */
-    canon_rr_t *rrs = calloc((size_t) rr_count, sizeof(canon_rr_t));
-    if (!rrs)
+    /* All records of the set have the same owner, which comes first in each. */
+    char oname[256], wname[260];
+    if (name_from_wire(pkt, plen, rr_offs[0], oname, sizeof(oname)) < 0)
         return 0;
-    int ok = 0;
-    for (int i = 0; i < rr_count; i++) {
-        char oname[256];
-        int a = name_from_wire(pkt, plen, rr_offs[i], oname, sizeof(oname));
-        if (a < 0 || a + 10 > plen)
-            goto out;
-        uint16_t rtype = get16(pkt, a);
-        uint16_t rclass = get16(pkt, a + 2);
-        uint16_t rdlen = get16(pkt, a + 8);
-        if (rtype != covered)
-            goto out;
-        if (a + 10 + (int) rdlen > plen)
-            goto out;
-        /* Wildcard expansion (RFC 4035 §5.3.2): if the owner has more labels
-         * than the RRSIG labels field, the signed name was the wildcard —
-         * reconstruct "*." + the rightmost <labels> labels. */
-        const char *owner = oname;
-        char wname[260];
-        int olabels = name_label_count(oname);
-        if (olabels < sig_labels)
-            goto out;
-        if (olabels > sig_labels) {
-            const char *p = oname;
-            for (int skip = olabels - (int) sig_labels; skip > 0; skip--) {
-                p = strchr(p, '.');
-                if (!p)
-                    goto out;
-                p++;
+    /* Wildcard expansion (RFC 4035 §5.3.2): if the owner has more labels
+     * than the RRSIG labels field, the signed name was the wildcard —
+     * reconstruct "*." + the rightmost <labels> labels. */
+    const char *owner = oname;
+    int olabels = name_label_count(oname);
+    if (olabels < sig_labels)
+        return 0;
+    if (olabels > sig_labels) {
+        const char *p = oname;
+        for (int skip = olabels - (int) sig_labels; skip > 0; skip--) {
+            p = strchr(p, '.');
+            if (!p) { /* down to the root: "*." itself */
+                p = "";
+                break;
             }
-            snprintf(wname, sizeof(wname), "*.%s", p);
-            owner = wname;
+            p++;
         }
-        /* owner | type | class | original TTL | rdlength | canonical rdata */
-        int pos = name_to_wire(owner, rrs[i].buf, CANON_RR_MAX);
-        if (pos < 0 || pos + 10 > CANON_RR_MAX)
-            goto out;
-        put16(rrs[i].buf, pos, rtype);
-        put16(rrs[i].buf, pos + 2, rclass);
-        put32(rrs[i].buf, pos + 4, orig_ttl);
-        int clen = canon_rdata(pkt, plen, a + 10, rdlen, rtype, rrs[i].buf + pos + 10,
-                               CANON_RR_MAX - pos - 10);
-        if (clen < 0)
-            goto out;
-        put16(rrs[i].buf, pos + 8, (uint16_t) clen);
-        rrs[i].len = pos + 10 + clen;
+        snprintf(wname, sizeof(wname), "*%s%s", *p ? "." : "", p);
+        owner = wname;
     }
-    /* Sort into canonical order (insertion sort; the set is small). */
-    for (int i = 1; i < rr_count; i++) {
-        canon_rr_t tmp = rrs[i];
-        int j = i - 1;
-        while (j >= 0 && canon_rr_cmp(&rrs[j], &tmp) > 0) {
-            rrs[j + 1] = rrs[j];
-            j--;
-        }
-        rrs[j + 1] = tmp;
+    uint8_t head[265]; /* owner | type | class | original TTL */
+    int hl = name_to_wire(owner, head, 255);
+    if (hl < 0)
+        return 0;
+    put16(head, hl, covered);
+    put16(head, hl + 2, DNS_CLASS_IN);
+    put32(head, hl + 4, orig_ttl);
+    hl += 8;
+    /* The canonical rdata of every record, then sorted into canonical order. */
+    size_t room = (size_t) hdr_len;
+    for (int i = 0; i < rr_count; i++) {
+        int a = name_from_wire(pkt, plen, rr_offs[i], oname, sizeof(oname));
+        if (a < 0 || a + 10 > plen || get16(pkt, a) != covered ||
+            get16(pkt, a + 2) != DNS_CLASS_IN || a + 10 + (int) get16(pkt, a + 8) > plen)
+            return 0;
+        room += (size_t) hl + 2 + get16(pkt, a + 8) + 2 * 256; /* two names at most expand */
     }
-    /* Assemble RRSIG header || canonical RRset and verify. */
-    {
-        size_t need = (size_t) hdr_len;
-        for (int i = 0; i < rr_count; i++)
-            need += (size_t) rrs[i].len;
-        uint8_t *data = malloc(need);
-        if (!data)
+    int ok = 0;
+    canon_rd_t *rds = calloc((size_t) rr_count, sizeof(*rds));
+    uint8_t *store = malloc(room), *data = malloc(room);
+    if (!rds || !store || !data)
+        goto out;
+    size_t used = 0;
+    for (int i = 0; i < rr_count; i++) {
+        int a = name_from_wire(pkt, plen, rr_offs[i], oname, sizeof(oname));
+        rds[i].rd = store + used;
+        rds[i].len = canon_rdata(pkt, plen, a + 10, get16(pkt, a + 8), covered, store + used,
+                                 (int) (room - used));
+        if (rds[i].len < 0)
             goto out;
-        memcpy(data, rrsig_rdata, (size_t) hdr_len);
-        size_t off = (size_t) hdr_len;
-        for (int i = 0; i < rr_count; i++) {
-            memcpy(data + off, rrs[i].buf, (size_t) rrs[i].len);
-            off += (size_t) rrs[i].len;
-        }
-        if (alg == 13)
-            ok = verify_ecdsa_p256(sig, data, (int) need, pubkey);
-        else
-            ok = verify_ed25519(sig, data, (int) need, pubkey);
-        free(data);
+        used += (size_t) rds[i].len;
     }
+    qsort(rds, (size_t) rr_count, sizeof(*rds), canon_rd_cmp);
+    /* RRSIG header || canonical RRset */
+    memcpy(data, rrsig_rdata, (size_t) hdr_len);
+    size_t off = (size_t) hdr_len;
+    for (int i = 0; i < rr_count; i++) {
+        memcpy(data + off, head, (size_t) hl);
+        put16(data, (int) off + hl, (uint16_t) rds[i].len);
+        memcpy(data + off + hl + 2, rds[i].rd, (size_t) rds[i].len);
+        off += (size_t) (hl + 2 + rds[i].len);
+    }
+    ok = alg == 13 ? verify_ecdsa_p256(sig, data, (int) off, pubkey)
+                   : verify_ed25519(sig, data, (int) off, pubkey);
 out:
-    free(rrs);
+    free(data);
+    free(store);
+    free(rds);
     return ok;
 }
 
@@ -1482,10 +1511,17 @@ static int sig_time_bad(const uint8_t *sig_rd, uint32_t now) {
  * usable); BOGUS only if every usable RRSIG failed. An RRSIG whose signer is
  * not the owner or an ancestor of it is ignored (RFC 4035 §5.3.1). If SECURE,
  * *ttl_cap is lowered to how long the set may be kept (RFC 4035 §5.3.3): its
- * original TTL, and not after the signature expires. */
+ * original TTL, and not after the signature expires; and *by, if not NULL, says
+ * whose signature it is. */
+typedef struct {
+    char signer[256];
+    int labels; /* fewer than the owner has: made from a wildcard */
+} signed_by_t;
+
 static rrset_verdict_t dnssec_check_rrset(const uint8_t *resp, int rlen, const char *owner,
                                           const int *rr_offs, int rr_n, uint8_t sigs[][512],
-                                          const int *siglens, int nsigs, uint32_t *ttl_cap) {
+                                          const int *siglens, int nsigs, uint32_t *ttl_cap,
+                                          signed_by_t *by) {
     int any_valid_untrusted = 0;
     int any_failed = 0;
     uint32_t now = (uint32_t) time(NULL);
@@ -1504,7 +1540,7 @@ static rrset_verdict_t dnssec_check_rrset(const uint8_t *resp, int rlen, const c
         if (kl <= 0)
             continue;
         int r = dnssec_verify_rrset(resp, rlen, rr_offs, rr_n, sd, sl, key, kl);
-        if (r == 1 && !dnskey_is_trusted(key, kl)) {
+        if (r == 1 && !dnskey_is_trusted(signer, key, kl)) {
             any_valid_untrusted = 1;
         } else if (r == 1) {
             int bad = sig_time_bad(sd, now);
@@ -1513,6 +1549,10 @@ static rrset_verdict_t dnssec_check_rrset(const uint8_t *resp, int rlen, const c
                 uint32_t keep = left > 0 ? (uint32_t) left : 0;
                 keep = get32(sd, 4) < keep ? get32(sd, 4) : keep;
                 *ttl_cap = keep < *ttl_cap ? keep : *ttl_cap;
+                if (by) {
+                    safe_strcpy(by->signer, signer, sizeof(by->signer));
+                    by->labels = sd[3];
+                }
                 return RRSET_SECURE;
             }
             t_bogus_ede = bad;
@@ -1544,142 +1584,6 @@ static int dname_makes(const char *owner, const char *target, const char *name, 
                          : "",
              target);
     return strcasecmp(want, to) == 0;
-}
-
-/*
- * dnssec_validate_response — validate RRSIG records in a DNS response.
- *
- * Fetches DNSKEY records if not present in the response.
- * Returns DNSSEC_SECURE, DNSSEC_INSECURE, or DNSSEC_BOGUS, and lowers *ttl_cap to how long
- * the answer may be kept.
- */
-static dnssec_status_t dnssec_validate_response(const uint8_t *resp, int rlen, uint32_t *ttl_cap) {
-    if (rlen < 12)
-        return DNSSEC_INSECURE;
-    const dns_hdr_t *h = (const dns_hdr_t *) resp;
-    int ancount = ntohs(h->ancount);
-    if (ancount == 0)
-        return DNSSEC_INSECURE;
-#define VAL_MAX_RRS 48
-#define VAL_MAX_SIGS 8
-    int an_offs[VAL_MAX_RRS];
-    char an_names[VAL_MAX_RRS][256];
-    uint16_t an_types[VAL_MAX_RRS];
-    int an_rdoff[VAL_MAX_RRS];
-    uint16_t an_rdlen[VAL_MAX_RRS];
-    int an_n = 0;
-    int off = 12;
-    for (int i = 0; i < ntohs(h->qdcount) && off < rlen; i++) {
-        char tmp[256];
-        off = name_from_wire(resp, rlen, off, tmp, sizeof(tmp));
-        if (off < 0)
-            return DNSSEC_INSECURE;
-        off += 4;
-    }
-    for (int i = 0; i < ancount && off < rlen; i++) {
-        char rname[256];
-        int a = name_from_wire(resp, rlen, off, rname, sizeof(rname));
-        if (a < 0 || a + 10 > rlen)
-            break;
-        uint16_t rdlen = get16(resp, a + 8);
-        if (a + 10 + (int) rdlen > rlen)
-            break;
-        if (an_n >= VAL_MAX_RRS)
-            return DNSSEC_INSECURE; /* too large to judge — never call it SECURE */
-        an_offs[an_n] = off;
-        an_types[an_n] = get16(resp, a);
-        an_rdoff[an_n] = a + 10;
-        an_rdlen[an_n] = rdlen;
-        safe_strcpy(an_names[an_n], rname, sizeof(an_names[an_n]));
-        an_n++;
-        off = a + 10 + (int) rdlen;
-    }
-    int saw_sig = 0;
-    int all_secure = 1;
-    int wrong_cname = 0; /* not what the DNAME above it gives */
-    /* Judge every distinct (owner, type) RRset in the answer (RFC 4035 §5). */
-    for (int i = 0; i < an_n; i++) {
-        if (an_types[i] == DNS_TYPE_RRSIG)
-            continue;
-        int first = 1;
-        for (int j = 0; j < i; j++)
-            if (an_types[j] == an_types[i] && strcmp(an_names[j], an_names[i]) == 0)
-                first = 0;
-        if (!first)
-            continue;
-        int rr_offs[DNSSEC_MAX_RRS];
-        int rr_n = 0;
-        for (int j = 0; j < an_n; j++)
-            if (an_types[j] == an_types[i] && strcmp(an_names[j], an_names[i]) == 0) {
-                if (rr_n >= DNSSEC_MAX_RRS)
-                    return DNSSEC_INSECURE;
-                rr_offs[rr_n++] = an_offs[j];
-            }
-        uint8_t sigs[VAL_MAX_SIGS][512];
-        int siglens[VAL_MAX_SIGS];
-        int nsigs = 0;
-        for (int j = 0; j < an_n && nsigs < VAL_MAX_SIGS; j++) {
-            if (an_types[j] != DNS_TYPE_RRSIG || strcmp(an_names[j], an_names[i]) != 0)
-                continue;
-            if (an_rdlen[j] < 18 || an_rdlen[j] > 512)
-                continue;
-            if (get16(resp, an_rdoff[j]) != an_types[i])
-                continue;
-            memcpy(sigs[nsigs], resp + an_rdoff[j], an_rdlen[j]);
-            siglens[nsigs] = an_rdlen[j];
-            nsigs++;
-        }
-        if (nsigs == 0 && an_types[i] == DNS_TYPE_CNAME && rr_n == 1) {
-            /* RFC 6672 5.3.1: the CNAME that a server makes from a DNAME is never signed. It
-             * is as good as the DNAME, which is judged by itself, if it is what that gives. */
-            char to[256], target[256];
-            int made = -1;
-            for (int j = 0; j < an_n && made < 1; j++)
-                if (an_types[j] == DNS_TYPE_DNAME &&
-                    name_from_wire(resp, rlen, an_rdoff[j], target, sizeof(target)) > 0 &&
-                    name_from_wire(resp, rlen, an_rdoff[i], to, sizeof(to)) > 0) {
-                    int m = dname_makes(an_names[j], target, an_names[i], to);
-                    made = m > made ? m : made;
-                }
-            if (made == 1)
-                continue;
-            wrong_cname |= made == 0;
-        }
-        if (nsigs == 0) {
-            /* An unsigned RRset can never be SECURE — except a DNSKEY RRset
-             * carried alongside the answer as key material (its own RRSIG,
-             * when present, is judged like any other RRset). */
-            if (an_types[i] != DNS_TYPE_DNSKEY)
-                all_secure = 0;
-            continue;
-        }
-        saw_sig = 1;
-        rrset_verdict_t v = dnssec_check_rrset(resp, rlen, an_names[i], rr_offs, rr_n, sigs,
-                                               siglens, nsigs, ttl_cap);
-        if (v == RRSET_BOGUS)
-            return DNSSEC_BOGUS;
-        if (v != RRSET_SECURE)
-            all_secure = 0;
-    }
-    /* An RRSIG that covers nothing present is malformed — fail closed. */
-    for (int j = 0; j < an_n; j++) {
-        if (an_types[j] != DNS_TYPE_RRSIG || an_rdlen[j] < 2)
-            continue;
-        uint16_t cov = get16(resp, an_rdoff[j]);
-        int present = 0;
-        for (int i = 0; i < an_n; i++)
-            if (an_types[i] == cov && strcmp(an_names[i], an_names[j]) == 0)
-                present = 1;
-        if (!present)
-            return DNSSEC_BOGUS;
-    }
-    if (!saw_sig)
-        return DNSSEC_INSECURE; /* no signature — zone not signed */
-    if (wrong_cname)
-        return DNSSEC_BOGUS;
-    return all_secure ? DNSSEC_SECURE : DNSSEC_INSECURE;
-#undef VAL_MAX_RRS
-#undef VAL_MAX_SIGS
 }
 
 /* =========================================================================
@@ -1870,6 +1774,14 @@ typedef struct {
     uint8_t owner[256], next[256];
 } denial_t;
 
+/* Length of a name in a message that was read before, so it is well formed. */
+static int wire_skip_name(const uint8_t *w) {
+    int n = 0;
+    while (w[n] && (w[n] & 0xC0) == 0)
+        n += w[n] + 1;
+    return n + (w[n] ? 2 : 1);
+}
+
 static int wire_len(const uint8_t *w) {
     int n = 0;
     while (w[n])
@@ -2019,9 +1931,18 @@ static int denial_by_nsec3(const denial_t *d, int n, const char *name, const cha
 }
 
 /* The name that a negative response is about: `qname`, or the end of the chain in the answer. */
-static void denied_name(const uint8_t *resp, int rlen, int an_off, int ancount, const char *qname,
-                        char out[256]) {
+static void denied_name(const uint8_t *resp, int rlen, const char *qname, char out[256]) {
     safe_strcpy(out, qname, 256);
+    if (rlen < 12)
+        return;
+    int ancount = get16(resp, 6), an_off = 12;
+    for (int i = 0; i < get16(resp, 4); i++) {
+        char tmp[256];
+        an_off = name_from_wire(resp, rlen, an_off, tmp, sizeof(tmp));
+        if (an_off < 0)
+            return;
+        an_off += 4;
+    }
     size_t l = strlen(out);
     if (l > 0 && out[l - 1] == '.')
         out[l - 1] = 0;
@@ -2042,6 +1963,303 @@ static void denied_name(const uint8_t *resp, int rlen, int an_off, int ancount, 
     }
 }
 
+#define MAX_RRSETS 64 /* different RRsets in one section */
+#define MAX_RRSET_SIGS 8
+
+/* One RRset of a message section, with its signatures. */
+typedef struct {
+    char name[256];
+    uint16_t type;
+    int n;     /* records */
+    int first; /* offset of the owner of the first record */
+    int rdoff; /* and of its rdata */
+    uint16_t rdlen;
+    int nsigs;
+    uint8_t sigs[MAX_RRSET_SIGS][512];
+    int siglens[MAX_RRSET_SIGS];
+} rrset_t;
+
+typedef struct {
+    int n;
+    int too_many; /* of them for us: some are missing here */
+    int *offs;    /* of all records, those of sets[0] first */
+    rrset_t sets[MAX_RRSETS];
+} section_t;
+
+static rrset_t *section_set(section_t *s, const char *name, uint16_t type) {
+    for (int i = 0; i < s->n; i++)
+        if (s->sets[i].type == type && strcmp(s->sets[i].name, name) == 0)
+            return &s->sets[i];
+    if (s->n == MAX_RRSETS) {
+        s->too_many = 1;
+        return NULL;
+    }
+    rrset_t *g = &s->sets[s->n++];
+    memset(g, 0, offsetof(rrset_t, sigs));
+    safe_strcpy(g->name, name, sizeof(g->name));
+    g->type = type;
+    return g;
+}
+
+static void section_free(section_t *s) {
+    if (s)
+        free(s->offs);
+    free(s);
+}
+
+/* The RRsets of the answer (1) or authority (2) section, in order. A set without records has
+ * only signatures. NULL if the message is malformed. Free it with section_free. */
+static section_t *section_read(const uint8_t *resp, int rlen, int which) {
+    if (rlen < 12)
+        return NULL;
+    const dns_hdr_t *h = (const dns_hdr_t *) resp;
+    int off = 12;
+    char name[256];
+    for (int i = 0; i < ntohs(h->qdcount); i++) {
+        off = name_from_wire(resp, rlen, off, name, sizeof(name));
+        if (off < 0 || off + 4 > rlen)
+            return NULL;
+        off += 4;
+    }
+    int skip = which == 2 ? ntohs(h->ancount) : 0;
+    int count = which == 2 ? ntohs(h->nscount) : ntohs(h->ancount);
+    section_t *s = malloc(sizeof(*s));
+    int *set_of = calloc((size_t) count + 1, sizeof(int)); /* set + 1, or 0 */
+    int *at = calloc((size_t) count + 1, sizeof(int));
+    int ok = s && set_of && at;
+    if (s) {
+        s->n = s->too_many = 0;
+        s->offs = ok ? calloc((size_t) count + 1, sizeof(int)) : NULL;
+        ok = s->offs != NULL;
+    }
+    for (int i = 0; ok && i < skip + count; i++) {
+        int a = name_from_wire(resp, rlen, off, name, sizeof(name));
+        if (a < 0 || a + 10 > rlen || a + 10 + (int) get16(resp, a + 8) > rlen) {
+            ok = 0;
+            break;
+        }
+        uint16_t type = get16(resp, a), rdlen = get16(resp, a + 8);
+        int rd = a + 10, start = off;
+        off = rd + rdlen;
+        if (i < skip || get16(resp, a + 2) != DNS_CLASS_IN || type == DNS_TYPE_OPT)
+            continue;
+        if (type == DNS_TYPE_RRSIG) {
+            rrset_t *g = rdlen >= 18 ? section_set(s, name, get16(resp, rd)) : NULL;
+            if (g && rdlen <= 512 && g->nsigs < MAX_RRSET_SIGS) {
+                memcpy(g->sigs[g->nsigs], resp + rd, rdlen);
+                g->siglens[g->nsigs++] = rdlen;
+            }
+            continue;
+        }
+        rrset_t *g = section_set(s, name, type);
+        if (!g)
+            continue;
+        if (g->n++ == 0) {
+            g->first = start;
+            g->rdoff = rd;
+            g->rdlen = rdlen;
+        }
+        set_of[i - skip] = (int) (g - s->sets) + 1;
+        at[i - skip] = start;
+    }
+    for (int g = 0, k = 0; ok && g < s->n; g++)
+        for (int i = 0; i < count; i++)
+            if (set_of[i] == g + 1)
+                s->offs[k++] = at[i];
+    free(set_of);
+    free(at);
+    if (ok)
+        return s;
+    section_free(s);
+    return NULL;
+}
+
+/* The validated NSEC and NSEC3 records of the authority section. */
+typedef struct {
+    int n;
+    int soa_secure, bogus;
+    int has_zone;
+    char zone[256];
+    nsec_proof_t proofs[MAX_NEG_PROOFS];
+    denial_t d[MAX_NEG_PROOFS];
+} denials_t;
+
+/* Each record has to be signed by `zone`, or if that is NULL, by the zone of the SOA there: a
+ * parent or a child knows nothing of the names. */
+static void denials_read(const uint8_t *resp, int rlen, const char *zone, denials_t *out,
+                         uint32_t *ttl_cap) {
+    out->n = out->soa_secure = out->bogus = 0;
+    out->has_zone = zone != NULL;
+    safe_strcpy(out->zone, zone ? zone : "", sizeof(out->zone));
+    section_t *s = section_read(resp, rlen, 2);
+    if (!s)
+        return;
+    for (int i = 0; i < s->n && !out->has_zone; i++)
+        if (s->sets[i].type == DNS_TYPE_SOA && s->sets[i].n > 0) {
+            safe_strcpy(out->zone, s->sets[i].name, sizeof(out->zone));
+            out->has_zone = 1;
+        }
+    const int *offs = s->offs;
+    for (int i = 0; out->has_zone && i < s->n; offs += s->sets[i].n, i++) {
+        rrset_t *g = &s->sets[i];
+        if (g->n == 0 || g->nsigs == 0 ||
+            (g->type != DNS_TYPE_SOA && g->type != DNS_TYPE_NSEC && g->type != DNS_TYPE_NSEC3))
+            continue;
+        int keep = 0;
+        for (int j = 0; j < g->nsigs; j++) {
+            char signer[256];
+            if (name_from_wire(g->sigs[j], g->siglens[j], 18, signer, sizeof(signer)) < 0 ||
+                strcasecmp(signer, out->zone) != 0)
+                continue;
+            if (keep != j)
+                memcpy(g->sigs[keep], g->sigs[j], (size_t) g->siglens[j]);
+            g->siglens[keep++] = g->siglens[j];
+        }
+        if (keep == 0)
+            continue;
+        rrset_verdict_t v = dnssec_check_rrset(resp, rlen, g->name, offs, g->n, g->sigs, g->siglens,
+                                               keep, ttl_cap, NULL);
+        out->bogus |= v == RRSET_BOGUS;
+        if (v != RRSET_SECURE)
+            continue;
+        if (g->type == DNS_TYPE_SOA) {
+            out->soa_secure = 1;
+            continue;
+        }
+        if (out->n >= MAX_NEG_PROOFS)
+            continue;
+        nsec_proof_t *pr = &out->proofs[out->n];
+        denial_t *d = &out->d[out->n];
+        const char *dot = strchr(g->name, '.');
+        int end, ok = nsec_parse_rdata(resp, rlen, g->name, g->type, g->rdoff, g->rdlen, pr);
+        d->p = pr;
+        if (ok && g->type == DNS_TYPE_NSEC3)
+            ok = strcasecmp(dot ? dot + 1 : "", out->zone) == 0;
+        else if (ok)
+            ok = plain_name(resp, rlen, g->first, d->owner, 256, &end) > 0 &&
+                 plain_name(resp, rlen, g->rdoff, d->next, 256, &end) > 0;
+        if (ok && g->type == DNS_TYPE_NSEC) {
+            wire_lower(d->owner, wire_len(d->owner));
+            wire_lower(d->next, wire_len(d->next));
+        }
+        if (ok) {
+            safe_strcpy(pr->zone, out->zone, sizeof(pr->zone));
+            out->n++;
+        }
+    }
+    section_free(s);
+}
+
+/* RFC 4035 5.3.4, RFC 5155 8.8: a record made from the wildcard with `labels` labels below the
+ * "*". It counts for `name` only if no name is closer than the wildcard. */
+static int denial_of_closer(const denials_t *ds, const char *name, int labels) {
+    const char *next_closer = name;
+    for (int skip = name_label_count(name) - labels - 1; skip > 0; skip--) {
+        next_closer = strchr(next_closer, '.');
+        if (!next_closer)
+            return DENIAL_NONE;
+        next_closer++;
+    }
+    const char *dot = strchr(next_closer, '.');
+    uint8_t w[256], ce[256];
+    int wl = name_to_wire(next_closer, w, sizeof(w));
+    if (wl < 0 || name_to_wire(dot ? dot + 1 : "", ce, sizeof(ce)) < 0)
+        return DENIAL_NONE;
+    wire_lower(w, wl);
+    /* The gap has to hold the next closer name, and no name below it. */
+    for (int i = 0; i < ds->n; i++)
+        if (!ds->d[i].p->is_nsec3 && nsec_covers(&ds->d[i], w) && !wire_in(ds->d[i].next, w))
+            return DENIAL_PROVEN;
+    const nsec_proof_t *p = nsec3_for(ds->d, ds->n, next_closer, 1);
+    return !p ? DENIAL_NONE : p->optout ? DENIAL_UNSURE : DENIAL_PROVEN;
+}
+
+static int must_be_signed(const char *name, uint16_t type);
+
+/*
+ * dnssec_validate_response — validate the RRsets in the answer section.
+ *
+ * Fetches DNSKEY records if not present in the response.
+ * Returns DNSSEC_SECURE, DNSSEC_INSECURE, or DNSSEC_BOGUS, and lowers *ttl_cap to how long
+ * the answer may be kept. What is not secure is BOGUS in a zone that has to be signed.
+ */
+static dnssec_status_t dnssec_validate_response(const uint8_t *resp, int rlen, uint32_t *ttl_cap) {
+    section_t *s = section_read(resp, rlen, 1);
+    if (!s || s->n == 0 || s->too_many) {
+        /* too much to judge: never call it SECURE, nor let it pass where a zone must be signed */
+        int bad = (!s || s->too_many) && g_zone_anchor_count > 0;
+        section_free(s);
+        return bad ? DNSSEC_BOGUS : DNSSEC_INSECURE;
+    }
+    int saw_sig = 0, all_secure = 1, bogus = 0;
+    int wrong_cname = 0; /* not what the DNAME above it gives */
+    denials_t *ds = NULL;
+    const int *offs = s->offs;
+    /* Judge every RRset in the answer (RFC 4035 §5). */
+    for (int i = 0; i < s->n && !bogus; offs += s->sets[i].n, i++) {
+        rrset_t *g = &s->sets[i];
+        if (g->n == 0) {
+            bogus = 1; /* an RRSIG that covers nothing present is malformed — fail closed */
+            break;
+        }
+        if (g->nsigs == 0 && g->type == DNS_TYPE_CNAME && g->n == 1) {
+            /* RFC 6672 5.3.1: the CNAME that a server makes from a DNAME is never signed. It
+             * is as good as the DNAME, which is judged by itself, if it is what that gives. */
+            char to[256], target[256];
+            int made = -1;
+            for (int j = 0; j < s->n && made < 1; j++)
+                if (s->sets[j].type == DNS_TYPE_DNAME && s->sets[j].n > 0 &&
+                    name_from_wire(resp, rlen, s->sets[j].rdoff, target, sizeof(target)) > 0 &&
+                    name_from_wire(resp, rlen, g->rdoff, to, sizeof(to)) > 0) {
+                    int m = dname_makes(s->sets[j].name, target, g->name, to);
+                    made = m > made ? m : made;
+                }
+            if (made == 1)
+                continue;
+            wrong_cname |= made == 0;
+        }
+        if (g->nsigs == 0) {
+            /* An unsigned RRset can never be SECURE — except a DNSKEY RRset
+             * carried alongside the answer as key material (its own RRSIG,
+             * when present, is judged like any other RRset). */
+            if (g->type != DNS_TYPE_DNSKEY)
+                all_secure = 0;
+            bogus = must_be_signed(g->name, g->type);
+            continue;
+        }
+        saw_sig = 1;
+        signed_by_t by;
+        rrset_verdict_t v = dnssec_check_rrset(resp, rlen, g->name, offs, g->n, g->sigs, g->siglens,
+                                               g->nsigs, ttl_cap, &by);
+        if (v == RRSET_SECURE && by.labels < name_label_count(g->name)) {
+            if (!ds)
+                ds = malloc(sizeof(*ds));
+            int closer = DENIAL_NONE;
+            if (ds) {
+                denials_read(resp, rlen, by.signer, ds, ttl_cap);
+                closer = denial_of_closer(ds, g->name, by.labels);
+            }
+            if (closer == DENIAL_NONE) {
+                t_bogus_ede = EDE_NSEC_MISSING;
+                bogus = 1;
+            }
+            all_secure &= closer == DENIAL_PROVEN;
+        } else if (v != RRSET_SECURE) {
+            all_secure = 0;
+            bogus = v == RRSET_BOGUS || must_be_signed(g->name, g->type);
+        }
+    }
+    free(ds);
+    section_free(s);
+    if (bogus)
+        return DNSSEC_BOGUS;
+    if (!saw_sig)
+        return DNSSEC_INSECURE; /* no signature — zone not signed */
+    if (wrong_cname)
+        return DNSSEC_BOGUS;
+    return all_secure ? DNSSEC_SECURE : DNSSEC_INSECURE;
+}
+
 /*
  * dnssec_validate_negative — validate the denial-of-existence proof in a
  * NXDOMAIN/NODATA response's authority section (RFC 4035 §3.1.3, §5.4): the
@@ -2053,161 +2271,356 @@ static void denied_name(const uint8_t *resp, int rlen, int an_off, int ancount, 
  * classifying which one is "the" covering span up front isn't reliable).
  * Signatures alone are not enough, as anyone can replay another denial of the
  * zone: together the proofs have to deny what was asked, or it is BOGUS.
+ * INSECURE is allowed in a zone that has to be signed only if the proofs are
+ * good and say so themselves (opt-out).
  */
 static dnssec_status_t dnssec_validate_negative(const uint8_t *resp, int rlen, const char *qname,
                                                 uint16_t qtype, nsec_proof_t *proofs,
                                                 int max_proofs, int *proof_count,
                                                 uint32_t *ttl_cap) {
     *proof_count = 0;
-    if (rlen < 12)
-        return DNSSEC_INSECURE;
-    const dns_hdr_t *h = (const dns_hdr_t *) resp;
-    int nscount = ntohs(h->nscount);
-    if (nscount == 0)
-        return DNSSEC_INSECURE;
-    int off = 12;
-    for (int i = 0; i < ntohs(h->qdcount) && off < rlen; i++) {
-        char tmp[256];
-        off = name_from_wire(resp, rlen, off, tmp, sizeof(tmp));
-        if (off < 0)
-            return DNSSEC_INSECURE;
-        off += 4;
-    }
-    int an_off = off;
-    for (int i = 0; i < ntohs(h->ancount) && off < rlen; i++) {
-        char tmp[256];
-        int a = name_from_wire(resp, rlen, off, tmp, sizeof(tmp));
-        if (a < 0 || a + 10 > rlen)
-            return DNSSEC_INSECURE;
-        off = a + 10 + (int) get16(resp, a + 8);
-    }
-    /* Scan the authority section once, recording every RR's owner-start
-     * offset/owner/type/rdata (mirrors dnssec_validate_response's answer
-     * scan). */
-#define NEG_MAX_RRS 48
-    int ns_start[NEG_MAX_RRS];
-    int ns_rdoff[NEG_MAX_RRS];
-    uint16_t ns_rdlen[NEG_MAX_RRS];
-    char ns_names[NEG_MAX_RRS][256];
-    uint16_t ns_types[NEG_MAX_RRS];
-    int ns_n = 0;
-    char zone[256] = {0};
-    for (int i = 0; i < nscount && off < rlen; i++) {
-        int rr_start = off;
-        char rname[256];
-        int a = name_from_wire(resp, rlen, off, rname, sizeof(rname));
-        if (a < 0 || a + 10 > rlen)
-            break;
-        uint16_t rtype = get16(resp, a);
-        uint16_t rdlen = get16(resp, a + 8);
-        if (a + 10 + (int) rdlen > rlen)
-            break;
-        if (rtype == DNS_TYPE_SOA && !zone[0])
-            safe_strcpy(zone, rname, sizeof(zone));
-        if (ns_n < NEG_MAX_RRS) {
-            ns_start[ns_n] = rr_start;
-            ns_rdoff[ns_n] = a + 10;
-            ns_rdlen[ns_n] = rdlen;
-            safe_strcpy(ns_names[ns_n], rname, sizeof(ns_names[ns_n]));
-            ns_types[ns_n] = rtype;
-            ns_n++;
-        }
-        off = a + 10 + (int) rdlen;
-    }
-    /* A DNSKEY glued into the response (any section) is used by
-     * dnssec_find_key before an upstream round trip. */
-    if (!zone[0])
-        return DNSSEC_INSECURE; /* no SOA — not a well-formed denial proof */
-    int soa_secure = 0, saw_bogus = 0;
-    denial_t denials[MAX_NEG_PROOFS];
-    if (max_proofs > MAX_NEG_PROOFS)
-        max_proofs = MAX_NEG_PROOFS;
-    /* One verdict per distinct (owner, covered) SOA/NSEC/NSEC3 RRset, over
-     * all of its RRSIGs (a zone signed with two algorithms carries two). */
-    for (int i = 0; i < ns_n; i++) {
-        uint16_t t = ns_types[i];
-        if (t != DNS_TYPE_SOA && t != DNS_TYPE_NSEC && t != DNS_TYPE_NSEC3)
-            continue;
-        int first = 1;
-        for (int j = 0; j < i; j++)
-            if (ns_types[j] == t && strcmp(ns_names[j], ns_names[i]) == 0)
-                first = 0;
-        if (!first)
-            continue;
-        int rr_offs[NEG_MAX_RRS];
-        int rr_n = 0;
-        for (int j = 0; j < ns_n; j++)
-            if (ns_types[j] == t && strcmp(ns_names[j], ns_names[i]) == 0)
-                rr_offs[rr_n++] = ns_start[j];
-        uint8_t sigs[4][512];
-        int siglens[4];
-        int nsigs = 0;
-        for (int j = 0; j < ns_n && nsigs < 4; j++) {
-            if (ns_types[j] != DNS_TYPE_RRSIG || strcmp(ns_names[j], ns_names[i]) != 0)
-                continue;
-            if (ns_rdlen[j] < 18 || ns_rdlen[j] > 512 || get16(resp, ns_rdoff[j]) != t)
-                continue;
-            /* by this zone: a parent or child knows nothing of the names here */
-            char signer[256];
-            if (name_from_wire(resp, rlen, ns_rdoff[j] + 18, signer, sizeof(signer)) < 0 ||
-                strcasecmp(signer, zone) != 0)
-                continue;
-            memcpy(sigs[nsigs], resp + ns_rdoff[j], ns_rdlen[j]);
-            siglens[nsigs] = ns_rdlen[j];
-            nsigs++;
-        }
-        if (nsigs == 0)
-            continue;
-        rrset_verdict_t v = dnssec_check_rrset(resp, rlen, ns_names[i], rr_offs, rr_n, sigs,
-                                               siglens, nsigs, ttl_cap);
-        if (v == RRSET_BOGUS) {
-            saw_bogus = 1;
-            continue;
-        }
-        if (v != RRSET_SECURE)
-            continue;
-        if (t == DNS_TYPE_SOA) {
-            soa_secure = 1;
-        } else if (*proof_count < max_proofs) {
-            nsec_proof_t *pr = &proofs[*proof_count];
-            denial_t *d = &denials[*proof_count];
-            const char *dot = strchr(ns_names[i], '.');
-            int end,
-                ok = nsec_parse_rdata(resp, rlen, ns_names[i], t, ns_rdoff[i], ns_rdlen[i], pr);
-            d->p = pr;
-            if (ok && t == DNS_TYPE_NSEC3)
-                ok = strcasecmp(dot ? dot + 1 : "", zone) == 0;
-            else if (ok)
-                ok = plain_name(resp, rlen, ns_start[i], d->owner, 256, &end) > 0 &&
-                     plain_name(resp, rlen, ns_rdoff[i], d->next, 256, &end) > 0;
-            if (ok && t == DNS_TYPE_NSEC) {
-                wire_lower(d->owner, wire_len(d->owner));
-                wire_lower(d->next, wire_len(d->next));
-            }
-            if (ok) {
-                safe_strcpy(pr->zone, zone, sizeof(pr->zone));
-                (*proof_count)++;
-            }
-        }
-    }
-    if (saw_bogus)
-        return DNSSEC_BOGUS;
-    if (!soa_secure || *proof_count == 0)
-        return DNSSEC_INSECURE;
     char name[256];
-    denied_name(resp, rlen, an_off, ntohs(h->ancount), qname, name);
-    int nx = (ntohs(h->flags) & DNS_RCODE_MASK) == 3, v = DENIAL_NONE;
-    if (name_in_zone(name, zone)) {
-        v = denial_by_nsec(denials, *proof_count, name, qtype, nx);
-        if (v == DENIAL_NONE)
-            v = denial_by_nsec3(denials, *proof_count, name, zone, qtype, nx);
-    }
-    if (v == DENIAL_NONE) {
-        t_bogus_ede = EDE_NSEC_MISSING;
+    denied_name(resp, rlen, qname, name);
+    denials_t *ds = rlen >= 12 ? malloc(sizeof(*ds)) : NULL;
+    if (!ds)
         return DNSSEC_BOGUS;
+    denials_read(resp, rlen, NULL, ds, ttl_cap);
+    dnssec_status_t st;
+    if (ds->bogus) {
+        st = DNSSEC_BOGUS;
+    } else if (!ds->soa_secure || ds->n == 0) {
+        st = must_be_signed(name, qtype) ? DNSSEC_BOGUS : DNSSEC_INSECURE;
+    } else {
+        int nx = (get16(resp, 2) & DNS_RCODE_MASK) == 3, v = DENIAL_NONE;
+        if (name_in_zone(name, ds->zone)) {
+            v = denial_by_nsec(ds->d, ds->n, name, qtype, nx);
+            if (v == DENIAL_NONE)
+                v = denial_by_nsec3(ds->d, ds->n, name, ds->zone, qtype, nx);
+        }
+        if (v == DENIAL_NONE)
+            t_bogus_ede = EDE_NSEC_MISSING;
+        st = v == DENIAL_PROVEN ? DNSSEC_SECURE : v ? DNSSEC_INSECURE : DNSSEC_BOGUS;
+        *proof_count = ds->n < max_proofs ? ds->n : max_proofs;
+        memcpy(proofs, ds->proofs, (size_t) *proof_count * sizeof(*proofs));
     }
-    return v == DENIAL_PROVEN ? DNSSEC_SECURE : DNSSEC_INSECURE;
-#undef NEG_MAX_RRS
+    free(ds);
+    return st;
+}
+
+/* =========================================================================
+ * Zones that have to be signed (RFC 4035 §5.2)
+ *
+ * An anchor "<zone>=<hash>" says that the zone is signed. So an answer from it
+ * without a good signature is BOGUS, unless the zone itself proves, with a
+ * signed denial of the DS, that the name is in an unsigned child zone. Where
+ * there is a DS, the child has to be signed too, by keys that fit it.
+ *
+ * Names below an anchor are asked for a DS from the top down, one label at a
+ * time, and only when an answer is not secure already. What was found is kept
+ * for the TTL.
+ * ======================================================================= */
+typedef enum {
+    ZS_UNKNOWN = 0, /* no anchor says anything */
+    ZS_SIGNED,
+    ZS_UNSIGNED,
+    ZS_BOGUS,   /* cannot be told: no answer, or a false one */
+    ZS_NO_ZONE, /* no zone starts at this name; only in the steps below */
+    ZS_NO_NAME, /* and there is nothing below it either */
+} zone_state_t;
+
+#define ZONE_KEYS_MAX 16
+#define ZONE_KEEP_MAX 3600
+#define ZONE_KEEP_FAILED 5 /* seconds without keys, before asking again */
+#define ZONE_SLOTS 256
+
+typedef struct {
+    char name[256];
+    zone_state_t state;
+    int nkeys;
+    uint8_t keys[ZONE_KEYS_MAX][32]; /* SHA-256 of each good DNSKEY */
+    time_t expires;
+} zone_info_t;
+
+static zone_info_t g_zones[ZONE_SLOTS];
+static int g_zones_next;
+static pthread_mutex_t g_zones_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* The zone that this thread asks for a DS now: only its keys count, and nothing else is looked
+ * up, or the steps would go in circles. */
+static __thread const zone_info_t *t_parent;
+
+static int zone_info_get(const char *name, zone_info_t *out) {
+    int hit = 0;
+    time_t now = time(NULL);
+    pthread_mutex_lock(&g_zones_mutex);
+    for (int i = 0; i < ZONE_SLOTS && !hit; i++)
+        if (g_zones[i].expires > now && strcasecmp(g_zones[i].name, name) == 0) {
+            *out = g_zones[i];
+            hit = 1;
+        }
+    pthread_mutex_unlock(&g_zones_mutex);
+    return hit;
+}
+
+static void zone_info_put(zone_info_t *z, uint32_t ttl) {
+    z->expires = time(NULL) + (time_t) (ttl < ZONE_KEEP_MAX ? ttl : ZONE_KEEP_MAX);
+    pthread_mutex_lock(&g_zones_mutex);
+    int slot = -1;
+    for (int i = 0; i < ZONE_SLOTS && slot < 0; i++)
+        if (strcasecmp(g_zones[i].name, z->name) == 0 && g_zones[i].expires)
+            slot = i;
+    if (slot < 0) {
+        slot = g_zones_next;
+        g_zones_next = (g_zones_next + 1) % ZONE_SLOTS;
+    }
+    g_zones[slot] = *z;
+    pthread_mutex_unlock(&g_zones_mutex);
+}
+
+static int anchored(const char *zone, const uint8_t hash[32]) {
+    for (int i = 0; i < g_trust_anchor_count; i++)
+        if (memcmp(hash, g_trust_anchors[i].hash, 32) == 0 &&
+            (!g_trust_anchors[i].has_zone || strcasecmp(g_trust_anchors[i].zone, zone) == 0))
+            return 1;
+    return 0;
+}
+
+/* Does the DS fit the key (RFC 4034 5.1.4)? */
+static int ds_fits(const uint8_t *ds, int dslen, const char *zone, const uint8_t *key, int kl) {
+    const EVP_MD *md = dslen == 36 && ds[3] == 2   ? EVP_sha256()
+                       : dslen == 52 && ds[3] == 4 ? EVP_sha384()
+                                                   : NULL;
+    uint8_t buf[256 + 512], digest[EVP_MAX_MD_SIZE];
+    int n = name_to_wire(zone, buf, 256);
+    if (!md || n < 0 || kl > 512 || get16(ds, 0) != dnskey_keytag(key, kl) || ds[2] != key[3])
+        return 0;
+    wire_lower(buf, n);
+    memcpy(buf + n, key, (size_t) kl);
+    return EVP_Digest(buf, (size_t) (n + kl), digest, NULL, md, NULL) == 1 &&
+           memcmp(digest, ds + 4, (size_t) dslen - 4) == 0;
+}
+
+static int alg_known(int alg) {
+    return alg == 13 || alg == 15;
+}
+
+/* Fetch the DNSKEYs of z->name. They are good if one that an anchor or a DS (in `dsresp`, the
+ * records at ds_offs) vouches for has signed them all. Sets z->state and z->keys. */
+static void zone_fetch_keys(zone_info_t *z, const uint8_t *dsresp, const rrset_t *dss,
+                            const int *ds_offs, uint32_t *ttl_cap) {
+    z->nkeys = 0;
+    z->state = ZS_BOGUS;
+    uint8_t resp[DNS_BUF * 2];
+    long rtt;
+    int rlen = upstream_query(z->name, DNS_TYPE_DNSKEY, resp, sizeof(resp), &rtt);
+    section_t *s = rlen >= 12 ? section_read(resp, rlen, 1) : NULL;
+    const rrset_t *g = NULL;
+    const int *offs = s ? s->offs : NULL;
+    for (int i = 0; s && i < s->n && !g; i++) {
+        if (s->sets[i].type == DNS_TYPE_DNSKEY && strcasecmp(s->sets[i].name, z->name) == 0)
+            g = &s->sets[i];
+        else
+            offs += s->sets[i].n;
+    }
+    int good = 0, only_unknown = 0;
+    uint32_t now = (uint32_t) time(NULL);
+    for (int i = 0; g && i < g->n; i++) {
+        char nm[256];
+        int a = name_from_wire(resp, rlen, offs[i], nm, sizeof(nm));
+        const uint8_t *key = resp + a + 10;
+        int kl = get16(resp, a + 8);
+        if (kl < 5 || !(key[0] & 1) || (key[1] & 0x80)) /* a zone key, and not revoked */
+            continue;
+        uint8_t hash[32];
+        sha256_buf(key, kl, hash);
+        int vouched = !dss && anchored(z->name, hash);
+        for (int j = 0; dss && j < dss->n && !vouched; j++) {
+            int d = ds_offs[j] + wire_skip_name(dsresp + ds_offs[j]);
+            vouched = ds_fits(dsresp + d + 10, get16(dsresp, d + 8), z->name, key, kl);
+        }
+        if (vouched && !alg_known(key[3]))
+            only_unknown = 1;
+        for (int j = 0; vouched && j < g->nsigs && !good; j++) {
+            const uint8_t *sig = g->sigs[j];
+            char signer[256];
+            if (sig[2] != key[3] || get16(sig, 16) != dnskey_keytag(key, kl) ||
+                name_from_wire(sig, g->siglens[j], 18, signer, sizeof(signer)) < 0 ||
+                strcasecmp(signer, z->name) != 0 ||
+                dnssec_verify_rrset(resp, rlen, offs, g->n, sig, g->siglens[j], key, kl) != 1)
+                continue;
+            int bad = sig_time_bad(sig, now);
+            if (bad) {
+                t_bogus_ede = bad;
+                continue;
+            }
+            int32_t left = (int32_t) (get32(sig, 8) - now);
+            uint32_t keep = left > 0 ? (uint32_t) left : 0;
+            keep = get32(sig, 4) < keep ? get32(sig, 4) : keep;
+            *ttl_cap = keep < *ttl_cap ? keep : *ttl_cap;
+            good = 1;
+        }
+    }
+    for (int i = 0; good && i < g->n && z->nkeys < ZONE_KEYS_MAX; i++) {
+        char nm[256];
+        int a = name_from_wire(resp, rlen, offs[i], nm, sizeof(nm));
+        int kl = get16(resp, a + 8);
+        if (kl >= 5 && (resp[a + 10] & 1) && !(resp[a + 11] & 0x80))
+            sha256_buf(resp + a + 10, kl, z->keys[z->nkeys++]);
+    }
+    if (good)
+        z->state = ZS_SIGNED;
+    else if (only_unknown && !dss)
+        z->state = ZS_UNSIGNED; /* an anchor of an algorithm that we do not have (4035 5.2) */
+    section_free(s);
+}
+
+/* Ask `parent` whether a zone starts at `name`. */
+static void zone_step(const zone_info_t *parent, const char *name, zone_info_t *z) {
+    if (zone_info_get(name, z))
+        return;
+    memset(z, 0, sizeof(*z));
+    safe_strcpy(z->name, name, sizeof(z->name));
+    z->state = ZS_BOGUS;
+    uint8_t resp[DNS_BUF * 2];
+    long rtt;
+    int rlen = upstream_query(name, DNS_TYPE_DS, resp, sizeof(resp), &rtt);
+    int rcode = rlen >= 12 ? get16(resp, 2) & DNS_RCODE_MASK : 2;
+    if (rcode != 0 && rcode != 3)
+        return;
+    uint32_t cap = UINT32_MAX;
+    t_parent = parent;
+    if (get16(resp, 6) > 0) { /* a DS, or a CNAME: then no zone starts here */
+        section_t *s = NULL;
+        if (dnssec_validate_response(resp, rlen, &cap) == DNSSEC_SECURE)
+            s = section_read(resp, rlen, 1);
+        const int *offs = s ? s->offs : NULL;
+        const rrset_t *ds = NULL;
+        int here = 0; /* something in the answer is about the name */
+        for (int i = 0; s && i < s->n && !ds; i++) {
+            here |= strcasecmp(s->sets[i].name, name) == 0;
+            if (s->sets[i].type == DNS_TYPE_DS && strcasecmp(s->sets[i].name, name) == 0)
+                ds = &s->sets[i];
+            else
+                offs += s->sets[i].n;
+        }
+        if (ds) {
+            int known = 0;
+            for (int i = 0; i < ds->n; i++) {
+                int d = offs[i] + wire_skip_name(resp + offs[i]);
+                int len = get16(resp, d + 8);
+                known |= alg_known(len >= 4 ? resp[d + 12] : 0) &&
+                         ((len == 36 && resp[d + 13] == 2) || (len == 52 && resp[d + 13] == 4));
+            }
+            if (known)
+                zone_fetch_keys(z, resp, ds, offs, &cap);
+            else
+                z->state = ZS_UNSIGNED; /* nothing that we can check (RFC 4035 5.2) */
+        } else if (here) {
+            z->state = ZS_NO_ZONE;
+        }
+        section_free(s);
+    } else {
+        nsec_proof_t *proofs = malloc(MAX_NEG_PROOFS * sizeof(*proofs));
+        int n = 0;
+        dnssec_status_t st = DNSSEC_BOGUS;
+        if (proofs)
+            st = dnssec_validate_negative(resp, rlen, name, DNS_TYPE_DS, proofs, MAX_NEG_PROOFS, &n,
+                                          &cap);
+        if (st == DNSSEC_INSECURE && n > 0)
+            z->state = ZS_UNSIGNED; /* good proofs, with opt-out */
+        else if (st == DNSSEC_SECURE)
+            z->state = rcode == 3 ? ZS_NO_NAME : ZS_NO_ZONE;
+        for (int i = 0; st == DNSSEC_SECURE && rcode == 0 && i < n; i++) {
+            uint8_t h[20];
+            if (proofs[i].is_nsec3)
+                nsec3_hash_raw(name, proofs[i].nsec3_salt, proofs[i].nsec3_saltlen,
+                               proofs[i].nsec3_iters, h);
+            int at = proofs[i].is_nsec3 ? memcmp(h, proofs[i].owner_hash, 20) == 0
+                                        : strcasecmp(proofs[i].owner, name) == 0;
+            if (at && proofs[i].nxname)
+                z->state = ZS_NO_NAME;
+            else if (at &&
+                     nsec_bitmap_has_type(proofs[i].bitmap, proofs[i].bitmap_len, DNS_TYPE_NS))
+                z->state = ZS_UNSIGNED; /* a delegation without a DS */
+        }
+        free(proofs);
+    }
+    t_parent = NULL;
+    if (z->state != ZS_BOGUS)
+        zone_info_put(z, cap);
+}
+
+/* Does `name` have to be signed, as far as the anchors tell? If so, *z is its zone. */
+static zone_state_t zone_status(const char *name, zone_info_t *z) {
+    int best = -1;
+    for (int i = 0; i < g_trust_anchor_count; i++)
+        if (g_trust_anchors[i].has_zone && name_in_zone(name, g_trust_anchors[i].zone) &&
+            (best < 0 || strlen(g_trust_anchors[i].zone) > strlen(g_trust_anchors[best].zone)))
+            best = i;
+    if (best < 0)
+        return ZS_UNKNOWN;
+    const char *apex = g_trust_anchors[best].zone;
+    if (!zone_info_get(apex, z)) {
+        memset(z, 0, sizeof(*z));
+        safe_strcpy(z->name, apex, sizeof(z->name));
+        uint32_t cap = UINT32_MAX;
+        zone_fetch_keys(z, NULL, NULL, NULL, &cap);
+        if (z->state == ZS_BOGUS) {
+            /* The anchor can still be the key that signs the data itself, not the DNSKEYs. */
+            z->state = ZS_SIGNED;
+            cap = ZONE_KEEP_FAILED;
+        }
+        zone_info_put(z, cap);
+    }
+    size_t nl = strlen(name);
+    while (nl > 0 && name[nl - 1] == '.')
+        nl--;
+    const char *at = name + nl - strlen(apex); /* where the last zone or step starts */
+    while (z->state == ZS_SIGNED && at > name) {
+        const char *b = at - (*apex || at != name + nl ? 2 : 1); /* the last octet of the label */
+        while (b > name && b[-1] != '.')
+            b--;
+        at = b;
+        char step[256];
+        snprintf(step, sizeof(step), "%.*s", (int) (name + nl - at), at);
+        zone_info_t next;
+        zone_step(z, step, &next);
+        if (next.state == ZS_NO_NAME)
+            break;
+        if (next.state != ZS_NO_ZONE)
+            *z = next;
+    }
+    return z->state;
+}
+
+static int dnskey_is_trusted(const char *zone, const uint8_t *dkrd, int dklen) {
+    uint8_t hash[32];
+    sha256_buf(dkrd, dklen, hash);
+    if (anchored(zone, hash))
+        return 1;
+    zone_info_t found;
+    const zone_info_t *z = t_parent;
+    if (!z && g_zone_anchor_count > 0 && zone_status(zone, &found) == ZS_SIGNED)
+        z = &found;
+    for (int i = 0; z && strcasecmp(z->name, zone) == 0 && i < z->nkeys; i++)
+        if (memcmp(hash, z->keys[i], 32) == 0)
+            return 1;
+    return 0;
+}
+
+/* 1 if records of this name and type without a good signature are false. A DS is in the zone
+ * above its name. */
+static int must_be_signed(const char *name, uint16_t type) {
+    if (g_zone_anchor_count == 0 || t_parent)
+        return 0;
+    if (type == DNS_TYPE_DS && *name) {
+        const char *dot = strchr(name, '.');
+        name = dot ? dot + 1 : "";
+    }
+    zone_info_t z;
+    zone_state_t st = zone_status(name, &z);
+    if ((st == ZS_SIGNED || st == ZS_BOGUS) && !t_bogus_ede)
+        t_bogus_ede = EDE_RRSIGS_MISSING;
+    return st == ZS_SIGNED || st == ZS_BOGUS;
 }
 
 /* =========================================================================
@@ -3363,7 +3776,9 @@ static int upstream_query(const char *qname, uint16_t qtype, uint8_t *resp, int 
                           long *rtt_us_out) {
     /* Per-domain routing: check route table first (longest-suffix match) */
     {
-        int routed = route_find(qname);
+        /* the parent zone has the DS (RFC 4035 3.1.4.1), and can be at another upstream */
+        const char *dot = qtype == DNS_TYPE_DS ? strchr(qname, '.') : NULL;
+        int routed = route_find(dot ? dot + 1 : qname);
         if (routed >= 0 && routed < g_cfg.upstream_count) {
             long rtt = 0;
             int rlen = upstream_query_one(qname, qtype, resp, resp_sz, routed, &rtt);
@@ -3883,10 +4298,7 @@ static int cache_flush(const char *qname, uint16_t qtype) {
         if (g_cfg.cache_backend == CACHE_BACKEND_OBJECTDB) {
             pog_cache_flush(NULL);
         } else if (g_cfg.cache_backend == CACHE_BACKEND_VALKEY && g_cfg.valkey_enabled) {
-            char keys[256][512];
-            int n = vk_keys_scan("dnscache:*", keys, 256);
-            for (int i = 0; i < n; i++)
-                vk_del(keys[i]);
+            count += vk_del_all("dnscache:*");
         }
         return count;
     }
@@ -3909,7 +4321,7 @@ static int cache_flush(const char *qname, uint16_t qtype) {
         if (g_cfg.cache_backend == CACHE_BACKEND_OBJECTDB)
             pog_cache_flush(vk_key);
         else if (g_cfg.valkey_enabled)
-            vk_del(vk_key);
+            count += vk_del(vk_key);
     }
     return count;
 }
@@ -4210,6 +4622,20 @@ fail:
     return NULL;
 }
 
+/* Has the entry a record for the question, or a CNAME there? */
+static int answers(const cache_entry_t *ce, const char *qname, uint16_t qtype) {
+    size_t ql = strlen(qname);
+    if (ql > 0 && qname[ql - 1] == '.')
+        ql--;
+    for (int i = 0; i < ce->nrr; i++) {
+        const cache_rr_t *rr = &ce->rrs[i];
+        if ((rr->type == qtype || rr->type == DNS_TYPE_CNAME || qtype == DNS_TYPE_ANY) &&
+            rr->name && strlen(rr->name) == ql && strncasecmp(rr->name, qname, ql) == 0)
+            return 1;
+    }
+    return 0;
+}
+
 /* Parse and validate a response: every one goes through here before it is used or cached.
  * Returns 0 and the entry, -1 if it is malformed, or -2 if it is bogus. *ttl_cap is how long it
  * may be kept. */
@@ -4233,13 +4659,22 @@ static int accept_response(const uint8_t *resp, int rlen, const char *qname, uin
         }
     } else if (g_cfg.dnssec_enabled) {
         st = dnssec_validate_response(resp, rlen, ttl_cap);
+        /* A signed record of another type would pass for "no data" (nothing denies the type). */
+        if (ce->rcode == 0 && ntohs(((const dns_hdr_t *) resp)->ancount) > 0 &&
+            !answers(ce, qname, qtype) &&
+            (st == DNSSEC_SECURE || (st == DNSSEC_INSECURE && must_be_signed(qname, qtype)))) {
+            t_bogus_ede = EDE_NSEC_MISSING;
+            st = DNSSEC_BOGUS;
+        }
     }
     if (st == DNSSEC_BOGUS) {
         fprintf(stderr, ";; DNSSEC BOGUS: %s for %s\n",
                 t_bogus_ede == EDE_SIG_EXPIRED         ? "signature EXPIRED"
                 : t_bogus_ede == EDE_SIG_NOT_YET_VALID ? "signature NOT YET VALID (check the clock)"
-                : t_bogus_ede == EDE_NSEC_MISSING      ? "the denial does not deny the question"
-                                                       : "signature verification FAILED",
+                : t_bogus_ede == EDE_NSEC_MISSING      ? "no proof that there is no such record"
+                : t_bogus_ede == EDE_RRSIGS_MISSING
+                    ? "no good signature, and no proof that the zone is unsigned"
+                    : "signature verification FAILED",
                 qname);
         cache_entry_free(ce);
         return -2;
@@ -5759,10 +6194,10 @@ static void config_load_env(void) {
             dr_tok = strtok_r(NULL, ",", &sp7);
         }
     }
-    /* DNSSEC trust anchors: DNSSEC_TRUST_ANCHORS=hex1,hex2,... */
+    /* DNSSEC trust anchors: DNSSEC_TRUST_ANCHORS=[zone=]hex,[zone=]hex,... */
     const char *ta_env = getenv_or("DNSSEC_TRUST_ANCHORS", "");
     if (ta_env[0]) {
-        char ta_buf[2048];
+        static char ta_buf[MAX_TRUST_ANCHORS * 330];
         safe_strcpy(ta_buf, ta_env, sizeof(ta_buf));
         char *sp8 = NULL;
         char *ta_tok = strtok_r(ta_buf, ",", &sp8);
@@ -6086,41 +6521,43 @@ static void dump_cache(void) {
  * main
  * ======================================================================= */
 static void usage(const char *prog) {
-    printf("Usage:\n"
-           "  %s                         Start caching proxy on LISTEN_PORT\n"
-           "  %s <name> [type]           One-shot query (default type: A)\n"
-           "  %s --stats                 Show cache statistics\n"
-           "  %s --flush                 Flush entire cache\n"
-           "  %s --flush <name> [type]   Flush specific entry\n"
-           "  %s --dump                  Dump all cached records\n"
-           "\nOptions (can also be set via environment variables):\n"
-           "  --upstream <host:port>     Upstream dns_server  [UPSTREAM_HOST/PORT]\n"
-           "  --proto <udp|tcp|dot|doh>  Transport            [UPSTREAM_PROTO]\n"
-           "  --listen <port>            Local proxy port     [LISTEN_PORT]\n"
-           "  --tsig-key <name:b64>      TSIG key name:secret [TSIG_KEY_NAME/SECRET_B64]\n"
-           "  --cookie-secret <hex>      16-byte cookie secret[COOKIE_SECRET]\n"
-           "  --valkey <host:port>       Valkey cache server  [VALKEY_HOST/PORT]\n"
-           "  --no-valkey                Disable Valkey cache\n"
-           "  --cache-size <n>           Max in-memory entries[CACHE_SIZE]\n"
-           "  --fallback <host:port[:proto]> Add fallback upstream [UPSTREAM_FALLBACKS]\n"
-           "  --search <domain>          Append search domain   [SEARCH_DOMAINS]\n"
-           "  --trust-anchor <hex>       SHA-256 of trusted DNSKEY RDATA [DNSSEC_TRUST_ANCHORS]\n"
-           "  --doh-path <path>          DoH URL path         [DOH_PATH=/dns-query]\n"
-           "  --doh-port <port>          DoH server port      [DOH_PORT=443]\n"
-           "  --server /suffix/host:port[:proto]  Route suffix to upstream (dnsmasq syntax)\n"
-           "  --route  suffix=host:port[:proto]   Same, alternate syntax    [DOMAIN_ROUTES]\n"
-           "  --no-tcp-proxy             Disable TCP proxy listener\n"
-           "  --no-dnssec                Disable DNSSEC validation\n"
-           "  --no-mdns                  Disable mDNS for .local names\n"
-           "  --allow <list>             Clients allowed to query (IPv4/IPv6 prefixes)\n"
-           "                             [RESOLVERD_ALLOW; default loopback+RFC1918+fc00::/7]\n"
-           "  --conf <path>              Load config from file\n"
-           "\nExamples:\n"
-           "  %s example.local A\n"
-           "  %s _http._tcp.local SRV --upstream 10.0.0.1:5353\n"
-           "  %s example.local MX --proto dot --upstream 10.0.0.1:8853\n"
-           "  UPSTREAM_HOST=10.0.0.1 TSIG_SECRET_B64=abc== %s --stats\n",
-           prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
+    printf(
+        "Usage:\n"
+        "  %s                         Start caching proxy on LISTEN_PORT\n"
+        "  %s <name> [type]           One-shot query (default type: A)\n"
+        "  %s --stats                 Show cache statistics\n"
+        "  %s --flush                 Flush entire cache\n"
+        "  %s --flush <name> [type]   Flush specific entry\n"
+        "  %s --dump                  Dump all cached records\n"
+        "\nOptions (can also be set via environment variables):\n"
+        "  --upstream <host:port>     Upstream dns_server  [UPSTREAM_HOST/PORT]\n"
+        "  --proto <udp|tcp|dot|doh>  Transport            [UPSTREAM_PROTO]\n"
+        "  --listen <port>            Local proxy port     [LISTEN_PORT]\n"
+        "  --tsig-key <name:b64>      TSIG key name:secret [TSIG_KEY_NAME/SECRET_B64]\n"
+        "  --cookie-secret <hex>      16-byte cookie secret[COOKIE_SECRET]\n"
+        "  --valkey <host:port>       Valkey cache server  [VALKEY_HOST/PORT]\n"
+        "  --no-valkey                Disable Valkey cache\n"
+        "  --cache-size <n>           Max in-memory entries[CACHE_SIZE]\n"
+        "  --fallback <host:port[:proto]> Add fallback upstream [UPSTREAM_FALLBACKS]\n"
+        "  --search <domain>          Append search domain   [SEARCH_DOMAINS]\n"
+        "  --trust-anchor [<zone>=]<hex>  SHA-256 of trusted DNSKEY RDATA; with the zone, answers\n"
+        "                             in it must be signed [DNSSEC_TRUST_ANCHORS]\n"
+        "  --doh-path <path>          DoH URL path         [DOH_PATH=/dns-query]\n"
+        "  --doh-port <port>          DoH server port      [DOH_PORT=443]\n"
+        "  --server /suffix/host:port[:proto]  Route suffix to upstream (dnsmasq syntax)\n"
+        "  --route  suffix=host:port[:proto]   Same, alternate syntax    [DOMAIN_ROUTES]\n"
+        "  --no-tcp-proxy             Disable TCP proxy listener\n"
+        "  --no-dnssec                Disable DNSSEC validation\n"
+        "  --no-mdns                  Disable mDNS for .local names\n"
+        "  --allow <list>             Clients allowed to query (IPv4/IPv6 prefixes)\n"
+        "                             [RESOLVERD_ALLOW; default loopback+RFC1918+fc00::/7]\n"
+        "  --conf <path>              Load config from file\n"
+        "\nExamples:\n"
+        "  %s example.local A\n"
+        "  %s _http._tcp.local SRV --upstream 10.0.0.1:5353\n"
+        "  %s example.local MX --proto dot --upstream 10.0.0.1:8853\n"
+        "  UPSTREAM_HOST=10.0.0.1 TSIG_SECRET_B64=abc== %s --stats\n",
+        prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 /* ==========================================================================

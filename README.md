@@ -773,10 +773,39 @@ This matters only with `DNSSEC_TRUST_ANCHORS`.
   right, and that the signatures of zones not signed by `dnsd` are renewed.
 - A signed denial that is not about the name and type asked is SERVFAIL (EDE 12).
 - Older releases cached refreshed records without validating them. Empty the cache once after the
-  upgrade: stop `resolverd`, then
-  `valkey-cli --scan --pattern 'dnscache:*' | xargs -r -d '\n' valkey-cli del`, and start it.
-- **An answer without signatures is still passed on**, also for a zone with an anchor. So validation
-  does not yet protect from someone who can change the answers on their way: use DoT to the upstream.
+  upgrade: stop `resolverd`, run `resolverd --flush` with the same settings, and start it.
+
+### Zones that have to be signed
+
+With only a hash as the anchor, `resolverd` passes on answers that have no signature. **Give the zone
+too**, and it refuses them (SERVFAIL, EDE 10):
+
+    DNSSEC_TRUST_ANCHORS=example.com=<hash>,example.org=<hash>
+
+The hash is the SHA-256 of the KSK's DNSKEY. Get it on the signing server, or over a connection that
+you trust:
+
+    dig +short +tcp @127.0.0.1 example.com DNSKEY | python3 -c '
+    import base64, hashlib, struct, sys
+    for l in sys.stdin:
+        flags, proto, alg, *key = l.split()
+        if flags == "257":
+            rd = struct.pack("!HBB", int(flags), int(proto), int(alg)) + base64.b64decode("".join(key))
+            print(hashlib.sha256(rd).hexdigest())'
+
+Give one for each KSK. ZSKs are not needed. After adding the zone, run `resolverd --flush`, as records in the
+cache are not checked again. Keys have to be ECDSA P-256 or Ed25519.
+
+**Release notes:**
+
+- **Child zones on `dnsd`:** give each signed child zone its own anchor as well. Do not use an anchor for a
+  `dnsd` zone that has *unsigned* child zones yet: their names would be SERVFAIL (`dnsd` does not prove that
+  they are unsigned, see `CLAUDE-resolver-anchors.md`).
+- Before a new KSK replaces the old one, add its hash. `resolverd` does not do that by itself.
+- With any anchor: a wildcard's answer without the proof that the name itself does not exist is SERVFAIL.
+- An anchor that cannot be read is now reported when `resolverd` starts: `trust anchor NOT used`.
+- `resolverd --flush` deletes all its records in Valkey, and not only 256. It does not empty the memory of a
+  running `resolverd`: stop that first.
 
 ### Pulling a zone transfer
 
