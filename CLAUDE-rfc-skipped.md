@@ -137,7 +137,7 @@ left out on purpose, but is a credible future item:
 | RFC | What | Where it would go |
 |-----|------|-------------------|
 | 6840 | DNSSEC clarifications & implementation notes | resolverd validation correctness |
-| 5011 | Automated trust-anchor (root KSK) rollover | resolverd (Option B) / dns_client |
+| 5011 | Automated trust-anchor rollover: built for configured zones (`CLAUDE-resolver-ad.md`); the root KSK is RSA, which is not validated | resolverd |
 | 8310 | DoT/DTLS usage profiles (strict vs opportunistic) | resolverd encrypted upstreams |
 | 5358 | Preventing recursive reflector attacks | resolverd hardening |
 | 9615 | Automatic DNSSEC bootstrapping (parent from child) | eppd parent-side DS |

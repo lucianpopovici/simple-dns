@@ -746,6 +746,15 @@ check-resolver-anchors: resolverd_debug tests/test_resolver_anchors.py tests/dns
 	   echo "  SKIP  python3 dnspython/cryptography not installed"; test "$(CHECK_STRICT)" != 1; exit $$?; }; \
 	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_resolver_anchors.py .
 
+# resolverd: the AD flag, and anchors that follow the KSKs of a zone, RFC 5011
+# (CLAUDE-resolver-ad.md). Needs python3-dnspython, cryptography and Valkey or Redis.
+.PHONY: check-resolver-ad
+check-resolver-ad: resolverd_debug tools/policy-test tests/test_resolver_ad.py tests/dnssec_keys.py
+	@echo "  CHECK  resolverd: AD flag, RFC 5011 anchors (dnspython + Valkey)"
+	@python3 -c 'import dns.dnssec, cryptography' 2>/dev/null || {                  \
+	   echo "  SKIP  python3 dnspython/cryptography not installed"; test "$(CHECK_STRICT)" != 1; exit $$?; }; \
+	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_resolver_ad.py .
+
 # dnsd: the DS of a child zone comes from its parent, a delegation without one is proven, checked
 # with resolverd and delv too (CLAUDE-ds-parent.md). Own Valkey; needs python3-dnspython,
 # cryptography and delv.
@@ -4641,6 +4650,7 @@ help:
 	@echo "  make check-resolver-types  resolverd: every record type, sizes, cached denials and wildcards"
 	@echo "  make check-resolver-validate  resolverd: signature times, denials replayed for other names"
 	@echo "  make check-resolver-anchors  resolverd: zones that have to be signed, --flush"
+	@echo "  make check-resolver-ad  resolverd: the AD flag, RFC 5011 trust anchors"
 	@echo "  make check-ds-parent  dnsd: the DS of child zones, proofs for delegations without one"
 	@echo "  make check-rrset-write  Several SRV/NAPTR/MX/TXT at one name through apid and UPDATE"
 	@echo "  make check-ent       Empty non-terminals: zidx index, NODATA not NXDOMAIN, signed ENT denial"

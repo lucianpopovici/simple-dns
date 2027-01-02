@@ -48,7 +48,7 @@ a zone, or a false record could hide behind others.
 
 ## Open
 
-`resolverd` does not follow changes of a KSK by itself (RFC 5011) and does not set AD.
+Nothing. The AD flag and RFC 5011: done, `CLAUDE-resolver-ad.md`.
 
 ## Acceptance
 

@@ -793,18 +793,39 @@ you trust:
             rd = struct.pack("!HBB", int(flags), int(proto), int(alg)) + base64.b64decode("".join(key))
             print(hashlib.sha256(rd).hexdigest())'
 
-Give one for each KSK. ZSKs are not needed. After adding the zone, run `resolverd --flush`, as records in the
-cache are not checked again. Keys have to be ECDSA P-256 or Ed25519.
+Give one for each KSK. ZSKs are not needed. Keys have to be ECDSA P-256 or Ed25519.
 
 **Release notes:**
 
 - Upgrade `dnsd` first if it has child zones of a zone with an anchor: older releases do not prove what their
   keys are, or that they are unsigned, and their names would be SERVFAIL.
-- Before a new KSK replaces the old one, add its hash. `resolverd` does not do that by itself.
+- Before a new KSK replaces the old one, add its hash, or let `resolverd` do it (next section).
 - With any anchor: a wildcard's answer without the proof that the name itself does not exist is SERVFAIL.
 - An anchor that cannot be read is now reported when `resolverd` starts: `trust anchor NOT used`.
 - `resolverd --flush` deletes all its records in Valkey, and not only 256. It does not empty the memory of a
   running `resolverd`: stop that first.
+
+### AD, and new KSKs
+
+**AD.** `resolverd` sets the AD flag in an answer if it has validated all of it, for clients that set DO or AD. A program
+may rely on it only if nobody can change the answers on their way from `resolverd`: on the same host, or over
+DoT. With glibc, add `options trust-ad` to `/etc/resolv.conf`.
+
+**New KSKs (RFC 5011).** With a file, `resolverd` follows the KSKs of the zones in `DNSSEC_TRUST_ANCHORS` by itself:
+
+    DNSSEC_ANCHOR_FILE=/var/lib/resolverd/anchors
+
+The user that `resolverd` runs as (`nobody`, or `RESOLVERD_USER`) must be able to write to that directory. With
+`RESOLVERD_CHROOT` the path is inside it. Give each `resolverd` its own file.
+
+- A new KSK is trusted **after it has been published for 30 days** beside one that is trusted. Then the log has the
+  line to add to `DNSSEC_TRUST_ANCHORS`. Do that: if the file is lost, only what is configured counts.
+- **For zones on `dnsd`, set `config:ksk_publish_hold` to `2764800` (32 days) before the rollover.** The default is an
+  hour, and then the old KSK can be gone before the new one is trusted: the zone would be SERVFAIL.
+- A KSK that its zone revokes is never trusted again. `dnsd` does not revoke. Take an old KSK out of the
+  configuration and out of the file yourself, while `resolverd` is stopped.
+
+**Release note:** with anchors, records that an older release left in Valkey are looked up again, once.
 
 ### Child zones and their DS
 
