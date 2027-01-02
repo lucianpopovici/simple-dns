@@ -152,13 +152,15 @@
  *   config:lb_mode             A/AAAA RRset rotation: none (default) | rr
  *                              (round-robin) | random. Local serving policy
  *                              only — not zone data, never travels in AXFR/IXFR.
- *   config:lb_health_enabled   "1" to TCP-probe load-balanced A/AAAA addresses
+ *   config:lb_health_enabled   "1" to probe load-balanced A/AAAA addresses
  *                              and drop down ones from answers (fail-open when
  *                              all are down). Local serving policy only.
- *   config:lb_health_targets   "name[:port],..." — names whose A/AAAA addresses
- *                              are probed (port default 80).
+ *   config:lb_health_targets   "name[:port][/tcp|/sctp|/icmp],..." — names whose
+ *                              A/AAAA addresses are probed. tcp is the default
+ *                              (port default 80); sctp needs a port; icmp takes
+ *                              none.
  *   config:lb_health_interval  Seconds between probe rounds (default 10).
- *   config:lb_health_timeout_ms  Per-probe TCP connect timeout (default 1000).
+ *   config:lb_health_timeout_ms  Per-probe timeout (default 1000).
  *   config:dnsxl_zones           Comma-separated DNSxL zone suffixes to host
  *                              (RFC 5782, empty = disabled). Listed IPs are looked
  *                              up as dnsxl:<zone>:<ip> → "<low_octet>|<reason>".
@@ -394,6 +396,9 @@
 #include <poll.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <netinet/ip_icmp.h>
+#include <netinet/icmp6.h>
+#include <linux/sctp.h> /* SCTP_GET_PEER_ADDRS (kernel header, no libsctp) */
 #include <netdb.h>
 #include <arpa/inet.h>
 #include <unistd.h>
@@ -1053,20 +1058,27 @@ static _Atomic uint32_t g_lb_counter = 0;
 #define LB_VAL_MAX (LB_MAX_ADDRS * 40 + 32)
 
 /* Load-balancing health checks (CLAUDE-loadbalance.md Gap 2). When enabled, a
- * background thread TCP-probes the addresses behind configured names and the
+ * background thread probes the addresses behind configured names and the
  * query path drops addresses marked down — unless ALL are down, in which case it
  * emits everything (a degraded answer beats an empty NOERROR resolvers would
  * negative-cache). Health state is local serving policy, never written back to
  * the zone, so it must never feed a secondary's store (CLAUDE.md Gap 7). */
 static int g_lb_health_enabled = 0;         /* config:lb_health_enabled */
-static char g_lb_health_targets[1024] = ""; /* config:lb_health_targets: name[:port],... */
+static char g_lb_health_targets[1024] = ""; /* config:lb_health_targets */
 static int g_lb_health_interval = 10;       /* config:lb_health_interval (s) */
 static int g_lb_health_timeout_ms = 1000;   /* config:lb_health_timeout_ms */
 #define LB_HEALTH_DEFAULT_PORT 80
-#define LB_HEALTH_MAX 256 /* cap distinct probed addresses */
+#define LB_HEALTH_MAX 256 /* cap probed (name, address, check) entries */
+typedef enum { LB_PROBE_TCP = 0, LB_PROBE_SCTP, LB_PROBE_ICMP } lb_probe_t;
+/* LB_UNKNOWN: this host could not run the check (no SCTP in the kernel, no right
+ * to open a ping socket). It says nothing about the address, which stays served. */
+enum { LB_UNKNOWN = -1, LB_DOWN = 0, LB_UP = 1 };
 typedef struct {
+    char name[256]; /* the target's name */
     char ip[INET6_ADDRSTRLEN];
-    int up;
+    int port;
+    lb_probe_t proto;
+    int up; /* LB_UP / LB_DOWN / LB_UNKNOWN */
 } lb_health_entry_t;
 /* Current health table, rebuilt each probe round and swapped under the mutex.
  * The query path reads it only when health checking is enabled. */
@@ -3708,7 +3720,7 @@ static void upd_bump(upd_t *u, zone_entry_t *z, char jop, const char *name, cons
     char ikey[600];
     zone_serial_key(z->name, ikey, sizeof(ikey));
     upd_bump_t *e = &u->bumps[u->nbumps++];
-    *e = (upd_bump_t) {.z = z, .op = u->b.n, .jop = jop};
+    *e = (upd_bump_t){.z = z, .op = u->b.n, .jop = jop};
     if (jop) {
         e->name = strdup(name);
         e->val = strdup(val);
@@ -8073,14 +8085,40 @@ static void emit_stored_cb(void *arg, const char *name, uint16_t type, uint32_t 
         emit_rr(c->resp, c->off, c->resp_len, name, type, ttl, rd, rdlen, c->dnssec_ok, c->count);
 }
 
-/* Health-table lookup (CLAUDE-loadbalance.md Gap 2). Returns 1 if `ip` is up
- * OR not in the table (unknown = fail-open), 0 only if explicitly probed down.
+/* Is `name` the health target `target`, or a name its wildcard covers? */
+static int lb_target_covers(const char *target, const char *name) {
+    if (strcasecmp(target, name) == 0)
+        return 1;
+    if (target[0] != '*' || target[1] != '.')
+        return 0;
+    size_t sl = strlen(target + 1), nl = strlen(name);
+    return nl > sl && strcasecmp(name + nl - sl, target + 1) == 0;
+}
+
+/* Health-table lookup (CLAUDE-loadbalance.md Gap 2). Returns 0 only if `ip` was
+ * explicitly probed down, 1 otherwise (unknown = fail-open).
+ * A name that is a target goes by its own checks, and all of them must pass. Any
+ * other name that shares the address goes by the TCP and ICMP checks, and is only
+ * refused it when none passes; an SCTP service says nothing about other names.
  * Caller must hold g_lb_health_mutex. */
-static int lb_ip_is_up(const char *ip) {
-    for (int i = 0; i < g_lb_health_count; i++)
-        if (strcmp(g_lb_health[i].ip, ip) == 0)
-            return g_lb_health[i].up;
-    return 1;
+static int lb_ip_is_up(const char *name, const char *ip) {
+    int own = 0, shared_down = 0, shared_ok = 0;
+    for (int i = 0; i < g_lb_health_count; i++) {
+        const lb_health_entry_t *e = &g_lb_health[i];
+        if (strcmp(e->ip, ip) != 0)
+            continue;
+        if (lb_target_covers(e->name, name)) {
+            if (e->up == LB_DOWN)
+                return 0;
+            own = 1;
+        } else if (e->proto != LB_PROBE_SCTP) {
+            if (e->up == LB_DOWN)
+                shared_down = 1;
+            else
+                shared_ok = 1;
+        }
+    }
+    return own || shared_ok || !shared_down;
 }
 
 /* Emit a multi-address A/AAAA RRset from a stored "ttl|ip|ip|..." value,
@@ -8130,7 +8168,7 @@ static int emit_addr_rrset(uint8_t *resp, int off, int resp_len, const char *nam
     if (g_lb_health_enabled) {
         pthread_mutex_lock(&g_lb_health_mutex);
         for (int i = 0; i < n; i++)
-            if (lb_ip_is_up(ips[i]))
+            if (lb_ip_is_up(name, ips[i]))
                 healthy[hn++] = ips[i];
         pthread_mutex_unlock(&g_lb_health_mutex);
     }
@@ -12304,7 +12342,7 @@ static int xfr_apply(const char *zone, xfr_rec_t *recs, int n, uint32_t serial, 
     int no = vk_list_keys_strict(pat, &old);
     char **new = calloc((size_t) (n > 0 ? n : 1), sizeof(*new));
     int nn = 0;
-    int ok = no >= 0 && new && xfr_mark(zone, xfr_is_loaded(zone) ? "partial" : "loading");
+    int ok = no >= 0 && new &&xfr_mark(zone, xfr_is_loaded(zone) ? "partial" : "loading");
     if (n > 1)
         qsort(recs, (size_t) n, sizeof(*recs), xfr_rec_cmp);
     for (int i = 0, end; ok && i < n; i = end) {
@@ -12340,7 +12378,7 @@ static int xfr_apply(const char *zone, xfr_rec_t *recs, int n, uint32_t serial, 
     for (int i = 0; i < no; i++)
         free(old[i]);
     free(old);
-    for (int i = 0; new && i < nn; i++)
+    for (int i = 0; new &&i < nn; i++)
         free(new[i]);
     free(new);
     return ok && xfr_commit(zone, serial);
@@ -12771,7 +12809,7 @@ static int xfr_pull(const char *zone) {
                         break;
                     }
                     if (mode == 0)
-                        mode = 2;                  /* a 2nd SOA before any data RR → incremental */
+                        mode = 2; /* a 2nd SOA before any data RR → incremental */
                     in_add = (soa_count % 2 == 1); /* odd: additions, even: deletions */
                     continue;
                 }
@@ -12987,7 +13025,7 @@ static int xfr_check_loaded(void) {
 
 /* xfr_next_check of a zone while the refresh thread pulls it. A kick sets 0 over it, and
  * the pull that is under way must then not put the refresh timer back. */
-#define XFR_PULLING ((time_t) -1)
+#define XFR_PULLING ((time_t) - 1)
 
 static void *xfr_refresh_thread(void *arg) {
     (void) arg;
@@ -13867,48 +13905,190 @@ static void ddns_replay_expiry(const ddns_lease_t *l, char *zname_out, size_t zc
 /* ==========================================================================
  * Load-balancing health checks (CLAUDE-loadbalance.md Gap 2)
  *
- * Background thread that TCP-probes the A/AAAA addresses behind the names in
+ * Background thread that probes (TCP, SCTP or ICMP) the A/AAAA addresses behind the names in
  * config:lb_health_targets and publishes an up/down table the query path
  * consults (emit_addr_rrset). Local serving policy only — it filters emission
  * and never writes the zone, so it is safe on a public secondary (CLAUDE.md
  * Gap 7) and may differ per instance.
  * ======================================================================= */
 
-/* Non-blocking TCP connect probe. 1 = connected within timeout, 0 = not. */
-static int lb_tcp_probe(const char *ip, int port, int timeout_ms) {
-    int af = strchr(ip, ':') ? AF_INET6 : AF_INET;
-    struct sockaddr_storage ss;
-    memset(&ss, 0, sizeof(ss));
-    socklen_t slen;
-    if (af == AF_INET) {
-        struct sockaddr_in *s = (struct sockaddr_in *) &ss;
+static const char *lb_proto_name(lb_probe_t p) {
+    return p == LB_PROBE_SCTP ? "sctp" : p == LB_PROBE_ICMP ? "icmp" : "tcp";
+}
+
+/* `ip` as a socket address; 0 if it is not one. */
+static socklen_t lb_sockaddr(const char *ip, int port, struct sockaddr_storage *ss) {
+    memset(ss, 0, sizeof(*ss));
+    if (!strchr(ip, ':')) {
+        struct sockaddr_in *s = (struct sockaddr_in *) ss;
         s->sin_family = AF_INET;
         s->sin_port = htons((uint16_t) port);
-        if (inet_pton(AF_INET, ip, &s->sin_addr) != 1)
-            return 0;
-        slen = sizeof(*s);
-    } else {
-        struct sockaddr_in6 *s = (struct sockaddr_in6 *) &ss;
-        s->sin6_family = AF_INET6;
-        s->sin6_port = htons((uint16_t) port);
-        if (inet_pton(AF_INET6, ip, &s->sin6_addr) != 1)
-            return 0;
-        slen = sizeof(*s);
+        return inet_pton(AF_INET, ip, &s->sin_addr) == 1 ? sizeof(*s) : 0;
     }
-    int fd = socket(af, SOCK_STREAM | SOCK_NONBLOCK, 0);
-    if (fd < 0)
+    struct sockaddr_in6 *s = (struct sockaddr_in6 *) ss;
+    s->sin6_family = AF_INET6;
+    s->sin6_port = htons((uint16_t) port);
+    return inet_pton(AF_INET6, ip, &s->sin6_addr) == 1 ? sizeof(*s) : 0;
+}
+
+/* A probe socket, or -1. Failing to get one is this host's problem, not the
+ * address's: say so once per protocol and family. Probe thread only. */
+static int lb_probe_socket(int af, int type, int proto, lb_probe_t p) {
+    static uint8_t warned[3][2];
+    uint8_t *w = &warned[p][af == AF_INET6];
+    int fd = socket(af, type | SOCK_NONBLOCK | SOCK_CLOEXEC, proto);
+    if (fd >= 0) {
+        *w = 0;
+        return fd;
+    }
+    int e = errno;
+    if (!*w) {
+        const char *hint = "";
+        if (p == LB_PROBE_ICMP && (e == EACCES || e == EPERM))
+            hint = " — net.ipv4.ping_group_range must include dnsd's group";
+        else if (p == LB_PROBE_SCTP && (e == EPROTONOSUPPORT || e == ESOCKTNOSUPPORT))
+            hint = " — is the sctp kernel module loaded?";
+        dns_log(LOG_WARNING, "[LB] cannot run IPv%d %s checks: %s%s; those addresses stay served\n",
+                af == AF_INET6 ? 6 : 4, lb_proto_name(p), strerror(e), hint);
+        *w = 1;
+    }
+    return -1;
+}
+
+static long lb_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* The other addresses of a multihomed SCTP peer, as the association reports them. */
+typedef struct {
+    int n;
+    struct in6_addr a[LB_MAX_ADDRS]; /* IPv4 as v4-mapped */
+} lb_peers_t;
+
+static int lb_addr6(const char *ip, struct in6_addr *out) {
+    struct in_addr a4;
+    if (inet_pton(AF_INET6, ip, out) == 1)
+        return 1;
+    if (inet_pton(AF_INET, ip, &a4) != 1)
         return 0;
-    int up = 0;
+    memset(out, 0, sizeof(*out));
+    out->s6_addr[10] = out->s6_addr[11] = 0xff;
+    memcpy(&out->s6_addr[12], &a4, 4);
+    return 1;
+}
+
+static void lb_sctp_peers(int fd, lb_peers_t *peers) {
+    _Alignas(struct sctp_getaddrs)
+        uint8_t buf[sizeof(struct sctp_getaddrs) + LB_MAX_ADDRS * sizeof(struct sockaddr_in6)];
+    memset(buf, 0, sizeof(buf));
+    socklen_t len = sizeof(buf);
+    if (getsockopt(fd, IPPROTO_SCTP, SCTP_GET_PEER_ADDRS, buf, &len) != 0)
+        return; /* then every address gets its own probe */
+    struct sctp_getaddrs hdr;
+    memcpy(&hdr, buf, sizeof(hdr));
+    size_t off = offsetof(struct sctp_getaddrs, addrs); /* packed sockaddrs follow */
+    for (uint32_t i = 0; i < hdr.addr_num && peers->n < LB_MAX_ADDRS; i++) {
+        sa_family_t fam;
+        if (off + sizeof(struct sockaddr_in) > sizeof(buf))
+            return;
+        memcpy(&fam, buf + off, sizeof(fam));
+        struct in6_addr *out = &peers->a[peers->n];
+        if (fam == AF_INET) {
+            struct sockaddr_in s4;
+            memcpy(&s4, buf + off, sizeof(s4));
+            off += sizeof(s4);
+            memset(out, 0, sizeof(*out));
+            out->s6_addr[10] = out->s6_addr[11] = 0xff;
+            memcpy(&out->s6_addr[12], &s4.sin_addr, 4);
+        } else if (fam == AF_INET6 && off + sizeof(struct sockaddr_in6) <= sizeof(buf)) {
+            struct sockaddr_in6 s6;
+            memcpy(&s6, buf + off, sizeof(s6));
+            off += sizeof(s6);
+            *out = s6.sin6_addr;
+        } else {
+            return;
+        }
+        peers->n++;
+    }
+}
+
+/* Non-blocking TCP or SCTP connect probe. For SCTP, `peers` gets the addresses the
+ * server announced. */
+static int lb_connect_probe(const char *ip, int port, lb_probe_t proto, int timeout_ms,
+                            lb_peers_t *peers) {
+    struct sockaddr_storage ss;
+    socklen_t slen = lb_sockaddr(ip, port, &ss);
+    if (!slen)
+        return LB_DOWN;
+    int fd = lb_probe_socket(ss.ss_family, SOCK_STREAM, proto == LB_PROBE_SCTP ? IPPROTO_SCTP : 0,
+                             proto);
+    if (fd < 0)
+        return LB_UNKNOWN;
+    int up = LB_DOWN;
     int r = connect(fd, (struct sockaddr *) &ss, slen);
     if (r == 0) {
-        up = 1; /* connected immediately (loopback) */
+        up = LB_UP; /* connected immediately (loopback) */
     } else if (errno == EINPROGRESS) {
         struct pollfd p = {.fd = fd, .events = POLLOUT};
-        if (poll(&p, 1, timeout_ms > 0 ? timeout_ms : 1000) > 0 && (p.revents & POLLOUT)) {
+        if (poll(&p, 1, timeout_ms) > 0 && (p.revents & POLLOUT)) {
             int err = 0;
             socklen_t el = sizeof(err);
             if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) == 0 && err == 0)
-                up = 1;
+                up = LB_UP;
+        }
+    }
+    if (up == LB_UP && proto == LB_PROBE_SCTP)
+        lb_sctp_peers(fd, peers);
+    close(fd);
+    return up;
+}
+
+/* ICMP echo over an unprivileged ping socket: dnsd keeps no CAP_NET_RAW. The kernel
+ * fills in the id and the checksum, and hands over only replies to this socket's id.
+ * A second request goes out halfway, so that one lost packet is not an outage. */
+static int lb_icmp_probe(const char *ip, int timeout_ms) {
+    struct sockaddr_storage ss;
+    socklen_t slen = lb_sockaddr(ip, 0, &ss);
+    if (!slen)
+        return LB_DOWN;
+    const int v6 = ss.ss_family == AF_INET6;
+    int fd = lb_probe_socket(ss.ss_family, SOCK_DGRAM, v6 ? IPPROTO_ICMPV6 : IPPROTO_ICMP,
+                             LB_PROBE_ICMP);
+    if (fd < 0)
+        return LB_UNKNOWN;
+    /* type, code, checksum, id, sequence: the same 8 bytes in both families */
+    uint8_t req[8 + 16] = {0}, rep[256];
+    req[0] = v6 ? ICMP6_ECHO_REQUEST : ICMP_ECHO;
+    if (RAND_bytes(req + 8, 16) != 1) {
+        close(fd);
+        return LB_UNKNOWN;
+    }
+    int up = LB_DOWN;
+    if (connect(fd, (struct sockaddr *) &ss, slen) == 0) {
+        const long start = lb_now_ms();
+        for (int try = 0; try < 2 && up == LB_DOWN; try++) {
+            const long until = start + (try ? timeout_ms : timeout_ms / 2);
+            req[7] = (uint8_t) (try + 1);
+            if (send(fd, req, sizeof(req), 0) < 0)
+                break;
+            long left;
+            while (up == LB_DOWN && (left = until - lb_now_ms()) > 0) {
+                struct pollfd p = {.fd = fd, .events = POLLIN};
+                if (poll(&p, 1, (int) left) <= 0)
+                    continue;
+                ssize_t n = recv(fd, rep, sizeof(rep), 0);
+                if (n < 0) {
+                    if (errno == EAGAIN || errno == EINTR)
+                        continue;
+                    break; /* an ICMP error came back */
+                }
+                if (n == (ssize_t) sizeof(req) &&
+                    rep[0] == (v6 ? ICMP6_ECHO_REPLY : ICMP_ECHOREPLY) &&
+                    memcmp(rep + 8, req + 8, 16) == 0)
+                    up = LB_UP;
+            }
         }
     }
     close(fd);
@@ -13937,11 +14117,51 @@ static int lb_addrs_for_name(const char *name, char out[][INET6_ADDRSTRLEN], int
     return n;
 }
 
+/* Split "name[:port][/proto]" in place. Returns NULL, or why it is refused. */
+static const char *lb_parse_target(char *tok, int *port, lb_probe_t *proto) {
+    *proto = LB_PROBE_TCP;
+    char *slash = strchr(tok, '/');
+    if (slash) {
+        *slash++ = 0;
+        slash[strcspn(slash, " ")] = 0;
+        if (strcasecmp(slash, "sctp") == 0)
+            *proto = LB_PROBE_SCTP;
+        else if (strcasecmp(slash, "icmp") == 0)
+            *proto = LB_PROBE_ICMP;
+        else if (strcasecmp(slash, "tcp") != 0)
+            return "the check must be tcp, sctp or icmp";
+    }
+    *port = 0;
+    /* "name:port" — a colon is unambiguous here (DNS names carry none). */
+    char *colon = strrchr(tok, ':');
+    if (colon) {
+        *colon = 0;
+        *port = atoi(colon + 1);
+        if (*port <= 0 || *port > 65535)
+            *port = 0;
+    }
+    if (*proto == LB_PROBE_ICMP)
+        return colon ? "icmp takes no port" : NULL;
+    if (*proto == LB_PROBE_SCTP)
+        return *port ? NULL : "sctp needs a port";
+    if (!*port)
+        *port = LB_HEALTH_DEFAULT_PORT;
+    return NULL;
+}
+
+static int lb_same_check(const lb_health_entry_t *a, const lb_health_entry_t *b) {
+    return a->port == b->port && a->proto == b->proto && strcmp(a->ip, b->ip) == 0;
+}
+
 /* One probe round: gather every address behind every configured target, probe
  * it, and swap in the fresh up/down table. Transitions are logged. */
 static void lb_health_probe_round(void) {
+    static char seen[1024]; /* the targets whose mistakes are already logged */
     char targets[1024];
     safe_strcpy(targets, g_lb_health_targets, sizeof(targets));
+    const int changed = strcmp(seen, targets) != 0;
+    safe_strcpy(seen, targets, sizeof(seen));
+    const int timeout_ms = g_lb_health_timeout_ms > 0 ? g_lb_health_timeout_ms : 1000;
     lb_health_entry_t *next = calloc(LB_HEALTH_MAX, sizeof(lb_health_entry_t));
     if (!next)
         return;
@@ -13953,43 +14173,67 @@ static void lb_health_probe_round(void) {
             tok++;
         if (!*tok)
             continue;
-        int port = LB_HEALTH_DEFAULT_PORT;
-        /* "name:port" — a colon is unambiguous here (DNS names carry none). */
-        char *colon = strrchr(tok, ':');
-        if (colon) {
-            *colon = 0;
-            port = atoi(colon + 1);
-            if (port <= 0 || port > 65535)
-                port = LB_HEALTH_DEFAULT_PORT;
+        int port;
+        lb_probe_t proto;
+        const char *bad = lb_parse_target(tok, &port, &proto);
+        if (bad) {
+            if (changed)
+                dns_log(LOG_WARNING, "[LB] health target '%s' ignored: %s\n", tok, bad);
+            continue;
         }
         char addrs[LB_MAX_ADDRS][INET6_ADDRSTRLEN];
         int na = lb_addrs_for_name(tok, addrs, LB_MAX_ADDRS);
+        /* A multihomed SCTP server is probed on one address, the first of the record
+         * that answers; the others it announces share the result. */
+        lb_peers_t peers = {0};
         for (int a = 0; a < na && nn < LB_HEALTH_MAX; a++) {
-            int dup = 0;
-            for (int j = 0; j < nn; j++)
-                if (strcmp(next[j].ip, addrs[a]) == 0) {
-                    dup = 1;
-                    break;
+            lb_health_entry_t *e = &next[nn];
+            safe_strcpy(e->name, tok, sizeof(e->name));
+            safe_strcpy(e->ip, addrs[a], sizeof(e->ip));
+            e->port = port;
+            e->proto = proto;
+            int known = 0;
+            for (int j = 0; j < nn && !known; j++)
+                if (lb_same_check(&next[j], e)) {
+                    e->up = next[j].up;
+                    known = 1;
                 }
-            if (dup)
-                continue;
-            int up = lb_tcp_probe(addrs[a], port, g_lb_health_timeout_ms);
-            safe_strcpy(next[nn].ip, addrs[a], sizeof(next[nn].ip));
-            next[nn].up = up;
+            struct in6_addr a6;
+            if (!known && peers.n && lb_addr6(e->ip, &a6))
+                for (int j = 0; j < peers.n && !known; j++)
+                    if (memcmp(&peers.a[j], &a6, sizeof(a6)) == 0) {
+                        e->up = LB_UP;
+                        known = 1;
+                    }
+            if (!known) {
+                if (proto == LB_PROBE_ICMP) {
+                    e->up = lb_icmp_probe(e->ip, timeout_ms);
+                } else {
+                    lb_peers_t got = {0};
+                    e->up = lb_connect_probe(e->ip, port, proto, timeout_ms, &got);
+                    for (int j = 0; j < got.n && peers.n < LB_MAX_ADDRS; j++)
+                        peers.a[peers.n++] = got.a[j];
+                }
+            }
             nn++;
         }
     }
     /* Swap the table in, logging only the addresses whose state changed. */
     pthread_mutex_lock(&g_lb_health_mutex);
     for (int i = 0; i < nn; i++) {
-        int prev = -1;
+        int prev = LB_UNKNOWN;
         for (int j = 0; j < g_lb_health_count; j++)
-            if (strcmp(g_lb_health[j].ip, next[i].ip) == 0) {
+            if (lb_same_check(&g_lb_health[j], &next[i]) &&
+                strcmp(g_lb_health[j].name, next[i].name) == 0) {
                 prev = g_lb_health[j].up;
                 break;
             }
         if (prev != next[i].up)
-            dns_log(LOG_NOTICE, "[LB] %s is %s\n", next[i].ip, next[i].up ? "UP" : "DOWN");
+            dns_log(LOG_NOTICE, "[LB] %s %s (%s, port %d) is %s\n", next[i].name, next[i].ip,
+                    lb_proto_name(next[i].proto), next[i].port,
+                    next[i].up == LB_UP     ? "UP"
+                    : next[i].up == LB_DOWN ? "DOWN"
+                                            : "UNKNOWN");
     }
     lb_health_entry_t *old = g_lb_health;
     g_lb_health = next;
@@ -15414,11 +15658,11 @@ static void listener_add(int fd, listener_kind_t kind, int relay) {
         close(fd);
         return;
     }
-    g_listeners[g_nlisteners++] = (listener_t) {.fd = fd, .kind = kind, .relay = relay};
+    g_listeners[g_nlisteners++] = (listener_t){.fd = fd, .kind = kind, .relay = relay};
 }
 
 static void worker_add(int fd, int relay) {
-    g_workers[g_nworkers] = (udp_worker_t) {.sock = fd, .id = g_nworkers, .relay = relay};
+    g_workers[g_nworkers] = (udp_worker_t){.sock = fd, .id = g_nworkers, .relay = relay};
     g_nworkers++;
 }
 

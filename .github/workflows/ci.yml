@@ -304,6 +304,13 @@ jobs:
           DNS_VALKEY_PORT: 6379
         run: make check-lb-health OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
 
+      - name: SCTP and ICMP health checks
+        if: ${{ !cancelled() }}
+        run: |
+          sudo modprobe sctp || echo "no sctp module: the fallback is tested instead"
+          sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
+          make check-lb-probes CHECK_STRICT=1 OSSL_INC=$OSSL_INC OSSL_LIB=$OSSL_LIB
+
       - name: AXFR completeness (runtime zone:* / ddns:* records)
         if: ${{ !cancelled() }}
         env:

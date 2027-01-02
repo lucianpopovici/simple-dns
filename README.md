@@ -294,7 +294,7 @@ glance:
   retracts the matching reverse PTR lease in whichever reverse zone is configured
   locally — so discovered hosts get reverse DNS automatically.
 - **Load balancing**: per-response A/AAAA rotation (`config:lb_mode` =
-  `rr`/`random`) plus optional TCP health checks (`config:lb_health_*`) that drop
+  `rr`/`random`) plus optional TCP, SCTP or ICMP health checks (`config:lb_health_*`) that drop
   down backends from answers and fail open when all are down. Local serving
   policy — set it on the public secondaries; it never travels in AXFR/IXFR.
 - **Multi-zone / provisioning**: `dnsd` serves multiple zones (longest-suffix
@@ -566,7 +566,7 @@ The full schema is in the `dns_server.c` header comment; the most-edited keys:
 | `config:nsid` | NSID string reported via EDNS option 3. |
 | `config:rrl_enabled` / `_rate` / `_window` / `_slip` | Response rate limiting. |
 | `config:lb_mode` | A/AAAA RRset rotation: `none` (default), `rr` (round-robin), `random`. Local serving policy — not zone data. |
-| `config:lb_health_enabled` / `_targets` / `_interval` / `_timeout_ms` | TCP health checks for load-balanced addresses: probe the addresses behind `_targets` (`name[:port],...`, port default 80) every `_interval`s (default 10) with a `_timeout_ms` connect timeout (default 1000); down addresses are dropped from answers, with fail-open when all are down. |
+| `config:lb_health_enabled` / `_targets` / `_interval` / `_timeout_ms` | Health checks for load-balanced addresses: probe the addresses behind `_targets` every `_interval`s (default 10) with a `_timeout_ms` timeout (default 1000); down addresses are dropped from answers, with fail-open when all are down. A target is `name[:port][/check]`, comma-separated. `tcp` (default) connects to the port (default 80). `sctp` opens an association to the port, which it needs, and a multihomed server is probed on one address only: the first in the record that answers; the others it announces share the result. `icmp` sends an echo request and takes no port; `net.ipv4.ping_group_range` must include `dnsd`'s group (it covers IPv6 too). A name listed more than once must pass all its checks. If this host cannot run a check (no SCTP in the kernel, no ping socket), that is logged once and the addresses stay served. Example: `www.example.com:443,mme.example.com:36412/sctp,gw.example.com/icmp`. |
 | `config:dnssec_nsec_mode` | Denial record type for signed negative answers: `nsec3` (default) or `nsec`. Both use RFC 9824 compact denial. Per-zone override: `config:zone:<zone>:dnssec_nsec_mode`. |
 | `config:nsec3_iters` / `config:nsec3_salt` | NSEC3 parameters (default 0 extra iterations, empty salt — RFC 9276 / RFC 9824 §4). |
 | `config:zsk_validity` (or `config:zone:<zone>:zsk_validity`) | ZSK lifetime in seconds; `dnsd` auto-starts a rollover when the active ZSK is older. `0`/unset = no automatic rollover. |
