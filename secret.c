@@ -63,10 +63,10 @@ static const struct {
 
 sec_class_t sec_class_of(const char *vk_key) {
     /* dnssec:[<zone>:]<name>; its other members (rollover state, dates) are public */
-    static const char *const dnssec[] = {"zsk",         "zsk_ed25519",     "ksk",
-                                         "ksk_ed25519", "zsk_next",        "zsk_ed25519_next",
-                                         "ksk_next",    "ksk_ed25519_next", "ksk_revoked",
-                                         "ksk_ed25519_revoked"};
+    static const char *const dnssec[] = {
+        "zsk",         "zsk_ed25519",        "ksk",      "ksk_ed25519",
+        "zsk_next",    "zsk_ed25519_next",   "ksk_next", "ksk_ed25519_next",
+        "ksk_revoked", "ksk_ed25519_revoked"};
     if (!vk_key)
         return SEC_NONE;
     if (strncmp(vk_key, "dnssec:", 7) == 0) {
