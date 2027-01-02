@@ -2,11 +2,12 @@
 """Least loaded first (config:lb_mode=load): the load comes from SNMP agents and from pages
 of Prometheus metrics (lb_load.c; make check-lb-load).
 
-  test_lb_load.py DNSD
+  test_lb_load.py DNSD RESOLVERD
 
 Starts its own Valkey, and Net-SNMP agents and web servers on loopback addresses.
 """
 import base64
+import hashlib
 import os
 import shutil
 import socket
@@ -16,6 +17,12 @@ import sys
 import tempfile
 import threading
 import time
+
+import dns.exception
+import dns.flags
+import dns.message
+import dns.query
+import dns.rdatatype
 
 import dnssec_keys as K
 from dnssec_keys import A, check, until
@@ -130,7 +137,77 @@ def certs(d):
     return c, open(d + "/ca.pem").read(), open(d + "/ca2.pem").read()
 
 
-def main(exe):
+def ttls(r):
+    return {rr.ttl for rr in r.answer if rr.rdtype != dns.rdatatype.RRSIG}
+
+
+def through_resolverd(exe, v, d, web, ip):
+    """Clients of resolverd get dnsd's order too, and a new one when the loads change."""
+    print("  -- through resolverd")
+    keys = [k for rr in d.ask(A, "DNSKEY").answer if rr.rdtype == dns.rdatatype.DNSKEY for k in rr if k.flags == 257]
+    anchors = ",".join("%s=%s" % (A, hashlib.sha256(k.to_wire()).hexdigest()) for k in keys)
+    v("SET", "zone:%s:CNAME:%s" % (A, n("alias")), "300|" + n("node"))
+    v("SET", "config:lb_load_ttl", "5")
+    v("INCR", "config:zone_serial")
+    check(until(lambda: ttls(d.ask(n("node"), "A")) == {5}, 20), "the TTL goes no further than lb_load_ttl",
+          ttls(d.ask(n("node"), "A")))
+
+    def run(port, *args, **env):
+        p = subprocess.Popen([exe, "--upstream", "127.0.0.1:%d" % K.PORT, "--no-mdns"] + list(args), env=dict(
+            os.environ, LISTEN_PORT=str(port), DNSSEC_TRUST_ANCHORS=anchors, ASAN_OPTIONS="detect_leaks=0",
+            DNS_VALKEY_HOST="127.0.0.1", DNS_VALKEY_PORT=str(K.VPORT), **env),
+            stdout=open("%s/resolverd-%d" % (v.dir, port), "wb"), stderr=subprocess.STDOUT)
+        K.running.append(p)
+
+        def ask(name, t="A", do=True, tcp=False):
+            q = dns.message.make_query(name, t, want_dnssec=do)
+            try:
+                return (dns.query.tcp if tcp else dns.query.udp)(q, "127.0.0.1", port=port, timeout=4)
+            except (OSError, dns.exception.DNSException):
+                return None
+        until(lambda: ask(A, "SOA"), 15)
+        return p, ask
+
+    def ips(r, t=dns.rdatatype.A):
+        return [i.to_text() for rr in r.answer if rr.rdtype == t for i in rr] if r else []
+    idle = [ip % x for x in (12, 13, 11)]
+    procs = []
+    for port, args, what in ((K.PORT + 71, ["--no-valkey"], "cache in memory"), (K.PORT + 72, [], "cache in Valkey")):
+        p, ask = run(port, *args)
+        procs.append(p)
+        rs = [ask(n("node"), tcp=i % 2) for i in range(6)]
+        check(all(ips(r) == idle for r in rs), what + ": dnsd's order, each time", [ips(r) for r in rs])
+        check(all(r.flags & dns.flags.AD for r in rs), "  validated")
+        check(all(max(ttls(r)) <= 5 for r in rs), "  for no longer than dnsd says", [ttls(r) for r in rs])
+        r = ask(n("alias"))
+        check(ips(r) == idle, "  behind a CNAME", ips(r))
+    p, again = run(K.PORT + 73)
+    procs.append(p)
+    check(ips(again(n("node"))) == idle, "a resolverd that starts with what Valkey kept")
+    # resolverd makes no AAAA where a validated answer says that there is none
+    p, six = run(K.PORT + 74, "--no-valkey", "--no-dnssec", DNS64_PREFIX="64:ff9b::/96", DNS64_ENABLED="1")
+    procs.append(p)
+    r = ips(six(n("node"), "AAAA", do=False), dns.rdatatype.AAAA)
+    check([x.split(":")[-1] for x in r] == ["30c", "30d", "30b"], "DNS64: the same order", r)
+    web["node"][1].page = node(4)  # now the busiest
+    t0 = time.time()
+    ok = until(lambda: ips(ask(n("node")))[:1] == [ip % 13], 29)
+    took = time.time() - t0
+    check(ok and took < 12, "the load changes: a new order within the TTL and a round, not after 30 s", round(took, 1))
+    ok = until(lambda: ips(ask(n("alias")))[:1] == [ip % 13], 12)
+    check(ok, "  also behind the CNAME, whose own TTL is 300")
+    web["node"][1].page = node(0.4)
+    for p in procs:
+        p.terminate()
+        p.wait()
+    text = "".join(open("%s/resolverd-%d" % (v.dir, K.PORT + x), errors="replace").read() for x in (71, 72, 73, 74))
+    check("Sanitizer" not in text and "runtime error" not in text, "no sanitizer report from resolverd")
+    v("DEL", "config:lb_load_ttl")
+    v("INCR", "config:zone_serial")
+    check(until(lambda: d.ask(n("node"), "A").answer[0][0].to_text() == ip % 12, 20), "(the load is as before)")
+
+
+def main(exe, resolverd):
     if not (shutil.which("snmpd") or os.path.exists("/usr/sbin/snmpd")) or not shutil.which("openssl"):
         print("  SKIP  no snmpd or no openssl")
         return 1 if os.environ.get("CHECK_STRICT") == "1" else 0
@@ -236,6 +313,7 @@ def main(exe):
     says("badname", "TLS: ", "  another name: not asked")
     check(not web["ca2"][0].paths and not web["badname"][0].paths, "  and they never see the token")
     says("denied", "refuses our credentials (401)", "credentials refused: no reason to take the address out")
+    through_resolverd(resolverd, v, d, web, ip)
     print("  -- order")
     for s, x in zip(web["node"], (50, 54, 57)):
         s.page += "const %d\n" % x
@@ -273,7 +351,7 @@ def main(exe):
 
 if __name__ == "__main__":
     try:
-        rc = main(sys.argv[1])
+        rc = main(sys.argv[1], sys.argv[2])
     finally:
         for p in K.running:
             p.kill() if p.poll() is None else None

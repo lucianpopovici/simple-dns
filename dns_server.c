@@ -171,6 +171,8 @@
  *                              (default: the system's).
  *   config:lb_load_answers     lb_mode=load: give only the N least loaded
  *                              addresses (default 0: all, least loaded first).
+ *   config:lb_load_ttl         lb_mode=load: highest TTL of an answer ordered by
+ *                              load (default 0: lb_health_interval).
  *   config:lb_health_interval  Seconds between probe rounds (default 10).
  *   config:lb_health_timeout_ms  Per-probe timeout (default 1000).
  *   config:dnsxl_zones           Comma-separated DNSxL zone suffixes to host
@@ -1063,6 +1065,7 @@ static pthread_mutex_t g_fwd_mutex = PTHREAD_MUTEX_INITIALIZER;
 typedef enum { LB_NONE = 0, LB_RR, LB_RANDOM, LB_LOAD } lb_mode_t;
 static lb_mode_t g_lb_mode = LB_NONE; /* config:lb_mode: none|rr|random|load */
 static int g_lb_load_answers = 0;     /* config:lb_load_answers */
+static int g_lb_load_ttl = 0;         /* config:lb_load_ttl; 0 = the probe interval */
 /* One shared round-robin cursor across all names still yields a uniform
  * per-name distribution; atomic so concurrent workers stay race-free. */
 static _Atomic uint32_t g_lb_counter = 0;
@@ -3382,6 +3385,7 @@ static void config_load_from_valkey(void) {
     /* Load-balancing health checks (CLAUDE-loadbalance.md Gap 2). */
     GSD("lb_health_targets", g_lb_health_targets, "");
     GID("lb_load_answers", g_lb_load_answers, 0);
+    GID("lb_load_ttl", g_lb_load_ttl, 0);
     GID("lb_health_interval", g_lb_health_interval, 10);
     GID("lb_health_timeout_ms", g_lb_health_timeout_ms, 1000);
     GID("lb_health_enabled", g_lb_health_enabled, 0);
@@ -8258,6 +8262,15 @@ static int emit_addr_rrset(uint8_t *resp, int off, int resp_len, const char *nam
         set = healthy;
         if (known && g_lb_load_answers > 0 && g_lb_load_answers < sn)
             sn = g_lb_load_answers;
+        /* A cache, resolverd's for one, keeps the order as long as the records: not
+         * longer than until the next round finds other loads. */
+        if (known) {
+            int cap = g_lb_load_ttl > 0          ? g_lb_load_ttl
+                      : g_lb_health_interval > 0 ? g_lb_health_interval
+                                                 : 10;
+            if (ttl > (uint32_t) cap)
+                ttl = (uint32_t) cap;
+        }
     }
     /* 2. pick rotation start (over the emitted set).
      * lb_mode takes precedence; RFC 1794 per-name rotation applies when none. */

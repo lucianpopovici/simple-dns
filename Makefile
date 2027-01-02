@@ -3914,10 +3914,10 @@ check-lb-probes: $(BIN_DEBUG) tests/test_lb_health.py tests/dnssec_keys.py
 	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_lb_health.py ./$(BIN_DEBUG)
 
 # The load of servers, from SNMP agents and metrics pages, and the order of answers by it.
-check-lb-load: $(BIN_DEBUG) tests/test_lb_load.py tests/dnssec_keys.py
+check-lb-load: $(BIN_DEBUG) resolverd_debug tests/test_lb_load.py tests/dnssec_keys.py
 	@echo "  CHECK  least loaded first: SNMP and Prometheus (own Valkey, dnspython, snmpd, openssl)"
 	@python3 -c 'import dns.query' 2>/dev/null || { echo "  SKIP  python3 dnspython not installed"; exit $(if $(filter 1,$(CHECK_STRICT)),1,0); }; \
-	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_lb_load.py ./$(BIN_DEBUG)
+	 CHECK_STRICT=$(CHECK_STRICT) python3 tests/test_lb_load.py ./$(BIN_DEBUG) ./resolverd_debug
 
 # resolverd smoke: bring up dnsd (authoritative upstream) and resolverd (caching
 # proxy on LISTEN_PORT 5354), resolve example.local through the proxy and confirm

@@ -600,6 +600,7 @@ The full schema is in the `dns_server.c` header comment; the most-edited keys:
 | `config:dashboard_password_hash` | Dashboard admin password hash (see [Dashboard](#dashboard)). |
 | `config:lb_probe:<name>`, `config:lb_probe_secret:<name>`, `config:lb_probe_ca:<name>` | Profile, credentials and CA of the `snmp=<name>` and `prometheus=<name>` targets: "Least loaded first" below. The secret is stored like the others (`dns-secret set`). |
 | `config:lb_load_answers` | With `lb_mode` `load`: answer with the N least loaded addresses only (default 0: all). |
+| `config:lb_load_ttl` | With `lb_mode` `load`: the highest TTL of an answer that is ordered by load (default 0: `lb_health_interval`). |
 
 **Least loaded first.** With `config:lb_mode` `load`, the addresses of a name are ordered by
 the load of their servers. Two kinds of target find it out:
@@ -640,8 +641,12 @@ printf 'path /metrics\nload http_requests_in_flight\nmax http_requests_limit\nup
   against the server; they are logged.
 - Loads are compared in steps of 10 %, and servers in the same step take turns. Otherwise
   every client would go to one server until the next round.
-- Many resolvers and clients change the order of addresses. `config:lb_load_answers` is what
-  they cannot undo. With either, keep the TTL short: a cached answer knows an old load.
+- **`resolverd`** hands on the order as it came from `dnsd`, also from its caches, after
+  validation, behind a CNAME and in the AAAA records that it makes for DNS64. So that it does not keep an old order, `dnsd`
+  lowers the TTL of these answers to `config:lb_load_ttl`. Until that is over, all clients of
+  one `resolverd` get the same first address. Other resolvers may change the order, and that
+  is not supported.
+- `config:lb_load_answers` also works where the client, or its library, changes the order.
 - `load` is a gauge, such as requests in flight or a queue length. Counters, such as
   `http_requests_total`, only grow and are of no use here.
 - The name has to be a target itself. A load found for one name does not order another.
