@@ -181,7 +181,8 @@ typedef struct cache_rr {
     uint16_t rdlen;
     uint32_t ttl_original; /* TTL at insertion time */
     time_t inserted_at;    /* wall time of insertion */
-    uint8_t *rdata;        /* heap-allocated */
+    uint8_t *rdata;        /* heap-allocated, names in it not compressed */
+    char *name;            /* owner, heap-allocated: not the name asked, in a chain */
 } cache_rr_t;
 
 /* Cache entry: one qname/qtype tuple → N RRs */
@@ -919,6 +920,7 @@ static void rdata_to_str(const uint8_t *pkt, int plen, int rdoff, uint16_t rdlen
             }
             break;
         case DNS_TYPE_CNAME:
+        case DNS_TYPE_DNAME:
         case DNS_TYPE_NS:
         case DNS_TYPE_PTR:
             name_from_wire(pkt, plen, rdoff, out, olen);
@@ -1419,6 +1421,24 @@ static rrset_verdict_t dnssec_check_rrset(const uint8_t *resp, int rlen, const c
     return RRSET_INSECURE;
 }
 
+/* RFC 6672 2.2: does the DNAME at `owner` to `target` make `name` into `to`? -1 if `name` is
+ * not below `owner`. */
+static int dname_makes(const char *owner, const char *target, const char *name, const char *to) {
+    size_t nl = strlen(name), ol = strlen(owner);
+    if (nl <= ol || !name_in_zone(name, owner))
+        return -1;
+    char want[512];
+    size_t keep = ol ? nl - ol : nl + 1; /* with the last dot; a name from the wire has none */
+    if (!target[0])
+        keep--;
+    snprintf(want, sizeof(want), "%.*s%s%s", (int) keep, name,
+             ol          ? ""
+             : target[0] ? "."
+                         : "",
+             target);
+    return strcasecmp(want, to) == 0;
+}
+
 /*
  * dnssec_validate_response — validate RRSIG records in a DNS response.
  *
@@ -1469,6 +1489,7 @@ static dnssec_status_t dnssec_validate_response(const uint8_t *resp, int rlen, c
     }
     int saw_sig = 0;
     int all_secure = 1;
+    int wrong_cname = 0; /* not what the DNAME above it gives */
     /* Judge every distinct (owner, type) RRset in the answer (RFC 4035 §5). */
     for (int i = 0; i < an_n; i++) {
         if (an_types[i] == DNS_TYPE_RRSIG)
@@ -1501,6 +1522,22 @@ static dnssec_status_t dnssec_validate_response(const uint8_t *resp, int rlen, c
             siglens[nsigs] = an_rdlen[j];
             nsigs++;
         }
+        if (nsigs == 0 && an_types[i] == DNS_TYPE_CNAME && rr_n == 1) {
+            /* RFC 6672 5.3.1: the CNAME that a server makes from a DNAME is never signed. It
+             * is as good as the DNAME, which is judged by itself, if it is what that gives. */
+            char to[256], target[256];
+            int made = -1;
+            for (int j = 0; j < an_n && made < 1; j++)
+                if (an_types[j] == DNS_TYPE_DNAME &&
+                    name_from_wire(resp, rlen, an_rdoff[j], target, sizeof(target)) > 0 &&
+                    name_from_wire(resp, rlen, an_rdoff[i], to, sizeof(to)) > 0) {
+                    int m = dname_makes(an_names[j], target, an_names[i], to);
+                    made = m > made ? m : made;
+                }
+            if (made == 1)
+                continue;
+            wrong_cname |= made == 0;
+        }
         if (nsigs == 0) {
             /* An unsigned RRset can never be SECURE — except a DNSKEY RRset
              * carried alongside the answer as key material (its own RRSIG,
@@ -1531,6 +1568,8 @@ static dnssec_status_t dnssec_validate_response(const uint8_t *resp, int rlen, c
     }
     if (!saw_sig)
         return DNSSEC_INSECURE; /* no signature — zone not signed */
+    if (wrong_cname)
+        return DNSSEC_BOGUS;
     return all_secure ? DNSSEC_SECURE : DNSSEC_INSECURE;
 #undef VAL_MAX_RRS
 #undef VAL_MAX_SIGS
@@ -1695,6 +1734,28 @@ static int nsec_parse_rdata(const uint8_t *pkt, int plen, const char *owner, uin
     return 0;
 }
 
+/* Is the proof's own name above `qname`, with a DNAME or a delegation there? Then it says
+ * nothing about `qname` (RFC 6672 5.3.2, RFC 6840 4.1). */
+static int nsec_proof_redirects(const nsec_proof_t *p, const char *qname) {
+    if (!nsec_bitmap_has_type(p->bitmap, p->bitmap_len, DNS_TYPE_DNAME) &&
+        (!nsec_bitmap_has_type(p->bitmap, p->bitmap_len, DNS_TYPE_NS) ||
+         nsec_bitmap_has_type(p->bitmap, p->bitmap_len, DNS_TYPE_SOA)))
+        return 0;
+    for (const char *dot = strchr(qname, '.'); dot && name_in_zone(dot + 1, p->zone);
+         dot = strchr(dot + 1, '.')) {
+        uint8_t h[20];
+        if (!p->is_nsec3) {
+            if (strcasecmp(dot + 1, p->owner) == 0)
+                return 1;
+            continue;
+        }
+        nsec3_hash_raw(dot + 1, p->nsec3_salt, p->nsec3_saltlen, p->nsec3_iters, h);
+        if (memcmp(h, p->owner_hash, 20) == 0)
+            return 1;
+    }
+    return 0;
+}
+
 /*
  * dnssec_validate_negative — validate the denial-of-existence proof in a
  * NXDOMAIN/NODATA response's authority section (RFC 4035 §3.1.3, §5.4): the
@@ -1708,7 +1769,6 @@ static int nsec_parse_rdata(const uint8_t *pkt, int plen, const char *owner, uin
 static dnssec_status_t dnssec_validate_negative(const uint8_t *resp, int rlen, const char *qname,
                                                 nsec_proof_t *proofs, int max_proofs,
                                                 int *proof_count) {
-    (void) qname;
     *proof_count = 0;
     if (rlen < 12)
         return DNSSEC_INSECURE;
@@ -1818,6 +1878,10 @@ static dnssec_status_t dnssec_validate_negative(const uint8_t *resp, int rlen, c
             }
         }
     }
+    /* A denial for a name that a DNAME or a delegation takes elsewhere. With a chain in the
+     * answer, the denial is for its last name, and not for qname. */
+    for (int i = 0; i < *proof_count && ntohs(h->ancount) == 0; i++)
+        saw_bogus |= nsec_proof_redirects(&proofs[i], qname);
     if (saw_bogus)
         return DNSSEC_BOGUS;
     if (soa_secure && *proof_count > 0)
@@ -3108,8 +3172,10 @@ static void lru_touch_locked(cache_entry_t *e) {
 
 static void cache_entry_free(cache_entry_t *e) {
     if (e->rrs)
-        for (int i = 0; i < e->nrr; i++)
+        for (int i = 0; i < e->nrr; i++) {
             free(e->rrs[i].rdata);
+            free(e->rrs[i].name);
+        }
     free(e->rrs);
     free(e);
 }
@@ -3253,6 +3319,7 @@ static cache_entry_t *cache_lookup(const char *qname, uint16_t qtype, int allow_
                     memcpy(copy->rrs[i].rdata, e->rrs[i].rdata, e->rrs[i].rdlen);
             } else
                 copy->rrs[i].rdata = NULL;
+            copy->rrs[i].name = e->rrs[i].name ? strdup(e->rrs[i].name) : NULL;
         }
     }
     copy->served_stale = is_stale;
@@ -3265,8 +3332,10 @@ static void cache_entry_copy_free(cache_entry_t *e) {
     if (!e)
         return;
     if (e->rrs) {
-        for (int i = 0; i < e->nrr; i++)
+        for (int i = 0; i < e->nrr; i++) {
             free(e->rrs[i].rdata);
+            free(e->rrs[i].name);
+        }
         free(e->rrs);
     }
     free(e);
@@ -3333,6 +3402,26 @@ typedef struct {
     int is_nxdomain; /* 1 = name doesn't exist; 0 = name exists, type doesn't (NODATA) */
 } agg_nsec_result_t;
 
+/* The hash of a name does not tell what is above the name. So a gap between NSEC3 hashes is
+ * used only if another proof of the same chain shows that the name one label up exists, and
+ * has no DNAME and no delegation (RFC 5155 8.3). Caller holds g_agg_nsec_mutex. */
+static int agg_nsec3_parent_plain(const nsec_proof_t *gap, const char *qname, time_t now) {
+    const char *dot = strchr(qname, '.');
+    if (!dot || !name_in_zone(dot + 1, gap->zone))
+        return 0;
+    uint8_t h[20];
+    nsec3_hash_raw(dot + 1, gap->nsec3_salt, gap->nsec3_saltlen, gap->nsec3_iters, h);
+    for (int i = 0; i < MAX_AGG_NSEC; i++) {
+        const nsec_proof_t *p = &g_agg_nsec[i].proof;
+        if (g_agg_nsec[i].in_use && g_agg_nsec[i].expiry > now && p->is_nsec3 && !p->nxname &&
+            p->nsec3_iters == gap->nsec3_iters && p->nsec3_saltlen == gap->nsec3_saltlen &&
+            memcmp(p->nsec3_salt, gap->nsec3_salt, (size_t) gap->nsec3_saltlen) == 0 &&
+            strcasecmp(p->zone, gap->zone) == 0 && memcmp(p->owner_hash, h, 20) == 0)
+            return !nsec_proof_redirects(p, qname);
+    }
+    return 0;
+}
+
 static int aggressive_nsec_answer(const char *qname, uint16_t qtype, agg_nsec_result_t *out) {
     if (!g_cfg.aggressive_nsec_enabled)
         return 0;
@@ -3370,8 +3459,10 @@ static int aggressive_nsec_answer(const char *qname, uint16_t qtype, agg_nsec_re
                     continue; /* type actually exists here — can't help */
                 out->is_nxdomain = 0;
                 found = 1;
-            } else if (!p->exact_only && (wraps ? (cmp_owner > 0 || cmp_next < 0)
-                                                : (cmp_owner > 0 && cmp_next < 0))) {
+            } else if (!p->exact_only &&
+                       (wraps ? (cmp_owner > 0 || cmp_next < 0)
+                              : (cmp_owner > 0 && cmp_next < 0)) &&
+                       agg_nsec3_parent_plain(p, qname, now)) {
                 out->is_nxdomain = 1;
                 found = 1;
             }
@@ -3386,8 +3477,10 @@ static int aggressive_nsec_answer(const char *qname, uint16_t qtype, agg_nsec_re
                     continue;
                 out->is_nxdomain = 0;
                 found = 1;
-            } else if (!p->exact_only && (wraps ? (cmp_owner > 0 || cmp_next < 0)
-                                                : (cmp_owner > 0 && cmp_next < 0))) {
+            } else if (!p->exact_only &&
+                       (wraps ? (cmp_owner > 0 || cmp_next < 0)
+                              : (cmp_owner > 0 && cmp_next < 0)) &&
+                       !nsec_proof_redirects(p, qname)) {
                 out->is_nxdomain = 1;
                 found = 1;
             }
@@ -3457,7 +3550,7 @@ static int cache_flush(const char *qname, uint16_t qtype) {
  *
  * Format (plain text, pipe-separated):
  *   <nrr>|<rcode>|<negative>|<neg_ttl>|<inserted_at>|
- *   <type>:<ttl_orig>:<rdlen_hex>:<rdata_hex>|...
+ *   <type>:<ttl_orig>:<rdlen>:<rdata_hex>:<owner_hex>|...
  * ======================================================================= */
 static void cache_store_persist(const cache_entry_t *e) {
     if (g_cfg.cache_backend == CACHE_BACKEND_NONE)
@@ -3487,6 +3580,12 @@ static void cache_store_persist(const cache_entry_t *e) {
         for (int j = 0; j < (int) e->rrs[i].rdlen && pos + 3 < RESP_BUF; j++) {
             buf[pos++] = hexdig[e->rrs[i].rdata[j] >> 4];
             buf[pos++] = hexdig[e->rrs[i].rdata[j] & 0x0f];
+        }
+        if (pos < RESP_BUF - 1)
+            buf[pos++] = ':';
+        for (const char *n = e->rrs[i].name; n && *n && pos + 3 < RESP_BUF; n++) {
+            buf[pos++] = hexdig[(uint8_t) *n >> 4];
+            buf[pos++] = hexdig[(uint8_t) *n & 0x0f];
         }
         if (pos < RESP_BUF - 1)
             buf[pos++] = '|';
@@ -3545,18 +3644,33 @@ static cache_entry_t *cache_load_persist(const char *qname, uint16_t qtype, int 
             tok = strtok_r(NULL, "|", &sp4);
             if (!tok)
                 break;
-            /* format: type:ttl_orig:rdlen:hex */
+            /* format: type:ttl_orig:rdlen:hex:owner_hex */
             unsigned tp = 0, ttlo = 0, rdl = 0;
-            char hexdata[2048] = "";
-            sscanf(tok, "%u:%u:%u:%2047s", &tp, &ttlo, &rdl, hexdata);
+            int at = 0;
+            sscanf(tok, "%u:%u:%u:%n", &tp, &ttlo, &rdl, &at);
+            char *hexdata = at ? tok + at : tok + strlen(tok), *own = strchr(hexdata, ':');
+            if (own)
+                *own++ = 0;
+            if ((!own || !*own) && (tp == DNS_TYPE_CNAME || tp == DNS_TYPE_DNAME)) {
+                cache_entry_free(e); /* of an older release: whose the records are is lost */
+                return NULL;
+            }
+            if (rdl > 65535)
+                rdl = 0;
             e->rrs[i].type = (uint16_t) tp;
             e->rrs[i].ttl_original = ttlo;
             e->rrs[i].rdlen = (uint16_t) rdl;
             e->rrs[i].inserted_at = e->inserted_at;
             if (rdl > 0 && hexdata[0]) {
-                e->rrs[i].rdata = malloc(rdl);
+                e->rrs[i].rdata = calloc(1, rdl);
                 if (e->rrs[i].rdata)
-                    hex_dec(hexdata, e->rrs[i].rdata, rdl);
+                    hex_dec(hexdata, e->rrs[i].rdata, (int) rdl);
+            }
+            if (own && *own) {
+                char name[256];
+                int nl = hex_dec(own, (uint8_t *) name, sizeof(name) - 1);
+                name[nl > 0 ? nl : 0] = 0;
+                e->rrs[i].name = strdup(name);
             }
         }
     }
@@ -3674,12 +3788,17 @@ static cache_entry_t *parse_response_to_entry(const uint8_t *resp, int rlen, con
             cache_rr_t *rr = &e->rrs[e->nrr];
             rr->type = rtype;
             rr->ttl_original = ttl;
-            rr->rdlen = rdlen;
             rr->inserted_at = time(NULL);
-            if (rdlen > 0) {
-                rr->rdata = malloc(rdlen);
+            rr->name = strdup(rname);
+            /* without the message, a compressed name in the rdata could not be read */
+            uint8_t plain[1024];
+            int pl = canon_rdata(resp, rlen, a + 10, rdlen, rtype, plain, sizeof(plain));
+            const uint8_t *from = pl > 0 ? plain : resp + a + 10;
+            rr->rdlen = pl > 0 ? (uint16_t) pl : rdlen;
+            if (rr->rdlen > 0) {
+                rr->rdata = malloc(rr->rdlen);
                 if (rr->rdata)
-                    memcpy(rr->rdata, resp + a + 10, rdlen);
+                    memcpy(rr->rdata, from, rr->rdlen);
             }
             e->nrr++;
             off = a + 10 + (int) rdlen;
@@ -3871,9 +3990,62 @@ static int serve_cached_entry(cache_entry_t *ce, const char *qname, resolve_resu
                    ce->rrs[i].rdlen < (int) sizeof(fake) ? ce->rrs[i].rdlen : (int) sizeof(fake));
         rdata_to_str(fake, ce->rrs[i].rdlen, 0, ce->rrs[i].rdlen, ce->rrs[i].type,
                      result->answers[i], sizeof(result->answers[i]));
-        safe_strcpy(result->answer_names[i], qname, sizeof(result->answer_names[i]));
+        safe_strcpy(result->answer_names[i], ce->rrs[i].name ? ce->rrs[i].name : qname,
+                    sizeof(result->answer_names[i]));
     }
     cache_entry_copy_free(ce);
+    return 0;
+}
+
+static int dns_resolve_core(const char *qname_in, uint16_t qtype, resolve_result_t *result);
+
+/* If the answer ends with a CNAME (its own, or one that a DNAME made), look up where it
+ * leads and add that. What the answer has already is not asked for again. The rcode is that
+ * of the last name (RFC 6604), and the whole is as secure as its weakest part (RFC 6672
+ * 5.3.3). Returns 0, the rcode, or -2 if a part is bogus. */
+static int follow_chain(const char *qname, uint16_t qtype, resolve_result_t *result) {
+    static __thread int inside; /* the lookups below do not follow on their own */
+    if (inside || result->rcode != 0 || result->ancount == 0 || qtype == DNS_TYPE_CNAME ||
+        qtype == DNS_TYPE_ANY)
+        return result->rcode;
+    char cur[256];
+    safe_strcpy(cur, qname, sizeof(cur));
+    for (int hop = 0; hop < MAX_CNAME_HOPS; hop++) {
+        int moved = 0;
+        for (int i = 0, steps = 0; i < result->ancount && steps <= 32; i++) {
+            if (strcasecmp(result->answer_names[i], cur) != 0)
+                continue;
+            if (result->answer_types[i] == qtype)
+                return 0;
+            if (result->answer_types[i] == DNS_TYPE_CNAME) {
+                safe_strcpy(cur, result->answers[i], sizeof(cur));
+                moved = 1;
+                steps++;
+                i = -1; /* its records can be anywhere */
+            }
+        }
+        if (!moved || !cur[0])
+            return 0;
+        resolve_result_t sub;
+        inside = 1;
+        int rc = dns_resolve_core(cur, qtype, &sub);
+        inside = 0;
+        if (rc < 0)
+            return rc == -2 ? -2 : 0;
+        if (result->dnssec_status == (int) DNSSEC_SECURE)
+            result->dnssec_status = sub.dnssec_status;
+        for (int j = 0; j < sub.ancount && result->ancount < 32; j++) {
+            int n = result->ancount++;
+            result->answer_types[n] = sub.answer_types[j];
+            result->answer_ttls[n] = sub.answer_ttls[j];
+            safe_strcpy(result->answer_names[n], sub.answer_names[j],
+                        sizeof(result->answer_names[n]));
+            safe_strcpy(result->answers[n], sub.answers[j], sizeof(result->answers[n]));
+        }
+        result->rcode = sub.rcode;
+        if (sub.rcode != 0 || sub.ancount == 0)
+            return sub.rcode;
+    }
     return 0;
 }
 
@@ -3960,8 +4132,10 @@ static int dns_resolve_core(const char *qname_in, uint16_t qtype, resolve_result
     /* 2. Valkey persistent cache fallback */
     if (!ce)
         ce = cache_load_persist(qname, qtype, 0);
-    if (ce)
-        return serve_cached_entry(ce, qname, result);
+    if (ce) {
+        int rc = serve_cached_entry(ce, qname, result);
+        return rc ? rc : follow_chain(qname, qtype, result);
+    }
 
     /* 2.5 RFC 8198: a validated NSEC/NSEC3 denial span from an earlier query
      * may already prove this name/type doesn't exist — answer from it
@@ -3994,8 +4168,10 @@ static int dns_resolve_core(const char *qname_in, uint16_t qtype, resolve_result
         cache_entry_t *sce = cache_lookup(qname, qtype, 1);
         if (!sce)
             sce = cache_load_persist(qname, qtype, 1);
-        if (sce)
-            return serve_cached_entry(sce, qname, result);
+        if (sce) {
+            int rc = serve_cached_entry(sce, qname, result);
+            return rc ? rc : follow_chain(qname, qtype, result);
+        }
         /* RFC 9520: nothing to serve — cache the failure briefly so repeated
          * queries for this name don't retrigger the same failing lookup. */
         cache_servfail(qname, qtype);
@@ -4055,35 +4231,7 @@ static int dns_resolve_core(const char *qname_in, uint16_t qtype, resolve_result
         off = a + 10 + (int) rdlen;
     }
     result->ancount = ridx;
-    /* CNAME chain following */
-    if (ridx > 0 && result->answer_types[0] == DNS_TYPE_CNAME && qtype != DNS_TYPE_CNAME &&
-        qtype != DNS_TYPE_ANY) {
-        /* Follow CNAME target */
-        char cname_target[256];
-        safe_strcpy(cname_target, result->answers[0], sizeof(cname_target));
-        for (int hop = 0; hop < MAX_CNAME_HOPS && cname_target[0]; hop++) {
-            resolve_result_t sub;
-            result_init(&sub);
-            if (dns_resolve_core(cname_target, qtype, &sub) < 0)
-                break;
-            /* Append sub-results */
-            for (int j = 0; j < sub.ancount && ridx < 32; j++) {
-                result->answer_types[ridx] = sub.answer_types[j];
-                result->answer_ttls[ridx] = sub.answer_ttls[j];
-                safe_strcpy(result->answer_names[ridx], sub.answer_names[j],
-                            sizeof(result->answer_names[ridx]));
-                safe_strcpy(result->answers[ridx], sub.answers[j], sizeof(result->answers[ridx]));
-                ridx++;
-            }
-            result->ancount = ridx;
-            /* If the sub-result has a CNAME, keep chasing */
-            if (sub.ancount > 0 && sub.answer_types[0] == DNS_TYPE_CNAME)
-                safe_strcpy(cname_target, sub.answers[0], sizeof(cname_target));
-            else
-                break;
-        }
-    }
-    return 0;
+    return follow_chain(qname, qtype, result);
 }
 
 /* =========================================================================
@@ -4416,6 +4564,7 @@ static int build_dns_response(const uint8_t *pkt, int plen, int is_tcp, const cl
                 break;
             }
             case DNS_TYPE_CNAME:
+            case DNS_TYPE_DNAME:
             case DNS_TYPE_PTR:
             case DNS_TYPE_NS: {
                 int n = name_to_wire(result.answers[i], rdata, sizeof(rdata));

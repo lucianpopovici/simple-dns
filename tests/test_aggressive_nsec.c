@@ -210,8 +210,43 @@ static void test_aggressive_answer_nsec3(void) {
     aggressive_nsec_insert(&p, 300);
 
     agg_nsec_result_t r;
+    CHECK(aggressive_nsec_answer("anything.example.com", DNS_TYPE_A, &r) == 0,
+          "NSEC3: a gap alone is not enough: nothing is known about the parent");
+    /* the parent's own NSEC3: SOA and NS, then also a DNAME */
+    nsec_proof_t ce = p;
+    nsec3_hash_raw("example.com", ce.nsec3_salt, 0, 0, ce.owner_hash);
+    memcpy(ce.next_hash, ce.owner_hash, 20);
+    ce.exact_only = 1;
+    static const uint8_t apex_bits[] = {0, 1, 0x22}; /* NS SOA */
+    memcpy(ce.bitmap, apex_bits, ce.bitmap_len = sizeof(apex_bits));
+    aggressive_nsec_insert(&ce, 300);
     CHECK(aggressive_nsec_answer("anything.example.com", DNS_TYPE_A, &r) == 1 && r.is_nxdomain,
-          "NSEC3: near-full hash range covers an arbitrary name -> NXDOMAIN");
+          "NSEC3: near-full hash range and a known parent -> NXDOMAIN");
+    CHECK(aggressive_nsec_answer("a.anything.example.com", DNS_TYPE_A, &r) == 0,
+          "NSEC3: not for a name whose parent is not known to exist");
+    reset_agg_store();
+    static const uint8_t dname_bits[] = {0, 5, 0x22, 0, 0, 0, 0x01}; /* NS SOA DNAME */
+    memcpy(ce.bitmap, dname_bits, ce.bitmap_len = sizeof(dname_bits));
+    aggressive_nsec_insert(&p, 300);
+    aggressive_nsec_insert(&ce, 300);
+    CHECK(aggressive_nsec_answer("anything.example.com", DNS_TYPE_A, &r) == 0,
+          "NSEC3: never below a DNAME (RFC 6672 5.3.2)");
+    /* NSEC: the owner right above the gap has a DNAME */
+    reset_agg_store();
+    nsec_proof_t n;
+    memset(&n, 0, sizeof(n));
+    safe_strcpy(n.zone, "example.com", sizeof(n.zone));
+    safe_strcpy(n.owner, "old.example.com", sizeof(n.owner));
+    safe_strcpy(n.next, "zz.example.com", sizeof(n.next));
+    static const uint8_t old_bits[] = {0, 5, 0, 0, 0, 0, 0x01}; /* DNAME */
+    memcpy(n.bitmap, old_bits, n.bitmap_len = sizeof(old_bits));
+    aggressive_nsec_insert(&n, 300);
+    CHECK(aggressive_nsec_answer("www.old.example.com", DNS_TYPE_A, &r) == 0,
+          "NSEC: never below a DNAME");
+    CHECK(aggressive_nsec_answer("pet.example.com", DNS_TYPE_A, &r) == 1 && r.is_nxdomain,
+          "NSEC: but beside it");
+    reset_agg_store();
+    aggressive_nsec_insert(&p, 300);
     CHECK(aggressive_nsec_answer("anything.other.com", DNS_TYPE_A, &r) == 0,
           "NSEC3: zone-scoping still applies");
 
