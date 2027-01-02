@@ -2314,8 +2314,36 @@ static void rcache_absent_key(char *out, size_t cap, const char *zone, const cha
 
 /* A record key changed: drop it, and what is known about its owner name and the
  * names above that (they may have become, or stopped being, non-terminals). */
+/* 1 = there is no DNAME in any zone, so no query has to look for one above its name. Like
+ * the record cache, true only while changes are announced: see dname_above. */
+static atomic_int g_dname_none = 0;
+static atomic_uint g_dname_epoch = 0; /* moves when a DNAME may have been added */
+
+static void dname_seen(void) {
+    atomic_fetch_add(&g_dname_epoch, 1);
+    atomic_store(&g_dname_none, 0);
+}
+
+static void *dname_scan_thread(void *arg) {
+    (void) arg;
+    unsigned epoch = atomic_load(&g_dname_epoch);
+    char **keys = NULL;
+    int n = vk_list_keys_strict("zone:*:DNAME:*", &keys);
+    for (int i = 0; i < n; i++)
+        free(keys[i]);
+    free(keys);
+    if (n == 0) {
+        atomic_store(&g_dname_none, 1);
+        if (atomic_load(&g_dname_epoch) != epoch)
+            atomic_store(&g_dname_none, 0);
+    }
+    return NULL;
+}
+
 static void rcache_invalidate(const char *key) {
     char zone[256], owner[256], tk[RCACHE_KEYLEN];
+    if (strstr(key, ":DNAME:"))
+        dname_seen();
     if (!stale_eligible(key))
         return;
     int parsed = zidx_parse_key(key, zone, sizeof(zone), owner, sizeof(owner));
@@ -4103,6 +4131,43 @@ static void zidx_apply_key(const char *key) {
         rcache_invalidate(key); /* the index is part of what is cached */
 }
 
+/* RFC 6672 2.3 and 2.4: say what a DNAME hides or must not stand next to. `mem` is the
+ * sorted index of the zone: the members of a name, and after them those below it. */
+static void zidx_check_dnames(const char *zone, char *const *mem, int nm) {
+    const char *base = dns_view_base(zone);
+    for (int i = 0; i < nm; i++) {
+        const char *sep = strchr(mem[i], ZIDX_EXACT[0]);
+        char z[256], owner[256], t[300];
+        if (!sep || !zidx_parse_key(sep + 1, z, sizeof(z), owner, sizeof(owner)))
+            continue;
+        int tl = snprintf(t, sizeof(t), "zone:%s:DNAME:", z);
+        if (strncasecmp(sep + 1, t, (size_t) tl) != 0)
+            continue;
+        size_t rl = (size_t) (sep - mem[i]);
+        int below = 0, cname = 0, ns = 0, a = i;
+        while (a > 0 && strncmp(mem[a - 1], mem[i], rl + 1) == 0)
+            a--;
+        for (; a < nm && strncmp(mem[a], mem[i], rl) == 0; a++) {
+            if (mem[a][rl] == ZIDX_CHILD) {
+                below++;
+            } else if (mem[a][rl] == ZIDX_EXACT[0]) {
+                const char *ty = strchr(mem[a] + rl + 1 + 5, ':'); /* after "zone:<z>" */
+                cname |= ty && strncmp(ty, ":CNAME:", 7) == 0;
+                ns |= ty && strncmp(ty, ":NS:", 4) == 0;
+            }
+        }
+        if (below)
+            dns_log(LOG_WARNING, "[Zone] %s: %d record(s) below the DNAME at %s are not served\n",
+                    zone, below, owner);
+        if (cname || (ns && !streq_ci(owner, base ? base : zone)))
+            dns_log(LOG_WARNING, "[Zone] %s: %s has a DNAME and a%s: not allowed (RFC 6672)\n",
+                    zone, owner, cname ? " CNAME" : "n NS");
+        if (owner[0] == '*')
+            dns_log(LOG_WARNING, "[Zone] %s: the DNAME at %s does not work as a wildcard\n", zone,
+                    owner);
+    }
+}
+
 /* Reconcile zidx:<zone> with the keyspace: index every existing record key,
  * then drop members whose key no longer exists. */
 static void zidx_rebuild_zone(const char *zone) {
@@ -4157,6 +4222,7 @@ static void zidx_rebuild_zone(const char *zone) {
         }
     }
     pthread_mutex_unlock(&g_vk_mutex);
+    zidx_check_dnames(zone, mem, nm);
     int stale = 0;
     for (int i = 0; i < nm; i++) {
         const char *sep = strchr(mem[i], ZIDX_EXACT[0]);
@@ -4336,7 +4402,11 @@ static void *rcache_watch_thread(void *arg) {
                     msg = strcmp(el.str, "pmessage") == 0;
                     if (strcmp(el.str, "psubscribe") == 0 && ++acks == NPREF) {
                         rcache_flush();
+                        dname_seen(); /* events were missed: look again */
                         atomic_store(&g_rcache_live, 1);
+                        pthread_t t;
+                        if (pthread_create(&t, NULL, dname_scan_thread, NULL) == 0)
+                            pthread_detach(t);
                         backoff = 1;
                         dns_log(LOG_INFO, "[rcache] subscribed to record changes: in use\n");
                     }
@@ -8553,49 +8623,192 @@ static int answer_at(emit_ctx_t *c, const char *look, const char *owner, uint16_
     return any;
 }
 
-/* RFC 1034 4.3.2 step 3a and RFC 4592 3.3.3: if `look` has a CNAME, answer with it under
- * `owner`, then start again at its target, as far as that is in the zone. */
-static int answer_cname(emit_ctx_t *c, const char *look, const char *owner, uint16_t qtype) {
-    char at[256], cur[256], val[ZVAL_MAX], k[768], seen[8][256];
-    safe_strcpy(at, look, sizeof(at));
-    safe_strcpy(cur, owner, sizeof(cur));
-    for (int hop = 0; hop < 8; hop++) {
-        zkey(k, sizeof(k), "CNAME", at);
-        if (!vk_get(k, val, sizeof(val)))
-            return hop > 0;
-        char *bar = strchr(val, '|');
-        char target[256];
-        safe_strcpy(target, bar ? bar + 1 : val, sizeof(target));
-        int before = *c->count;
-        stored_each("zone", DNS_TYPE_CNAME, cur, val, emit_stored_cb, c);
-        if (*c->count == before)
-            return 1;
-        size_t tl = strlen(target), zl = t_zone ? strlen(t_zone->name) : 0;
-        if (tl && target[tl - 1] == '.')
-            target[--tl] = 0;
-        strlower(target);
-        safe_strcpy(seen[hop], cur, sizeof(seen[hop]));
-        for (int i = 0; i <= hop; i++)
-            if (streq_ci(seen[i], target))
-                return 1; /* a loop: each CNAME once */
-        if (!zl || tl < zl || strcasecmp(target + tl - zl, t_zone->name) != 0 ||
-            (tl > zl && target[tl - zl - 1] != '.'))
-            return 1; /* not in this zone */
-        char cut[256], cutval[ZVAL_MAX];
-        if (zone_delegation_cut(t_zone, target, cut, sizeof(cut), cutval, sizeof(cutval)))
-            return 1;
-        safe_strcpy(cur, target, sizeof(cur));
-        safe_strcpy(at, target, sizeof(at));
-        if (answer_at(c, at, cur, qtype))
-            return 1;
-        char w[256] = "";
-        if (synth_source(cur, w, sizeof(w)) == 1) {
-            safe_strcpy(at, w, sizeof(at));
-            if (answer_at(c, at, cur, qtype))
-                return 1;
+/* The DNAME that redirects `name`: the one highest up, if no delegation is above it (RFC
+ * 6672 2.3 and 3.2). Names at the DNAME itself are not redirected. Returns 1 and its owner,
+ * or 0. Records stored below a DNAME are never looked at.
+ * From the apex down, as in synth_source: the first name that does not exist is the end. */
+static int dname_above(const char *name, char *out, size_t cap) {
+    uint16_t t[NAME_TYPES_MAX];
+    size_t nl = strlen(name), zl = t_zone ? strlen(t_zone->name) : 0;
+    if (!t_zone || nl <= zl || (atomic_load(&g_dname_none) && rcache_on()))
+        return 0;
+    int down = 0; /* Valkey did not say which names exist */
+    int failed = t_view_failed;
+    for (const char *at = name + nl - zl; at > name;) {
+        int ent = 0, hit = 0, n = down ? -1 : name_types_present(at, t, NAME_TYPES_MAX, &ent);
+        for (int i = 0; i < n && !hit; i++)
+            hit = t[i] == DNS_TYPE_DNAME;
+        if (n < 0 && atomic_load(&g_dname_none)) {
+            /* There was none when Valkey was last there. Like the records from then, that is
+             * good enough while it is away. Not to know the view here is no reason to fail. */
+            t_view_failed = failed;
+            t_vk_failed = 1;
+            return 0;
         }
+        if (n < 0) {
+            /* Then a denial will be SERVFAIL. But what is still in the cache is served, so
+             * a DNAME that is there has to count too. */
+            char k[768], val[ZVAL_MAX];
+            down = t_vk_failed = 1;
+            zkey(k, sizeof(k), "DNAME", at);
+            hit = vk_get(k, val, sizeof(val));
+        } else if (n == 0 && !ent) {
+            return 0;
+        }
+        if (hit) {
+            char cut[256], cutval[ZVAL_MAX];
+            safe_strcpy(out, at, cap);
+            return !zone_delegation_cut(t_zone, out, cut, sizeof(cut), cutval, sizeof(cutval));
+        }
+        at--; /* the dot before it */
+        while (at > name && at[-1] != '.')
+            at--;
     }
+    return 0;
+}
+
+/* What an answer has gone through so far: each name once, each DNAME once. */
+#define CHAIN_MAX 8
+typedef struct {
+    char name[CHAIN_MAX + 1][256], dname[CHAIN_MAX + 1][256];
+    int nn, nd;
+} chain_t;
+
+/* Note `name`. 0 if the chain was there already, or is too long. */
+static int chain_step(chain_t *ch, const char *name) {
+    for (int i = 0; i < ch->nn; i++)
+        if (streq_ci(ch->name[i], name))
+            return 0;
+    if (ch->nn > CHAIN_MAX)
+        return 0;
+    safe_strcpy(ch->name[ch->nn++], name, sizeof(ch->name[0]));
     return 1;
+}
+
+typedef struct {
+    uint8_t rd[256];
+    uint16_t len;
+    uint32_t ttl;
+} first_rr_t;
+
+static void first_rr_cb(void *arg, const char *name, uint16_t type, uint32_t ttl, const uint8_t *rd,
+                        uint16_t rdlen) {
+    first_rr_t *f = arg;
+    (void) name;
+    (void) type;
+    if (f->len || rdlen > sizeof(f->rd))
+        return;
+    memcpy(f->rd, rd, rdlen);
+    f->len = rdlen;
+    f->ttl = ttl;
+}
+
+/* RFC 6672 3.1: the DNAME at `owner`, and the CNAME that it makes for `name`, which goes
+ * without a signature (5.3.1). The new name is put in `next`. 0 if there is none: the DNAME
+ * cannot be read, or the new name is too long (2.2: YXDOMAIN, with the DNAME as the proof). */
+static int answer_dname(emit_ctx_t *c, chain_t *ch, const char *owner, const char *name, char *next,
+                        size_t cap) {
+    char k[768], val[ZVAL_MAX], target[256] = "";
+    first_rr_t d = {.len = 0};
+    zkey(k, sizeof(k), "DNAME", owner);
+    if (!vk_get(k, val, sizeof(val)))
+        return 0;
+    stored_each("zone", DNS_TYPE_DNAME, owner, val, first_rr_cb, &d); /* there is only one: 2.4 */
+    if (!d.len || name_from_wire(d.rd, d.len, 0, target, sizeof(target)) < 0)
+        return 0;
+    int again = 0;
+    for (int i = 0; i < ch->nd; i++)
+        again |= streq_ci(ch->dname[i], owner);
+    if (!again) {
+        if (ch->nd <= CHAIN_MAX)
+            safe_strcpy(ch->dname[ch->nd++], owner, sizeof(ch->dname[0]));
+        c->off = emit_rr(c->resp, c->off, c->resp_len, owner, DNS_TYPE_DNAME, d.ttl, d.rd, d.len,
+                         c->dnssec_ok, c->count);
+    }
+    size_t keep = strlen(name) - strlen(owner); /* the labels below it, with their last dot */
+    size_t tl = strlen(target);
+    while (tl && target[tl - 1] == '.')
+        target[--tl] = 0;
+    if (!tl)
+        keep--; /* to the root */
+    if (keep + tl + 2 > 255 || keep + tl + 1 > cap) {
+        ((dns_hdr_t *) c->resp)->flags = htons(DNS_QR | DNS_AA | DNS_RCODE_YXDOMAIN);
+        return 0;
+    }
+    snprintf(next, cap, "%.*s%s", (int) keep, name, target);
+    strlower(next);
+    uint8_t rd[256];
+    int rl = name_to_wire(next, rd, sizeof(rd));
+    uint32_t ttl = ttl_clamp(d.ttl);
+    if (t_pol.ttl_max && ttl > t_pol.ttl_max)
+        ttl = t_pol.ttl_max;
+    c->off = rrset_flush(c->resp, c->off, c->resp_len);
+    int off = rl > 0 ? append_rr(c->resp, c->off, c->resp_len, name, DNS_TYPE_CNAME, DNS_CLASS_IN,
+                                 ttl, rd, (uint16_t) rl)
+                     : -1;
+    if (off < 0)
+        return 0;
+    c->off = off;
+    (*c->count)++;
+    return 1;
+}
+
+/* The CNAME stored at `look`, under `owner`. Returns 1 and the target in `next`; 0 if there
+ * is none, -1 if it cannot be sent. */
+static int answer_one_cname(emit_ctx_t *c, const char *look, const char *owner, char *next,
+                            size_t cap) {
+    char val[ZVAL_MAX], k[768];
+    zkey(k, sizeof(k), "CNAME", look);
+    if (!vk_get(k, val, sizeof(val)))
+        return 0;
+    char *bar = strchr(val, '|');
+    safe_strcpy(next, bar ? bar + 1 : val, cap);
+    size_t tl = strlen(next);
+    if (tl && next[tl - 1] == '.')
+        next[tl - 1] = 0;
+    strlower(next);
+    int before = *c->count;
+    stored_each("zone", DNS_TYPE_CNAME, owner, val, emit_stored_cb, c);
+    return *c->count == before ? -1 : 1;
+}
+
+/* RFC 1034 4.3.2, from step 1 again at each new name: answer `qtype` at `cur`, where a CNAME
+ * or DNAME has led, as far as that is in the zone. */
+static void answer_chain(emit_ctx_t *c, chain_t *ch, char *cur, size_t cap, uint16_t qtype) {
+    while (chain_step(ch, cur)) {
+        char up[256], next[256], w[256] = "", cutval[ZVAL_MAX];
+        if (!t_zone || !name_in_zone(cur, t_zone->name))
+            return;
+        if (dname_above(cur, up, sizeof(up))) {
+            if (!answer_dname(c, ch, up, cur, next, sizeof(next)))
+                return;
+        } else if (zone_delegation_cut(t_zone, cur, up, sizeof(up), cutval, sizeof(cutval)) ||
+                   answer_at(c, cur, cur, qtype)) {
+            return;
+        } else {
+            int n = answer_one_cname(c, cur, cur, next, sizeof(next));
+            if (n == 0 && synth_source(cur, w, sizeof(w)) == 1) {
+                if (answer_at(c, w, cur, qtype))
+                    return;
+                n = answer_one_cname(c, w, cur, next, sizeof(next));
+            }
+            if (n <= 0)
+                return;
+        }
+        safe_strcpy(cur, next, cap);
+    }
+}
+
+/* RFC 1034 4.3.2 step 3a and RFC 4592 3.3.3: if `look` has a CNAME, answer with it under
+ * `owner`, and go on at its target. Returns whether it has one. */
+static int answer_cname(emit_ctx_t *c, const char *look, const char *owner, uint16_t qtype) {
+    chain_t ch = {.nn = 0};
+    char next[256];
+    int n = answer_one_cname(c, look, owner, next, sizeof(next));
+    chain_step(&ch, owner);
+    if (n > 0)
+        answer_chain(c, &ch, next, sizeof(next), qtype);
+    return n != 0;
 }
 
 /* The types that the client's view has at `name`, as in zone_types_at; 0 = the name is not
@@ -9095,6 +9308,18 @@ static int build_query_inner(const uint8_t *query, int qlen, uint8_t *resp, int 
         if (pn > 1 && !own_name) /* those are the zone's keys */
             vk_prefetch(pk, pn, absent_key, own);
         char cut[256], cutval[ZVAL_MAX];
+        if (dname_above(qname, cut, sizeof(cut))) { /* before what is stored below it */
+            emit_ctx_t c = {resp, off, resp_len, dnssec_ok, &answers};
+            chain_t ch = {.nn = 0};
+            char next[256];
+            chain_step(&ch, qname);
+            if (!answer_dname(&c, &ch, cut, qname, next, sizeof(next)))
+                t_vk_failed |= answers == 0; /* it was there a moment ago: SERVFAIL */
+            else if (qtype != DNS_TYPE_CNAME && qtype != DNS_TYPE_ANY)
+                answer_chain(&c, &ch, next, sizeof(next), qtype);
+            off = c.off;
+            goto finish_answer;
+        }
         int at_cut = zone_delegation_cut(t_zone, qname, cut, sizeof(cut), cutval, sizeof(cutval));
         if (at_cut && qtype == DNS_TYPE_DS && streq_ci(qname, cut)) {
             char dsval[900], dk[900];
@@ -10966,7 +11191,12 @@ static int handle_update(const uint8_t *pkt, int plen, uint8_t *resp, const clie
                 int consumed = name_from_wire(pkt, plen, (int) (rd - pkt), target, sizeof(target));
                 if (consumed < 0)
                     goto formerr;
-                char val[320];
+                char val[320], dn[ZVAL_MAX];
+                zkey(k, sizeof(k), "DNAME", un);
+                if (upd_get(&u, k, dn, sizeof(dn))) {
+                    dns_log(LOG_NOTICE, "[UPDATE] CNAME %s ignored: it has a DNAME\n", un);
+                    continue; /* RFC 6672 §5.2 */
+                }
                 snprintf(val, sizeof(val), "%u|%s", uttl ? uttl : DEFAULT_TTL, target);
                 zkey(k, sizeof(k), "CNAME", un);
                 vkc_batch_set(&u.b, k, val, 0);

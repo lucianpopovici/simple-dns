@@ -172,6 +172,13 @@ def _name(text: str) -> bytes:
     return b"".join(bytes([len(x)]) + x.encode() for x in labels) + b"\0"
 
 
+def is_name(text: str) -> bool:
+    try:
+        return bool(_name(text))
+    except ValueError:
+        return False
+
+
 def _rdata(rtype: str, text: str) -> bytes:
     """One record as it is typed on the records page (without a TTL) to rdata."""
     if any(ord(c) < 0x20 or ord(c) == 0x7f for c in text):

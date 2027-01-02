@@ -726,6 +726,26 @@ as it is and the dashboard as text.
 labels below it, where no closer name exists. An `*.example.com` covers `a.b.example.com` too.
 Look for wildcards before upgrading: `valkey-cli --scan --pattern 'zone:*:\**'`.
 
+### Moving a whole subtree (DNAME)
+
+    api https://ns1:8443/zone -d 'name=old.example.com&type=DNAME&value=new.example.com'
+
+Every name below `old.example.com` then answers as the same name below `new.example.com`:
+`dnsd` sends the DNAME, a CNAME made from it, and what it has at the new name.
+`old.example.com` itself is not redirected, and keeps its other records. A name that gets too
+long is answered with YXDOMAIN. Not allowed: a DNAME beside a CNAME, at a delegation (NS
+below the zone's own name), or at a `*`.
+
+**Release notes:**
+
+- Older releases served the DNAME record but did not redirect: names below it got NXDOMAIN.
+- **Records stored below a DNAME are no longer served.** `dnsd` logs them when it starts:
+  `... record(s) below the DNAME at ... are not served`. Look before upgrading:
+  `valkey-cli --scan --pattern 'zone:*:DNAME:*'`.
+- `resolverd` no longer answers from its cache with every record under the name asked, or
+  with a record twice. If a CNAME leads to a name that does not exist, it now says NXDOMAIN
+  (RFC 6604). CNAME entries that an older release left in Valkey are looked up again.
+
 ### Pulling a zone transfer
 
 ```bash

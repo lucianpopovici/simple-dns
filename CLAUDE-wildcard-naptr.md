@@ -321,6 +321,6 @@ BIND 9; `fuzz-dnsd` for 60 s. Not run: the whole of CI, load tests, a real DHCP 
 - `SECURITY_AUDIT.md`: IDs for Fixes 1–3, if they are to be in the ledger.
 - `POST /enum/provision` still writes one rule per number; for several, use `POST /zone`.
 
-## Seen on the way, out of scope
+## Seen on the way
 
-DNAME records are served, but names below one are not redirected (from the code, not tried).
+Names below a DNAME were not redirected: done in `CLAUDE-dname.md`.

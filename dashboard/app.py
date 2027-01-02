@@ -1721,11 +1721,35 @@ def record_upsert():
     target = request.form.get("view", "")
     if target:
         return view_upsert(target, zone, ns, rtype, name, value, ttl)
+    clash = dname_clash(rtype, zone, name, value) if ns == "zone" else ""
+    if clash:
+        flash(f"{rtype} {name}: {clash}. Nothing was stored.", "error")
+        return redirect(request.referrer or url_for("records"))
     if ns == "ddns":  # a lease: it expires by itself
         store_record(zone, f"ddns:{zone}:{rtype}:{name}", value, max(ttl, 0))
     else:
         store_record(zone, f"zone:{zone}:{rtype}:{name}", with_ttl(rtype, value, ttl))
     return redirect(request.referrer or url_for("records"))
+
+
+def dname_clash(rtype: str, zone: str, name: str, value: str) -> str:
+    """RFC 6672 2.3, 2.4 and 3.3: why the record cannot be stored at the name, or ""."""
+    apex = name == (view_split(zone)[1] or zone)
+    if rtype == "DNAME":
+        if name.startswith("*"):
+            return "a DNAME does not work as a wildcard"
+        target = value.rpartition("|")[2]  # it may come with a TTL
+        if "\n" in value or not stored_rdata.is_name(target):
+            return f"{target!r} is not a name"
+        others = ["CNAME"] + ([] if apex else ["NS"])
+    elif rtype == "CNAME" or (rtype == "NS" and not apex):
+        others = ["DNAME"]
+    else:
+        others = []
+    for t in others:
+        if vk_get(f"zone:{zone}:{t}:{name}"):
+            return f"the name has a {t}"
+    return ""
 
 
 def serial_key(zone: str) -> str:
@@ -1767,6 +1791,8 @@ def view_upsert(target: str, zone: str, ns: str, rtype: str, name: str, value: s
         flash(f"{name} is not in {base}. Nothing was stored.", "error")
     elif name == base and rtype in VIEW_NOT_AT_APEX:
         flash(f"A view cannot have {rtype} at {base}.", "error")
+    elif clash := dname_clash(rtype, target, name, value):
+        flash(f"{rtype} {name}: {clash}. Nothing was stored.", "error")
     else:
         store_record(target, f"zone:{target}:{rtype}:{name}", with_ttl(rtype, value, ttl))
     return back

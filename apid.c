@@ -942,6 +942,35 @@ static int view_for_record(api_resp_t *rs, const char *view, const char *name, u
     return 1;
 }
 
+/* RFC 6672 2.3, 2.4 and 3.3: why a DNAME, CNAME or NS cannot be stored at `name`, or NULL. */
+static const char *dname_clash(uint16_t type, const char *zn, const char *name, const char *value) {
+    char k[600], v[ZVAL_MAX], lower[512];
+    const char *base = dns_view_base(zn);
+    int apex = strcasecmp(name, base ? base : zn) == 0;
+    if (type == DNS_TYPE_DNAME) {
+        safe_strcpy(lower, value, sizeof(lower));
+        strlower(lower);
+        size_t l = strlen(lower);
+        if (l > 1 && lower[l - 1] == '.')
+            lower[--l] = 0;
+        if (strcmp(lower, ".") != 0 && !api_name_ok(lower, 0))
+            return "bad DNAME target\n";
+        if (name[0] == '*')
+            return "a DNAME does not work as a wildcard\n";
+        snprintf(k, sizeof(k), "zone:%s:CNAME:%s", zn, name);
+        if (vk_get(k, v, sizeof(v)))
+            return "that name has a CNAME: it cannot have a DNAME too\n";
+        snprintf(k, sizeof(k), "zone:%s:NS:%s", zn, name);
+        if (!apex && vk_get(k, v, sizeof(v)))
+            return "that name is delegated (NS): it cannot have a DNAME too\n";
+    } else if (type == DNS_TYPE_CNAME || (type == DNS_TYPE_NS && !apex)) {
+        snprintf(k, sizeof(k), "zone:%s:DNAME:%s", zn, name);
+        if (vk_get(k, v, sizeof(v)))
+            return "that name has a DNAME: it cannot have a CNAME or a delegation too\n";
+    }
+    return NULL;
+}
+
 /* A comma-separated list of addresses, with a prefix length or a port. */
 static int addr_list_ok(const char *v) {
     return strspn(v, "0123456789abcdefABCDEF.:/, ") == strlen(v);
@@ -1249,6 +1278,12 @@ static void api_handle(const api_req_t *rq, api_resp_t *rs) {
         if (view[0] && !view_for_record(rs, view, name, rt, zn, sizeof(zn)))
             return;
         char vkey[600], vval[ZVAL_MAX];
+        const char *clash = dname_clash(rt, zn, name, value);
+        if (clash) {
+            if (!api_valkey_down(rs))
+                api_send(rs, 400, clash);
+            return;
+        }
         snprintf(vkey, sizeof(vkey), "zone:%s:%s:%s", zn, type2str(rt), name);
         if (set) { /* the request replaces the whole set */
             const char *err;
